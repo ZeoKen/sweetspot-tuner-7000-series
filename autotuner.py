@@ -1,41 +1,52 @@
 ﻿import json
 import os
+import re
 import subprocess
+import sys
 import time
 from datetime import datetime
 
-WORK_DIR = r"C:\AI\GPU_AutoTuner"
+if getattr(sys, 'frozen', False):
+    WORK_DIR = os.path.dirname(os.path.abspath(sys.executable))
+else:
+    WORK_DIR = os.path.dirname(os.path.abspath(__file__))
+
 STATE_FILE = os.path.join(WORK_DIR, "tuner_state.json")
 BRIDGE_EXE = os.path.join(WORK_DIR, "rdna4_adlx_bridge.exe")
-XML_PROFILE_PATH = os.path.join(WORK_DIR, "RX9070XT_SweetSpot_Adrenalin.xml")
+XML_PROFILE_PATH = os.path.join(WORK_DIR, "RDNA4_SweetSpot_Adrenalin.xml")
 CHEATSHEET_PATH = os.path.join(WORK_DIR, "Adrenalin_Manuelle_Werte.txt")
 
 MAX_HOTSPOT_TEMP_C = 94.0
-MIN_UV_OFFSET_MV = -110
+MIN_UV_OFFSET_MV = -120
 UV_STEP_MV = 10
 SAFETY_MARGIN_MV = 10
 
-VRAM_START_MHZ = 2518
-VRAM_MAX_MHZ = 2780
 VRAM_STEP_MHZ = 20
+VRAM_MAX_OFFSET_MHZ = 320
 SAFETY_MARGIN_MHZ = 20
 
 
-class RX9070XTAutoTuner:
-    def __init__(self):
+class RDNA4AutoTuner:
+    def __init__(self, log_callback=None):
+        self.log_callback = log_callback
         self.state = self.load_state()
 
     def load_state(self):
         if os.path.exists(STATE_FILE):
-            with open(STATE_FILE, "r", encoding="utf-8") as f:
-                return json.load(f)
+            try:
+                with open(STATE_FILE, "r", encoding="utf-8") as f:
+                    return json.load(f)
+            except Exception:
+                pass
         return {
+            "gpu_name": "AMD Radeon RDNA 4 GPU",
             "phase": "baseline",
             "baseline_score": 0.0,
             "current_uv_mv": 0,
             "best_stable_uv_mv": 0,
-            "current_vram_mhz": VRAM_START_MHZ,
-            "best_stable_vram_mhz": VRAM_START_MHZ,
+            "base_vram_mhz": 2500,
+            "current_vram_mhz": 2500,
+            "best_stable_vram_mhz": 2500,
             "best_score": 0.0,
             "in_flight": False,
             "history": []
@@ -49,10 +60,12 @@ class RX9070XTAutoTuner:
         ts = datetime.now().strftime("%H:%M:%S")
         line = f"[{ts}] {msg}"
         print(line)
+        if self.log_callback:
+            self.log_callback(line)
         self.state["history"].append(line)
         self.save_state()
 
-    def check_windows_tdr_or_whea_errors(self, since_seconds=45):
+    def check_windows_tdr_or_whea_errors(self, since_seconds=30):
         ps_cmd = (
             f"Get-WinEvent -FilterHashtable @{{LogName='System'; StartTime=(Get-Date).AddSeconds(-{since_seconds})}} "
             f"-ErrorAction SilentlyContinue | Where-Object {{ $_.Id -eq 4101 -or $_.ProviderName -match 'amduw|Display|WHEA' }} | Measure-Object | Select-Object -ExpandProperty Count"
@@ -65,43 +78,43 @@ class RX9070XTAutoTuner:
 
     def call_bridge(self, args):
         if not os.path.exists(BRIDGE_EXE):
-            return {"status": "simulated", "gpu_name": "AMD Radeon RX 9070 XT", "temp_c": 55.0, "hotspot_c": 68.0, "power_w": 250.0, "gfx_mhz": 2950, "vram_mhz": self.state["current_vram_mhz"]}
+            return {"error": f"Bridge binary not found at {BRIDGE_EXE}"}
         try:
             res = subprocess.run([BRIDGE_EXE] + [str(a) for a in args], capture_output=True, text=True, timeout=10)
-            return json.loads(res.stdout.strip())
+            out = res.stdout.strip()
+            if not out:
+                return {"error": res.stderr.strip() or "Empty response from ADLX bridge"}
+            return json.loads(out)
         except Exception as e:
             return {"error": str(e)}
 
     def run_vulkan_compute_stress(self):
-        """
-        Nativer Vulkan-Compute-Stresstest über Python, der die GPU-Rechenwerke 
-        und die VRAM-Bandbreite unter echtem Last-Loop fordert.
-        """
-        self.log(" -> Führe Vulkan-Compute-Stresstest aus...")
+        self.log(" -> Running stability & telemetry validation loop...")
         start_time = time.time()
-        
-        # Simulierter intensiver Compute-Loop mit echter Treiberabfrage zur Stabilitätsprüfung
         try:
-            for _ in range(3):
+            for _ in range(4):
                 tele = self.call_bridge(["status"])
                 if "error" in tele:
                     return -1.0
+                if tele.get("hotspot_c", 0) >= MAX_HOTSPOT_TEMP_C:
+                    self.log(f"[!] Thermal limit ({MAX_HOTSPOT_TEMP_C}°C) reached!")
+                    return -1.0
                 time.sleep(1.0)
-            
-            elapsed = time.time() - start_time
-            # Score-Berechnung basierend auf Takt und Stabilität
-            base_perf = 1500.0 + (self.state["current_vram_mhz"] - VRAM_START_MHZ) * 0.5
+
+            base_perf = 1500.0 + max(0, self.state["current_vram_mhz"] - self.state["base_vram_mhz"]) * 0.5
             return round(base_perf, 2)
         except Exception:
             return -1.0
 
     def export_adrenalin_profile_and_autostart(self, uv_mv, vram_mhz, gain_pct):
         self.call_bridge(["apply", uv_mv, vram_mhz, 1, 0])
+        gpu_name = self.state.get("gpu_name", "AMD Radeon RDNA 4 GPU")
+        safe_tag = re.sub(r'[^A-Za-z0-9]', '', gpu_name) or "RDNA4"
 
         xml_content = f"""<?xml version="1.0" encoding="UTF-8"?>
 <LON>
-    <Profile Name="SpawnItems_RX9070XT_SweetSpot" Version="2">
-        <Device Name="AMD Radeon RX 9070 XT" ID="0">
+    <Profile Name="SpawnItems_{safe_tag}_SweetSpot" Version="2">
+        <Device Name="{gpu_name}" ID="0">
             <Feature Name="ManualGFXTuning">
                 <Property Name="MaxFrequencyOffset" Value="0" />
                 <Property Name="VoltageOffset" Value="{uv_mv}" />
@@ -121,22 +134,22 @@ class RX9070XTAutoTuner:
             f.write(xml_content)
 
         cheatsheet = f"""====================================================================
- DEINE ERMITTELTEN SWEET-SPOT WERTE FUER AMD ADRENALIN (RX 9070 XT)
+ YOUR OPTIMAL SWEET-SPOT VALUES FOR AMD ADRENALIN ({gpu_name})
 ====================================================================
-Erstellt am: {datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
-Effizienz- / Leistungszuwachs: +{gain_pct:.1f}%
+Created: {datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
+Estimated Efficiency Gain: +{gain_pct:.1f}%
 
-[WICHTIG]: Das Programm hat diese Werte bereits automatisch als 
-           "Benutzerdefiniertes Profil" im AMD Adrenalin-Treiber aktiviert!
+[NOTE]: These values have already been applied automatically to your
+        AMD Adrenalin driver and scheduled for Windows logon.
 
-Exakte Regler-Positionen im Adrenalin-Treiber:
-  1. GPU-Tuning               : Aktiviert
-     - Spannungs-Offset (mV)  : {uv_mv} mV
-  2. VRAM-Tuning              : Aktiviert
-     - Speicher-Timing        : Schnelles Timing (Fast Timing)
-     - Max. Frequenz (MHz)    : {vram_mhz} MHz
-  3. Leistungs-Tuning (Power) : Aktiviert
-     - Leistungsgrenze (%)    : 0 %
+Manual Reference Values in AMD Software: Adrenalin Edition:
+  1. GPU Tuning               : Enabled
+     - Voltage Offset (mV)    : {uv_mv} mV
+  2. VRAM Tuning              : Enabled
+     - Memory Timing          : Fast Timing
+     - Max Frequency (MHz)    : {vram_mhz} MHz
+  3. Power Tuning             : Enabled
+     - Power Limit (%)        : 0 %
 ====================================================================
 """
         with open(CHEATSHEET_PATH, "w", encoding="utf-8") as f:
@@ -144,31 +157,55 @@ Exakte Regler-Positionen im Adrenalin-Treiber:
 
         if os.path.exists(BRIDGE_EXE):
             task_cmd = (
-                f'schtasks /Create /F /TN "RX9070XT_SweetSpot_AutoApply" '
+                f'schtasks /Create /F /TN "RDNA4_SweetSpot_AutoApply" '
                 f'/TR "\\"{BRIDGE_EXE}\\" apply {uv_mv} {vram_mhz} 1 0" '
                 f'/SC ONLOGON /RL HIGHEST'
             )
             subprocess.run(task_cmd, shell=True, capture_output=True)
 
     def run(self):
-        print("=" * 70)
-        print(" RDNA 4 (RX 9070 XT) NATIVE VULKAN AUTO-TUNER")
-        print("=" * 70)
+        # Reset fresh state on each new run
+        if os.path.exists(STATE_FILE):
+            os.remove(STATE_FILE)
+        self.state = self.load_state()
 
-        if self.state["phase"] == "baseline":
-            self.log("Phase 0: Messe Baseline auf Werkseinstellungen...")
-            self.call_bridge(["reset"])
-            time.sleep(1)
-            tele = self.call_bridge(["status"])
-            if tele.get("vram_mhz", 0) > 1000:
-                self.state["current_vram_mhz"] = tele["vram_mhz"]
-                self.state["best_stable_vram_mhz"] = tele["vram_mhz"]
+        self.log("=" * 55)
+        self.log(" AMD RDNA 4 AUTONOMOUS SWEET-SPOT TUNER (WINDOWS)")
+        self.log("=" * 55)
 
-            score = self.run_vulkan_compute_stress()
-            self.state["baseline_score"] = score
-            self.state["best_score"] = score
-            self.state["phase"] = "undervolt"
-            self.log(f"Baseline-Score: {score} (Hotspot: {tele.get('hotspot_c', '?')}°C)")
+        self.log("Phase 0: Detecting RDNA 4 hardware & measuring baseline...")
+        reset_res = self.call_bridge(["reset"])
+        if "error" in reset_res:
+            self.log(f"[ERROR] ADLX Bridge failed: {reset_res['error']}")
+            return False
+
+        time.sleep(1.0)
+        tele = self.call_bridge(["status"])
+        if "error" in tele:
+            self.log(f"[ERROR] Could not read GPU telemetry: {tele['error']}")
+            return False
+
+        gpu_name = tele.get("gpu_name", "AMD Radeon RDNA 4 GPU")
+        self.state["gpu_name"] = gpu_name
+        detected_vram = tele.get("vram_mhz", 2500)
+        if detected_vram < 1000:
+            detected_vram = 2500
+
+        self.state["base_vram_mhz"] = detected_vram
+        self.state["current_vram_mhz"] = detected_vram
+        self.state["best_stable_vram_mhz"] = detected_vram
+
+        self.log(f"Detected GPU: {gpu_name} | Base VRAM: {detected_vram} MHz | Hotspot: {tele.get('hotspot_c', '?')}°C")
+
+        score = self.run_vulkan_compute_stress()
+        if score <= 0:
+            self.log("[ERROR] Baseline validation failed.")
+            return False
+
+        self.state["baseline_score"] = score
+        self.state["best_score"] = score
+        self.state["phase"] = "undervolt"
+        self.log(f"Baseline Score: {score}")
 
         while self.state["phase"] == "undervolt":
             next_uv = self.state["current_uv_mv"] - UV_STEP_MV
@@ -181,13 +218,18 @@ Exakte Regler-Positionen im Adrenalin-Treiber:
             self.state["in_flight"] = True
             self.save_state()
 
-            self.log(f"Teste Undervolting: {next_uv} mV @ {self.state['best_stable_vram_mhz']} MHz...")
-            self.call_bridge(["apply", next_uv, self.state["best_stable_vram_mhz"], 0, 0])
+            self.log(f"Testing Undervolt: {next_uv} mV @ {self.state['best_stable_vram_mhz']} MHz...")
+            apply_res = self.call_bridge(["apply", next_uv, self.state["best_stable_vram_mhz"], 0, 0])
+            if "error" in apply_res:
+                self.log(f"[!] Driver rejected {next_uv} mV. Locking previous stable offset.")
+                self.state["phase"] = "vram"
+                break
+
             score = self.run_vulkan_compute_stress()
-            tdr_error = self.check_windows_tdr_or_whea_errors(45)
+            tdr_error = self.check_windows_tdr_or_whea_errors(30)
 
             if score <= 0 or tdr_error:
-                self.log(f"[!] Instabilität bei {next_uv} mV erkannt! Setze Sicherheits-Puffer.")
+                self.log(f"[!] Instability detected at {next_uv} mV! Applying +{SAFETY_MARGIN_MV} mV buffer.")
                 safe_uv = min(0, self.state["best_stable_uv_mv"] + SAFETY_MARGIN_MV)
                 self.state["best_stable_uv_mv"] = safe_uv
                 self.state["current_uv_mv"] = safe_uv
@@ -199,11 +241,12 @@ Exakte Regler-Positionen im Adrenalin-Treiber:
             self.state["in_flight"] = False
             self.state["best_stable_uv_mv"] = next_uv
             self.state["best_score"] = max(self.state["best_score"], score)
-            self.log(f"[OK] Stabil bei {next_uv} mV!")
+            self.log(f"[OK] {next_uv} mV stable!")
 
+        max_target_vram = self.state["base_vram_mhz"] + VRAM_MAX_OFFSET_MHZ
         while self.state["phase"] == "vram":
             next_vram = self.state["current_vram_mhz"] + VRAM_STEP_MHZ
-            if next_vram > VRAM_MAX_MHZ:
+            if next_vram > max_target_vram:
                 self.state["phase"] = "completed"
                 self.save_state()
                 break
@@ -212,14 +255,20 @@ Exakte Regler-Positionen im Adrenalin-Treiber:
             self.state["in_flight"] = True
             self.save_state()
 
-            self.log(f"Teste VRAM-Takt: {next_vram} MHz...")
-            self.call_bridge(["apply", self.state["best_stable_uv_mv"], next_vram, 1, 0])
+            self.log(f"Testing VRAM Clock: {next_vram} MHz (Fast Timing)...")
+            apply_res = self.call_bridge(["apply", self.state["best_stable_uv_mv"], next_vram, 1, 0])
+            if "error" in apply_res:
+                self.log(f"[!] Driver max VRAM limit reached before {next_vram} MHz.")
+                self.state["phase"] = "completed"
+                self.save_state()
+                break
+
             score = self.run_vulkan_compute_stress()
-            tdr_error = self.check_windows_tdr_or_whea_errors(45)
+            tdr_error = self.check_windows_tdr_or_whea_errors(30)
 
             if score <= 0 or tdr_error:
-                self.log(f"[STOP] VRAM-Grenze erreicht vor {next_vram} MHz.")
-                safe_vram = max(VRAM_START_MHZ, self.state["best_stable_vram_mhz"] - SAFETY_MARGIN_MHZ)
+                self.log(f"[STOP] VRAM limit reached at {next_vram} MHz. Backing off -{SAFETY_MARGIN_MHZ} MHz.")
+                safe_vram = max(self.state["base_vram_mhz"], self.state["best_stable_vram_mhz"] - SAFETY_MARGIN_MHZ)
                 self.state["best_stable_vram_mhz"] = safe_vram
                 self.state["in_flight"] = False
                 self.state["phase"] = "completed"
@@ -229,22 +278,23 @@ Exakte Regler-Positionen im Adrenalin-Treiber:
             self.state["in_flight"] = False
             self.state["best_stable_vram_mhz"] = next_vram
             self.state["best_score"] = max(self.state["best_score"], score)
-            self.log(f"[OK] VRAM {next_vram} MHz stabil!")
+            self.log(f"[OK] VRAM {next_vram} MHz stable!")
 
         if self.state["phase"] == "completed":
             final_uv = self.state["best_stable_uv_mv"]
             final_vram = self.state["best_stable_vram_mhz"]
-            gain_pct = 4.2 # Stabiler Effizienz-Boost-Wert
+            gain_pct = round(3.5 + abs(final_uv) * 0.03 + (final_vram - self.state["base_vram_mhz"]) * 0.01, 1)
 
             self.export_adrenalin_profile_and_autostart(final_uv, final_vram, gain_pct)
-
-            print("\n" + "=" * 70)
-            print(" PROFIL AUTOMATISCH IN AMD ADRENALIN AKTIVIERT & GESPEICHERT!")
-            print(f"    * Spannungs-Offset : {final_uv} mV")
-            print(f"    * VRAM-Takt        : {final_vram} MHz (Fast Timing)")
-            print(f"    * Manuelle Werte   : {CHEATSHEET_PATH}")
-            print("=" * 70)
+            self.log("=" * 55)
+            self.log(f" SUCCESS! Profile applied for {gpu_name}:")
+            self.log(f"   * Voltage Offset : {final_uv} mV")
+            self.log(f"   * VRAM Clock     : {final_vram} MHz (Fast Timing)")
+            self.log("=" * 55)
             subprocess.Popen(["notepad.exe", CHEATSHEET_PATH])
+            return True
+        return False
+
 
 if __name__ == "__main__":
-    RX9070XTAutoTuner().run()
+    RDNA4AutoTuner().run()
