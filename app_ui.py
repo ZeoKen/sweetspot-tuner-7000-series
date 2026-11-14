@@ -26,7 +26,6 @@ def apply_win11_dark_titlebar(root):
         root.update()
         hwnd = ctypes.windll.user32.GetParent(root.winfo_id())
         val = ctypes.c_int(1)
-        # DWMWA_USE_IMMERSIVE_DARK_MODE = 20
         ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(val), ctypes.sizeof(val))
     except Exception:
         pass
@@ -35,22 +34,21 @@ def apply_win11_dark_titlebar(root):
 class SweetSpotDashboardApp:
     def __init__(self, root):
         self.root = root
-        self.root.title("AMD RDNA 4 Autonomous Sweet-Spot Tuner — 2027 Telemetry Edition")
-        self.root.geometry("920x660")
-        self.root.minsize(880, 620)
+        self.root.title("AMD RDNA 4 Autonomous Sweet-Spot Studio — Slope-ECC & Cross-Load Edition")
+        self.root.geometry("940x700")
+        self.root.minsize(900, 650)
         self.root.configure(bg=BG_MAIN)
         apply_win11_dark_titlebar(self.root)
 
         self.is_running = False
         self.gpu_name = detect_radeon_gpu_name()
+        self.safety_mode_var = tk.StringVar(value="rock_solid")
         self.build_ui()
 
     def build_ui(self):
-        # Top Accent Bar
         tk.Frame(self.root, bg=AMD_RED, height=3).pack(fill="x", side="top")
 
-        # Header Frame
-        hdr = tk.Frame(self.root, bg=BG_MAIN, padx=22, pady=14)
+        hdr = tk.Frame(self.root, bg=BG_MAIN, padx=22, pady=12)
         hdr.pack(fill="x")
 
         title_col = tk.Frame(hdr, bg=BG_MAIN)
@@ -64,14 +62,13 @@ class SweetSpotDashboardApp:
             bg=BG_MAIN
         ).pack(anchor="w")
 
-        self.sub_lbl = tk.Label(
+        tk.Label(
             title_col,
-            text=f"GLSL 4.30 LDS Matrix Engine • 128 MB GDDR6 Bit-Flip Guard • Coarse-to-Fine Binary Search",
+            text="Derivative-Slope GDDR6 ECC Detector • Trial-1 Retraining Trap • 3-Stage Vdroop Chopper • Cross-Load Burn-In",
             font=("Segoe UI", 9),
             fg=TEXT_MUTED,
             bg=BG_MAIN
-        )
-        self.sub_lbl.pack(anchor="w", pady=(2, 0))
+        ).pack(anchor="w", pady=(2, 0))
 
         badge_frame = tk.Frame(hdr, bg=BG_CARD, highlightbackground=AMD_RED, highlightthickness=1, padx=12, pady=6)
         badge_frame.pack(side="right")
@@ -84,15 +81,49 @@ class SweetSpotDashboardApp:
         )
         self.gpu_badge.pack()
 
+        # Safety Preset Selector Bar
+        preset_bar = tk.Frame(self.root, bg=BG_MAIN, padx=22, pady=4)
+        preset_bar.pack(fill="x")
+        tk.Label(
+            preset_bar,
+            text="STABILITY PRESET:",
+            font=("Segoe UI", 9, "bold"),
+            fg=TEXT_MUTED,
+            bg=BG_MAIN
+        ).pack(side="left", padx=(0, 10))
+
+        presets = [
+            ("rock_solid", "🛡️ Rock-Solid Gaming (+15mV / -25MHz Guard, Recommended)"),
+            ("balanced", "⚖️ Balanced Sweet-Spot (+10mV / -15MHz Guard)"),
+            ("aggressive", "🔥 Max Bench Limit (+5mV / -10MHz Guard)")
+        ]
+        for val, text in presets:
+            rb = tk.Radiobutton(
+                preset_bar,
+                text=text,
+                variable=self.safety_mode_var,
+                value=val,
+                font=("Segoe UI", 9, "bold"),
+                fg=TEXT_PRIMARY,
+                bg=BG_CARD,
+                selectcolor=BG_MAIN,
+                activebackground=BG_CARD,
+                activeforeground=ACCENT_CYAN,
+                indicatoron=1,
+                padx=10,
+                pady=4
+            )
+            rb.pack(side="left", padx=(0, 8))
+
         # Phase Stepper Indicator Bar
-        phase_bar = tk.Frame(self.root, bg=BG_MAIN, padx=22, pady=4)
+        phase_bar = tk.Frame(self.root, bg=BG_MAIN, padx=22, pady=6)
         phase_bar.pack(fill="x")
         self.phase_labels = {}
         phases = [
             ("baseline", "01  STOCK BASELINE"),
-            ("undervolt", "02  BINARY CORE UNDERVOLT"),
-            ("vram", "03  GDDR6 ECC + TIMINGS"),
-            ("completed", "04  VERIFIED & PERSISTENT")
+            ("undervolt", "02  3-STAGE VDROOP CORE UV"),
+            ("vram", "03  SLOPE-ECC GDDR6 TUNING"),
+            ("completed", "04  CROSS-LOAD BURN-IN VERIFIED")
         ]
         for idx, (key, title) in enumerate(phases):
             lbl = tk.Label(
@@ -110,7 +141,7 @@ class SweetSpotDashboardApp:
             self.phase_labels[key] = lbl
 
         # 6 Telemetry Metric Cards
-        cards_frame = tk.Frame(self.root, bg=BG_MAIN, padx=22, pady=10)
+        cards_frame = tk.Frame(self.root, bg=BG_MAIN, padx=22, pady=8)
         cards_frame.pack(fill="x")
 
         self.metric_vars = {}
@@ -119,7 +150,7 @@ class SweetSpotDashboardApp:
             ("vram_mhz", "GDDR6 CLOCK", "-- MHz", ACCENT_CYAN),
             ("hotspot_c", "HOTSPOT TEMP", "-- °C", ACCENT_WARN),
             ("power_w", "BOARD POWER", "-- W", TEXT_PRIMARY),
-            ("gflops", "COMPUTE LOAD", "-- GFLOPS", ACCENT_GREEN),
+            ("gflops", "THROUGHPUT", "-- GF/GBps", ACCENT_GREEN),
             ("eff", "EFFICIENCY", "-- GF/W", ACCENT_GREEN),
         ]
 
@@ -139,7 +170,7 @@ class SweetSpotDashboardApp:
             self.metric_vars[key] = val_var
             tk.Label(card, textvariable=val_var, font=("Consolas", 13, "bold"), fg=color, bg=BG_CARD).pack(anchor="w", pady=(3, 0))
 
-        # Terminal Output Console with Color Syntax Highlighting
+        # Terminal Output Console
         term_outer = tk.Frame(self.root, bg=BG_MAIN, padx=22, pady=4)
         term_outer.pack(fill="both", expand=True)
 
@@ -170,7 +201,7 @@ class SweetSpotDashboardApp:
         self.log_text.tag_config("hdr", foreground="#FFFFFF", font=("Consolas", 9, "bold"))
 
         # Bottom Control Bar
-        ctrl = tk.Frame(self.root, bg=BG_MAIN, padx=22, pady=14)
+        ctrl = tk.Frame(self.root, bg=BG_MAIN, padx=22, pady=12)
         ctrl.pack(fill="x", side="bottom")
 
         self.start_btn = tk.Button(
@@ -221,7 +252,7 @@ class SweetSpotDashboardApp:
         )
         self.log_btn.pack(side="left", padx=(10, 0))
 
-        self.append_log("Ready. Click 'START AUTONOMOUS SWEET-SPOT TUNING' to launch the GLSL 4.30 LDS Matrix stress engine.")
+        self.append_log("Ready. Select your Stability Preset above (Rock-Solid Gaming recommended) and click START.")
 
     def highlight_phase(self, active_phase):
         for key, lbl in self.phase_labels.items():
@@ -245,7 +276,7 @@ class SweetSpotDashboardApp:
             if "power_w" in data and data["power_w"] is not None:
                 self.metric_vars["power_w"].set(f"{int(data['power_w'])} W")
             if "gflops" in data and data["gflops"]:
-                self.metric_vars["gflops"].set(f"{data['gflops']} GF/s")
+                self.metric_vars["gflops"].set(f"{data['gflops']}")
             if "eff" in data and data["eff"]:
                 self.metric_vars["eff"].set(f"{data['eff']} GF/W")
         self.root.after(0, _update)
@@ -258,7 +289,7 @@ class SweetSpotDashboardApp:
                 tag = "ok"
             elif "[ERROR]" in line or "[FATAL" in line:
                 tag = "err"
-            elif "[!]" in line or "[STOP]" in line:
+            elif "[!]" in line or "[ECC" in line:
                 tag = "warn"
             elif "->" in line or "[OpenGL" in line:
                 tag = "tele"
@@ -277,18 +308,23 @@ class SweetSpotDashboardApp:
         if self.is_running:
             return
         self.is_running = True
-        self.start_btn.config(state="disabled", text="⏳  TUNING IN PROGRESS (GLSL 4.30 LDS MATRIX ACTIVE)...", bg="#374151")
+        chosen_mode = self.safety_mode_var.get()
+        self.start_btn.config(state="disabled", text="⏳  TUNING & SLOPE-ECC VERIFICATION IN PROGRESS...", bg="#374151")
         self.log_text.config(state="normal")
         self.log_text.delete("1.0", "end")
         self.log_text.config(state="disabled")
 
         def _worker():
-            tuner = RDNA4AutoTuner(log_callback=self.append_log, telemetry_callback=self.on_telemetry)
+            tuner = RDNA4AutoTuner(
+                log_callback=self.append_log,
+                telemetry_callback=self.on_telemetry,
+                safety_mode=chosen_mode
+            )
             ok = tuner.run()
             def _finish():
                 self.is_running = False
                 if ok:
-                    self.start_btn.config(state="normal", text="✔  SWEET-SPOT VERIFIED & APPLIED (CLICK TO RE-RUN)", bg=ACCENT_GREEN, fg="#000000")
+                    self.start_btn.config(state="normal", text="✔  BURN-IN VERIFIED & APPLIED (CLICK TO RE-RUN)", bg=ACCENT_GREEN, fg="#000000")
                 else:
                     self.start_btn.config(state="normal", text="▶  RETRY AUTONOMOUS SWEET-SPOT TUNING", bg=AMD_RED, fg="#FFFFFF")
             self.root.after(0, _finish)
