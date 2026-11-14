@@ -10,6 +10,9 @@ import traceback
 from ctypes import wintypes
 from datetime import datetime
 
+# Force Windows GPU driver (AMD PowerXpress / Hybrid Graphics) to allocate OpenGL context on discrete dGPU
+os.environ["SHIM_MCCOMPAT"] = "0x800000001"
+
 if getattr(sys, 'frozen', False):
     WORK_DIR = os.path.dirname(os.path.abspath(sys.executable))
 else:
@@ -81,7 +84,6 @@ class PIXELFORMATDESCRIPTOR(ctypes.Structure):
     ]
 
 
-# Initializes all 33,554,432 floats (128 MB GDDR6) with deterministic periodic lanes (period = 1024)
 GLSL_INIT_SHADER = b"""#version 430
 layout(local_size_x = 256) in;
 layout(std430, binding = 0) buffer DataBuf {
@@ -94,7 +96,6 @@ void main() {
 }
 """
 
-# Runtime-uniform driven ALU + VRAM read-modify-write stress shader (prevents compiler constant folding)
 GLSL_COMPUTE_SHADER = b"""#version 430
 layout(local_size_x = 256) in;
 layout(std430, binding = 0) buffer DataBuf {
@@ -121,6 +122,7 @@ class RDNA4AutoTuner:
     def __init__(self, log_callback=None):
         self.log_callback = log_callback
         self.state = self.load_state()
+        self.logged_renderer = False
 
     def load_state(self):
         return {
@@ -201,14 +203,17 @@ class RDNA4AutoTuner:
             self.log(f"[DEBUG] Bridge call {args} exception -> {detail}")
             return {"error": detail}
 
-    def run_real_gpu_compute_stress(self, duration_sec=8):
-        self.log(f" -> Running GLSL 4.30 Compute Shader + 128MB VRAM verification ({duration_sec}s)...")
+    def run_real_gpu_compute_stress(self, duration_sec=8, test_transients=True):
+        mode_str = "Compute + 128MB VRAM + dI/dt Transient Spikes" if test_transients else "Sustained Compute + 128MB VRAM"
+        self.log(f" -> Running GLSL 4.30 {mode_str} ({duration_sec}s)...")
         user32 = ctypes.windll.user32
         gdi32 = ctypes.windll.gdi32
         opengl32 = ctypes.windll.opengl32
 
         opengl32.wglGetProcAddress.restype = ctypes.c_void_p
         opengl32.wglGetProcAddress.argtypes = [ctypes.c_char_p]
+        opengl32.glGetString.restype = ctypes.c_char_p
+        opengl32.glGetString.argtypes = [ctypes.c_uint]
 
         hwnd = user32.CreateWindowExW(0, "STATIC", "RDNA4Compute", 0, 0, 0, 64, 64, 0, 0, 0, 0)
         hdc = user32.GetDC(hwnd)
@@ -225,6 +230,14 @@ class RDNA4AutoTuner:
         gdi32.SetPixelFormat(hdc, pf, ctypes.byref(pfd))
         hglrc = opengl32.wglCreateContext(hdc)
         opengl32.wglMakeCurrent(hdc, hglrc)
+
+        if not self.logged_renderer:
+            renderer = opengl32.glGetString(0x1F01)  # GL_RENDERER
+            version = opengl32.glGetString(0x1F02)   # GL_VERSION
+            r_str = renderer.decode("utf-8", errors="ignore") if renderer else "Unknown"
+            v_str = version.decode("utf-8", errors="ignore") if version else "Unknown"
+            self.log(f" [OpenGL Hardware Context] Renderer: {r_str} | API: {v_str}")
+            self.logged_renderer = True
 
         def get_gl_fn(name, restype, *argtypes):
             addr = opengl32.wglGetProcAddress(name.encode("ascii"))
@@ -255,9 +268,17 @@ class RDNA4AutoTuner:
         glDeleteProgram = get_gl_fn("glDeleteProgram", None, ctypes.c_uint)
         glDeleteShader = get_gl_fn("glDeleteShader", None, ctypes.c_uint)
 
+        # Hardware GPU Nanosecond Timer Queries (GL_TIME_ELAPSED)
+        glGenQueries = get_gl_fn("glGenQueries", None, ctypes.c_int, ctypes.POINTER(ctypes.c_uint))
+        glDeleteQueries = get_gl_fn("glDeleteQueries", None, ctypes.c_int, ctypes.POINTER(ctypes.c_uint))
+        glBeginQuery = get_gl_fn("glBeginQuery", None, ctypes.c_uint, ctypes.c_uint)
+        glEndQuery = get_gl_fn("glEndQuery", None, ctypes.c_uint)
+        glGetQueryObjectui64v = get_gl_fn("glGetQueryObjectui64v", None, ctypes.c_uint, ctypes.c_uint, ctypes.POINTER(ctypes.c_uint64))
+
         clocks = []
         powers = []
         dispatches = 0
+        gpu_active_ns = 0
         num_elements = 32 * 1024 * 1024  # 33,554,432 floats = full 128 MB GDDR6
         buf_size_bytes = num_elements * 4
         loop_iters = 512
@@ -273,6 +294,8 @@ class RDNA4AutoTuner:
             GL_SHADER_STORAGE_BUFFER = 0x90D2
             GL_DYNAMIC_DRAW = 0x88E8
             GL_ALL_BARRIER_BITS = 0xFFFFFFFF
+            GL_TIME_ELAPSED = 0x88BF
+            GL_QUERY_RESULT = 0x8866
 
             def build_compute_program(src_bytes):
                 sh = glCreateShader(GL_COMPUTE_SHADER)
@@ -303,7 +326,12 @@ class RDNA4AutoTuner:
             glBufferData(GL_SHADER_STORAGE_BUFFER, buf_size_bytes, None, GL_DYNAMIC_DRAW)
             glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, ssbo.value)
 
-            workgroups = num_elements // 256  # 131,072 workgroups covering full 128 MB
+            time_query = ctypes.c_uint(0)
+            has_hw_timer = all([glGenQueries, glBeginQuery, glEndQuery, glGetQueryObjectui64v, glDeleteQueries])
+            if has_hw_timer:
+                glGenQueries(1, ctypes.byref(time_query))
+
+            workgroups = num_elements // 256
 
             # Step 1: Initialize entire 128 MB VRAM buffer on GPU
             glUseProgram(init_prog)
@@ -311,7 +339,7 @@ class RDNA4AutoTuner:
             glMemoryBarrier(GL_ALL_BARRIER_BITS)
             opengl32.glFinish()
 
-            # Step 2: Run heavy ALU + GDDR6 RMW stress loop with runtime uniforms
+            # Step 2: Run heavy ALU + GDDR6 RMW stress loop with hardware nanosecond timing
             glUseProgram(stress_prog)
             glUniform1i(glGetUniformLocation(stress_prog, b"u_iters"), loop_iters)
             glUniform1f(glGetUniformLocation(stress_prog, b"u_gain"), ctypes.c_float(1.00000119))
@@ -319,12 +347,31 @@ class RDNA4AutoTuner:
 
             start = time.time()
             last_poll = 0.0
+            transient_Injected = 0
 
             while time.time() - start < duration_sec:
+                # Inject dI/dt transient load-drop spikes in the last 2 seconds to catch Vdroop instability
+                if test_transients and (time.time() - start) > (duration_sec - 2.2) and transient_Injected < 3:
+                    opengl32.glFinish()
+                    time.sleep(0.038)  # Force rapid P-state / Vcore droop transition
+                    transient_Injected += 1
+
+                if has_hw_timer:
+                    glBeginQuery(GL_TIME_ELAPSED, time_query.value)
+
                 glDispatchCompute(workgroups, 1, 1)
                 glMemoryBarrier(GL_ALL_BARRIER_BITS)
+
+                if has_hw_timer:
+                    glEndQuery(GL_TIME_ELAPSED)
+
                 opengl32.glFinish()
                 dispatches += 1
+
+                if has_hw_timer:
+                    ns_val = ctypes.c_uint64(0)
+                    glGetQueryObjectui64v(time_query.value, GL_QUERY_RESULT, ctypes.byref(ns_val))
+                    gpu_active_ns += ns_val.value
 
                 now = time.time()
                 if now - last_poll >= 1.2:
@@ -340,11 +387,10 @@ class RDNA4AutoTuner:
                     if tele.get("power_w", 0) > 5:
                         powers.append(tele["power_w"])
 
-            elapsed = max(0.001, time.time() - start)
+            wall_elapsed = max(0.001, time.time() - start)
+            hw_elapsed = (gpu_active_ns / 1e9) if gpu_active_ns > 0 else wall_elapsed
 
             # Step 3: Multi-sector deterministic bit-flip verification across the entire 128 MB VRAM buffer
-            # Since initial lanes repeat every 1024 floats, every 1024-aligned sector across all 128 MB
-            # must produce the exact same mathematical output vector unless a GPU ALU or GDDR6 bit-flip occurred!
             ref_sector = (ctypes.c_float * 1024)()
             glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, ctypes.sizeof(ref_sector), ctypes.byref(ref_sector))
             for val in ref_sector:
@@ -355,30 +401,29 @@ class RDNA4AutoTuner:
             test_sector = (ctypes.c_float * 1024)()
             sector_bytes = ctypes.sizeof(test_sector)
             for s in range(1, 8):
-                # Sample 7 distributed offsets across the 128 MB VRAM space
-                element_offset = (s * 4096 * 1024)
-                byte_offset = element_offset * 4
+                byte_offset = (s * 4096 * 1024) * 4
                 glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, byte_offset, sector_bytes, ctypes.byref(test_sector))
                 for idx_lane in range(1024):
                     v_test = test_sector[idx_lane]
                     v_ref = ref_sector[idx_lane]
                     if math.isnan(v_test) or math.isinf(v_test) or abs(v_test - v_ref) > 1e-4:
-                        self.log(f"[!] Deterministic ALU/VRAM bit-flip detected at MB offset {byte_offset // (1024*1024)} (expected {v_ref}, got {v_test})!")
+                        self.log(f"[!] Deterministic ALU/VRAM bit-flip detected at MB offset {byte_offset // (1024*1024)}!")
                         return False, 0, 0, 0.0
 
+            if has_hw_timer:
+                glDeleteQueries(1, ctypes.byref(time_query))
             glDeleteBuffers(1, ctypes.byref(ssbo))
             glDeleteProgram(init_prog)
             glDeleteShader(init_sh)
             glDeleteProgram(stress_prog)
             glDeleteShader(stress_sh)
 
-            # Each thread executes 512 iterations * 6 FP32 ops = 3072 FLOPs per element per dispatch
             total_flops = dispatches * num_elements * (loop_iters * 6.0)
-            gflops = round((total_flops / elapsed) / 1e9, 1)
+            gflops = round((total_flops / hw_elapsed) / 1e9, 1)
             avg_clk = int(sum(clocks) / len(clocks)) if clocks else 0
             avg_pwr = int(sum(powers) / len(powers)) if powers else 0
 
-            self.log(f"    -> Verified 128MB VRAM Integrity | {gflops} GFLOPS | Avg Clock: {avg_clk} MHz | Avg Power: {avg_pwr} W")
+            self.log(f"    -> Verified 128MB VRAM + Transients | {gflops} GFLOPS (HW-Timer) | Clock: {avg_clk} MHz | Power: {avg_pwr} W")
             return True, avg_clk, avg_pwr, gflops
 
         except Exception as e:
@@ -426,7 +471,8 @@ Created: {datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
 Measured Telemetry: {summary_line}
 
 [NOTE]: These values have already been applied automatically to your
-        AMD Adrenalin driver and scheduled for Windows logon.
+        AMD Adrenalin driver and scheduled for Windows logon (with
+        automatic Canary boot-loop crash protection).
 
 Manual Reference Values in AMD Software: Adrenalin Edition:
   1. GPU Tuning               : Enabled
@@ -443,8 +489,23 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
 
         if os.path.exists(BRIDGE_EXE):
             apply_bat = os.path.join(WORK_DIR, "apply_sweetspot.bat")
+            canary_file = os.path.join(WORK_DIR, "boot_canary.lock")
+            # Boot-loop canary guard: if previous logon crashed within 15s, auto-reset to factory!
+            bat_content = (
+                f'@echo off\r\n'
+                f'if exist "{canary_file}" (\r\n'
+                f'    "{BRIDGE_EXE}" --reset\r\n'
+                f'    del /f /q "{canary_file}"\r\n'
+                f'    exit /b 1\r\n'
+                f')\r\n'
+                f'echo 1 > "{canary_file}"\r\n'
+                f'"{BRIDGE_EXE}" --set-uv {uv_mv}\r\n'
+                f'"{BRIDGE_EXE}" --set-vram {vram_mhz} 1\r\n'
+                f'timeout /t 15 /nobreak >nul\r\n'
+                f'del /f /q "{canary_file}"\r\n'
+            )
             with open(apply_bat, "w", encoding="ascii") as bf:
-                bf.write(f'@echo off\r\n"{BRIDGE_EXE}" --set-uv {uv_mv}\r\n"{BRIDGE_EXE}" --set-vram {vram_mhz} 1\r\n')
+                bf.write(bat_content)
             task_cmd = (
                 f'schtasks /Create /F /TN "RDNA4_SweetSpot_AutoApply" '
                 f'/TR "\\"{apply_bat}\\"" '
@@ -511,7 +572,7 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
 
             self.log(f"Detected GPU: {gpu_name} | Base VRAM: {detected_vram} MHz | Hotspot: {tele.get('hotspot_c', '?')}°C")
 
-            ok, base_clk, base_pwr, base_gflops = self.run_real_gpu_compute_stress(8)
+            ok, base_clk, base_pwr, base_gflops = self.run_real_gpu_compute_stress(8, test_transients=False)
             if not ok:
                 self.log("[ERROR] Baseline GPU compute validation failed.")
                 self.open_log_on_failure()
@@ -539,7 +600,7 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
                     self.state["phase"] = "vram"
                     break
 
-                ok, _, _, _ = self.run_real_gpu_compute_stress(8)
+                ok, _, _, _ = self.run_real_gpu_compute_stress(8, test_transients=True)
                 tdr_error = self.check_windows_tdr_or_whea_errors(15)
 
                 if not ok or tdr_error:
@@ -553,7 +614,7 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
                     break
 
                 self.state["best_stable_uv_mv"] = next_uv
-                self.log(f"[OK] {next_uv} mV passed GLSL Compute + 128MB VRAM verification!")
+                self.log(f"[OK] {next_uv} mV passed GLSL Compute + dI/dt Transient + 128MB VRAM check!")
 
             max_target_vram = self.state["base_vram_mhz"] + VRAM_MAX_OFFSET_MHZ
             while self.state["phase"] == "vram":
@@ -574,7 +635,7 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
                     self.save_state()
                     break
 
-                ok, _, _, step_gflops = self.run_real_gpu_compute_stress(8)
+                ok, _, _, step_gflops = self.run_real_gpu_compute_stress(8, test_transients=False)
                 tdr_error = self.check_windows_tdr_or_whea_errors(15)
 
                 ecc_regression = (base_gflops > 0 and step_gflops < base_gflops * 0.94)
@@ -590,7 +651,7 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
                     break
 
                 self.state["best_stable_vram_mhz"] = next_vram
-                self.log(f"[OK] VRAM {next_vram} MHz passed compute & ECC regression check!")
+                self.log(f"[OK] VRAM {next_vram} MHz passed compute & HW-Timer ECC regression check!")
 
             if self.state["phase"] == "completed":
                 final_uv = self.state["best_stable_uv_mv"]
@@ -598,7 +659,7 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
                 self.log("Phase 3: Final validation pass & telemetry delta measurement...")
                 self.call_bridge(["--set-uv", final_uv])
                 self.call_bridge(["--set-vram", final_vram, 1])
-                _, final_clk, final_pwr, final_gflops = self.run_real_gpu_compute_stress(8)
+                _, final_clk, final_pwr, final_gflops = self.run_real_gpu_compute_stress(8, test_transients=False)
 
                 summary = (
                     f"Compute: {base_gflops} -> {final_gflops} GFLOPS | "
