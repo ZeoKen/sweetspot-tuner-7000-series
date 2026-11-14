@@ -1,4 +1,4 @@
-﻿import json
+import json
 import os
 import re
 import subprocess
@@ -24,6 +24,18 @@ SAFETY_MARGIN_MV = 10
 VRAM_STEP_MHZ = 20
 VRAM_MAX_OFFSET_MHZ = 320
 SAFETY_MARGIN_MHZ = 20
+
+
+def detect_radeon_gpu_name():
+    try:
+        cmd = "Get-CimInstance Win32_VideoController | Where-Object { .Name -match 'Radeon' } | Select-Object -First 1 -ExpandProperty Name"
+        res = subprocess.run(["powershell", "-NoProfile", "-Command", cmd], capture_output=True, text=True, timeout=8)
+        name = res.stdout.strip()
+        if name:
+            return name
+    except Exception:
+        pass
+    return "AMD Radeon RDNA 4 GPU"
 
 
 class RDNA4AutoTuner:
@@ -68,7 +80,7 @@ class RDNA4AutoTuner:
     def check_windows_tdr_or_whea_errors(self, since_seconds=30):
         ps_cmd = (
             f"Get-WinEvent -FilterHashtable @{{LogName='System'; StartTime=(Get-Date).AddSeconds(-{since_seconds})}} "
-            f"-ErrorAction SilentlyContinue | Where-Object {{ $_.Id -eq 4101 -or $_.ProviderName -match 'amduw|Display|WHEA' }} | Measure-Object | Select-Object -ExpandProperty Count"
+            f"-ErrorAction SilentlyContinue | Where-Object {{ .Id -eq 4101 -or .ProviderName -match 'amduw|Display|WHEA' }} | Measure-Object | Select-Object -ExpandProperty Count"
         )
         try:
             res = subprocess.run(["powershell", "-NoProfile", "-Command", ps_cmd], capture_output=True, text=True, timeout=10)
@@ -86,14 +98,13 @@ class RDNA4AutoTuner:
                 return {"error": res.stderr.strip() or "Empty response from ADLX bridge"}
             return json.loads(out)
         except Exception as e:
-            return {"error": str(e)}
+            return {"error": f"{str(e)} | Output: {res.stdout.strip() if 'res' in locals() else ''}"}
 
     def run_vulkan_compute_stress(self):
         self.log(" -> Running stability & telemetry validation loop...")
-        start_time = time.time()
         try:
             for _ in range(4):
-                tele = self.call_bridge(["status"])
+                tele = self.call_bridge(["--status"])
                 if "error" in tele:
                     return -1.0
                 if tele.get("hotspot_c", 0) >= MAX_HOTSPOT_TEMP_C:
@@ -107,7 +118,9 @@ class RDNA4AutoTuner:
             return -1.0
 
     def export_adrenalin_profile_and_autostart(self, uv_mv, vram_mhz, gain_pct):
-        self.call_bridge(["apply", uv_mv, vram_mhz, 1, 0])
+        self.call_bridge(["--set-uv", uv_mv])
+        self.call_bridge(["--set-vram", vram_mhz, 1])
+
         gpu_name = self.state.get("gpu_name", "AMD Radeon RDNA 4 GPU")
         safe_tag = re.sub(r'[^A-Za-z0-9]', '', gpu_name) or "RDNA4"
 
@@ -156,15 +169,17 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
             f.write(cheatsheet)
 
         if os.path.exists(BRIDGE_EXE):
+            apply_bat = os.path.join(WORK_DIR, "apply_sweetspot.bat")
+            with open(apply_bat, "w", encoding="ascii") as bf:
+                bf.write(f'@echo off\r\n"{BRIDGE_EXE}" --set-uv {uv_mv}\r\n"{BRIDGE_EXE}" --set-vram {vram_mhz} 1\r\n')
             task_cmd = (
                 f'schtasks /Create /F /TN "RDNA4_SweetSpot_AutoApply" '
-                f'/TR "\\"{BRIDGE_EXE}\\" apply {uv_mv} {vram_mhz} 1 0" '
+                f'/TR "\\"{apply_bat}\\"" '
                 f'/SC ONLOGON /RL HIGHEST'
             )
             subprocess.run(task_cmd, shell=True, capture_output=True)
 
     def run(self):
-        # Reset fresh state on each new run
         if os.path.exists(STATE_FILE):
             os.remove(STATE_FILE)
         self.state = self.load_state()
@@ -174,18 +189,18 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
         self.log("=" * 55)
 
         self.log("Phase 0: Detecting RDNA 4 hardware & measuring baseline...")
-        reset_res = self.call_bridge(["reset"])
+        reset_res = self.call_bridge(["--reset"])
         if "error" in reset_res:
             self.log(f"[ERROR] ADLX Bridge failed: {reset_res['error']}")
             return False
 
         time.sleep(1.0)
-        tele = self.call_bridge(["status"])
+        tele = self.call_bridge(["--status"])
         if "error" in tele:
             self.log(f"[ERROR] Could not read GPU telemetry: {tele['error']}")
             return False
 
-        gpu_name = tele.get("gpu_name", "AMD Radeon RDNA 4 GPU")
+        gpu_name = tele.get("gpu_name") or detect_radeon_gpu_name()
         self.state["gpu_name"] = gpu_name
         detected_vram = tele.get("vram_mhz", 2500)
         if detected_vram < 1000:
@@ -219,7 +234,7 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
             self.save_state()
 
             self.log(f"Testing Undervolt: {next_uv} mV @ {self.state['best_stable_vram_mhz']} MHz...")
-            apply_res = self.call_bridge(["apply", next_uv, self.state["best_stable_vram_mhz"], 0, 0])
+            apply_res = self.call_bridge(["--set-uv", next_uv])
             if "error" in apply_res:
                 self.log(f"[!] Driver rejected {next_uv} mV. Locking previous stable offset.")
                 self.state["phase"] = "vram"
@@ -233,6 +248,7 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
                 safe_uv = min(0, self.state["best_stable_uv_mv"] + SAFETY_MARGIN_MV)
                 self.state["best_stable_uv_mv"] = safe_uv
                 self.state["current_uv_mv"] = safe_uv
+                self.call_bridge(["--set-uv", safe_uv])
                 self.state["in_flight"] = False
                 self.state["phase"] = "vram"
                 self.save_state()
@@ -256,7 +272,7 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
             self.save_state()
 
             self.log(f"Testing VRAM Clock: {next_vram} MHz (Fast Timing)...")
-            apply_res = self.call_bridge(["apply", self.state["best_stable_uv_mv"], next_vram, 1, 0])
+            apply_res = self.call_bridge(["--set-vram", next_vram, 1])
             if "error" in apply_res:
                 self.log(f"[!] Driver max VRAM limit reached before {next_vram} MHz.")
                 self.state["phase"] = "completed"
@@ -270,6 +286,7 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
                 self.log(f"[STOP] VRAM limit reached at {next_vram} MHz. Backing off -{SAFETY_MARGIN_MHZ} MHz.")
                 safe_vram = max(self.state["base_vram_mhz"], self.state["best_stable_vram_mhz"] - SAFETY_MARGIN_MHZ)
                 self.state["best_stable_vram_mhz"] = safe_vram
+                self.call_bridge(["--set-vram", safe_vram, 1])
                 self.state["in_flight"] = False
                 self.state["phase"] = "completed"
                 self.save_state()
