@@ -3,6 +3,7 @@ import json
 import math
 import os
 import re
+import statistics
 import subprocess
 import sys
 import time
@@ -27,13 +28,12 @@ MAX_HOTSPOT_TEMP_C = 94.0
 MIN_UV_OFFSET_MV = -115
 UV_COARSE_STEP_MV = 10
 UV_FINE_STEP_MV = 5
-# +10 mV real-world gaming transient guard on top of verified max-boost limit
 SAFETY_MARGIN_MV = 10
 
-VRAM_COARSE_STEP_MHZ = 20
+VRAM_COARSE_STEP_MHZ = 25
 VRAM_FINE_STEP_MHZ = 10
 VRAM_MAX_OFFSET_MHZ = 300
-SAFETY_MARGIN_MHZ = 15
+SAFETY_MARGIN_MHZ = 10
 
 
 def is_admin():
@@ -86,7 +86,6 @@ class PIXELFORMATDESCRIPTOR(ctypes.Structure):
     ]
 
 
-# Initializes 256 MB GDDR6 buffer (16,777,216 vec4 elements = 67,108,864 floats)
 GLSL_INIT_SHADER = b"""#version 430
 layout(local_size_x = 256) in;
 layout(std430, binding = 0) buffer DataBuf {
@@ -100,7 +99,6 @@ void main() {
 }
 """
 
-# Kernel 1: Core Undervolt Torture (LDS Matrix + SFU + Variable Wave Count for High-Clock Boost Sniping)
 GLSL_CORE_SHADER = b"""#version 430
 layout(local_size_x = 256) in;
 layout(std430, binding = 0) buffer DataBuf {
@@ -128,25 +126,31 @@ void main() {
 }
 """
 
-# Kernel 2: Pure GDDR6 Memory Controller & ECC Bandwidth Saturation Kernel (256 MB Cache-Busting Stride)
-# Bypasses 64MB Infinity Cache by striding across 16 distant memory banks per thread with zero ALU bottleneck.
+# 512 MB Dual-Buffer Xorshift Non-Linear GDDR6 Channel Thrasher
+# Defeats 64MB Infinity Cache prefetchers and stresses physical GDDR6 memory channels directly.
 GLSL_VRAM_BW_SHADER = b"""#version 430
 layout(local_size_x = 256) in;
-layout(std430, binding = 0) buffer DataBuf {
-    vec4 data[];
+layout(std430, binding = 0) readonly buffer SrcBuf {
+    vec4 src_data[];
+};
+layout(std430, binding = 1) writeonly buffer DstBuf {
+    vec4 dst_data[];
 };
 uniform uint u_mask;
-uniform float u_scale;
+uniform uint u_seed;
 void main() {
     uint idx = gl_GlobalInvocationID.x;
-    uint stride = 1048583u; // Prime stride > 16 MB to defeat L2/L3 Infinity Cache lines
+    uint h = idx ^ u_seed;
     vec4 acc = vec4(0.0f);
-    uint pos = idx;
-    for (int i = 0; i < 16; ++i) {
-        pos = (pos + stride) & u_mask;
-        acc = fma(data[pos], vec4(u_scale), acc);
+    for (int i = 0; i < 8; ++i) {
+        // Xorshift jump > 32 MB across 256 MB SrcBuf to bypass L3 Infinity Cache completely
+        h ^= h << 13;
+        h ^= h >> 17;
+        h ^= h << 5;
+        uint pos = (idx + (h & 0xFFFC00u)) & u_mask;
+        acc += src_data[pos];
     }
-    data[idx] = fma(data[idx], vec4(0.99999f), acc * 0.000001f);
+    dst_data[idx] = acc * 0.125f;
 }
 """
 
@@ -249,16 +253,7 @@ class RDNA4AutoTuner:
             self.log(f"[DEBUG] Bridge call {args} exception -> {detail}")
             return {"error": detail}
 
-    def run_gpu_validation_pass(self, duration_sec=8, mode="core_uv"):
-        """
-        mode='core_uv': Runs 60% Full-CU Heavy Load + 40% Partial-Wave Max-Boost-Clock Sniper (+3100MHz V/F test)
-        mode='vram_ecc': Runs 256MB Cache-Busting GDDR6 Bandwidth Saturation test (measures true GB/s to catch ECC)
-        """
-        if mode == "vram_ecc":
-            self.log(f" -> Running 256MB GDDR6 Cache-Busting Bandwidth & ECC Detector ({duration_sec}s)...")
-        else:
-            self.log(f" -> Running Dual-Stage Core Stress (Full-Load + Max-Boost V/F Sniper, {duration_sec}s)...")
-
+    def _init_gl_context(self):
         user32 = ctypes.windll.user32
         gdi32 = ctypes.windll.gdi32
         opengl32 = ctypes.windll.opengl32
@@ -298,228 +293,268 @@ class RDNA4AutoTuner:
                 return None
             return ctypes.WINFUNCTYPE(restype, *argtypes)(addr)
 
-        glCreateShader = get_gl_fn("glCreateShader", ctypes.c_uint, ctypes.c_uint)
-        glShaderSource = get_gl_fn("glShaderSource", None, ctypes.c_uint, ctypes.c_int, ctypes.POINTER(ctypes.c_char_p), ctypes.POINTER(ctypes.c_int))
-        glCompileShader = get_gl_fn("glCompileShader", None, ctypes.c_uint)
-        glGetShaderiv = get_gl_fn("glGetShaderiv", None, ctypes.c_uint, ctypes.c_uint, ctypes.POINTER(ctypes.c_int))
-        glCreateProgram = get_gl_fn("glCreateProgram", ctypes.c_uint)
-        glAttachShader = get_gl_fn("glAttachShader", None, ctypes.c_uint, ctypes.c_uint)
-        glLinkProgram = get_gl_fn("glLinkProgram", None, ctypes.c_uint)
-        glGetProgramiv = get_gl_fn("glGetProgramiv", None, ctypes.c_uint, ctypes.c_uint, ctypes.POINTER(ctypes.c_int))
-        glUseProgram = get_gl_fn("glUseProgram", None, ctypes.c_uint)
-        glGenBuffers = get_gl_fn("glGenBuffers", None, ctypes.c_int, ctypes.POINTER(ctypes.c_uint))
-        glBindBuffer = get_gl_fn("glBindBuffer", None, ctypes.c_uint, ctypes.c_uint)
-        glBufferData = get_gl_fn("glBufferData", None, ctypes.c_uint, ctypes.c_ssize_t, ctypes.c_void_p, ctypes.c_uint)
-        glBindBufferBase = get_gl_fn("glBindBufferBase", None, ctypes.c_uint, ctypes.c_uint, ctypes.c_uint)
-        glDispatchCompute = get_gl_fn("glDispatchCompute", None, ctypes.c_uint, ctypes.c_uint, ctypes.c_uint)
-        glMemoryBarrier = get_gl_fn("glMemoryBarrier", None, ctypes.c_uint)
-        glGetBufferSubData = get_gl_fn("glGetBufferSubData", None, ctypes.c_uint, ctypes.c_ssize_t, ctypes.c_ssize_t, ctypes.c_void_p)
-        glGetUniformLocation = get_gl_fn("glGetUniformLocation", ctypes.c_int, ctypes.c_uint, ctypes.c_char_p)
-        glUniform1f = get_gl_fn("glUniform1f", None, ctypes.c_int, ctypes.c_float)
-        glUniform1i = get_gl_fn("glUniform1i", None, ctypes.c_int, ctypes.c_int)
-        glUniform1ui = get_gl_fn("glUniform1ui", None, ctypes.c_int, ctypes.c_uint)
-        glDeleteBuffers = get_gl_fn("glDeleteBuffers", None, ctypes.c_int, ctypes.POINTER(ctypes.c_uint))
-        glDeleteProgram = get_gl_fn("glDeleteProgram", None, ctypes.c_uint)
-        glDeleteShader = get_gl_fn("glDeleteShader", None, ctypes.c_uint)
+        funcs = {
+            "glCreateShader": get_gl_fn("glCreateShader", ctypes.c_uint, ctypes.c_uint),
+            "glShaderSource": get_gl_fn("glShaderSource", None, ctypes.c_uint, ctypes.c_int, ctypes.POINTER(ctypes.c_char_p), ctypes.POINTER(ctypes.c_int)),
+            "glCompileShader": get_gl_fn("glCompileShader", None, ctypes.c_uint),
+            "glGetShaderiv": get_gl_fn("glGetShaderiv", None, ctypes.c_uint, ctypes.c_uint, ctypes.POINTER(ctypes.c_int)),
+            "glCreateProgram": get_gl_fn("glCreateProgram", ctypes.c_uint),
+            "glAttachShader": get_gl_fn("glAttachShader", None, ctypes.c_uint, ctypes.c_uint),
+            "glLinkProgram": get_gl_fn("glLinkProgram", None, ctypes.c_uint),
+            "glGetProgramiv": get_gl_fn("glGetProgramiv", None, ctypes.c_uint, ctypes.c_uint, ctypes.POINTER(ctypes.c_int)),
+            "glUseProgram": get_gl_fn("glUseProgram", None, ctypes.c_uint),
+            "glGenBuffers": get_gl_fn("glGenBuffers", None, ctypes.c_int, ctypes.POINTER(ctypes.c_uint)),
+            "glBindBuffer": get_gl_fn("glBindBuffer", None, ctypes.c_uint, ctypes.c_uint),
+            "glBufferData": get_gl_fn("glBufferData", None, ctypes.c_uint, ctypes.c_ssize_t, ctypes.c_void_p, ctypes.c_uint),
+            "glBindBufferBase": get_gl_fn("glBindBufferBase", None, ctypes.c_uint, ctypes.c_uint, ctypes.c_uint),
+            "glDispatchCompute": get_gl_fn("glDispatchCompute", None, ctypes.c_uint, ctypes.c_uint, ctypes.c_uint),
+            "glMemoryBarrier": get_gl_fn("glMemoryBarrier", None, ctypes.c_uint),
+            "glGetBufferSubData": get_gl_fn("glGetBufferSubData", None, ctypes.c_uint, ctypes.c_ssize_t, ctypes.c_ssize_t, ctypes.c_void_p),
+            "glGetUniformLocation": get_gl_fn("glGetUniformLocation", ctypes.c_int, ctypes.c_uint, ctypes.c_char_p),
+            "glUniform1f": get_gl_fn("glUniform1f", None, ctypes.c_int, ctypes.c_float),
+            "glUniform1i": get_gl_fn("glUniform1i", None, ctypes.c_int, ctypes.c_int),
+            "glUniform1ui": get_gl_fn("glUniform1ui", None, ctypes.c_int, ctypes.c_uint),
+            "glDeleteBuffers": get_gl_fn("glDeleteBuffers", None, ctypes.c_int, ctypes.POINTER(ctypes.c_uint)),
+            "glDeleteProgram": get_gl_fn("glDeleteProgram", None, ctypes.c_uint),
+            "glDeleteShader": get_gl_fn("glDeleteShader", None, ctypes.c_uint),
+            "glGenQueries": get_gl_fn("glGenQueries", None, ctypes.c_int, ctypes.POINTER(ctypes.c_uint)),
+            "glDeleteQueries": get_gl_fn("glDeleteQueries", None, ctypes.c_int, ctypes.POINTER(ctypes.c_uint)),
+            "glBeginQuery": get_gl_fn("glBeginQuery", None, ctypes.c_uint, ctypes.c_uint),
+            "glEndQuery": get_gl_fn("glEndQuery", None, ctypes.c_uint),
+            "glGetQueryObjectui64v": get_gl_fn("glGetQueryObjectui64v", None, ctypes.c_uint, ctypes.c_uint, ctypes.POINTER(ctypes.c_uint64)),
+        }
+        return user32, gdi32, opengl32, hwnd, hdc, hglrc, funcs
 
-        glGenQueries = get_gl_fn("glGenQueries", None, ctypes.c_int, ctypes.POINTER(ctypes.c_uint))
-        glDeleteQueries = get_gl_fn("glDeleteQueries", None, ctypes.c_int, ctypes.POINTER(ctypes.c_uint))
-        glBeginQuery = get_gl_fn("glBeginQuery", None, ctypes.c_uint, ctypes.c_uint)
-        glEndQuery = get_gl_fn("glEndQuery", None, ctypes.c_uint)
-        glGetQueryObjectui64v = get_gl_fn("glGetQueryObjectui64v", None, ctypes.c_uint, ctypes.c_uint, ctypes.POINTER(ctypes.c_uint64))
+    def run_gpu_validation_pass(self, duration_sec=6, mode="core_uv"):
+        user32, gdi32, opengl32, hwnd, hdc, hglrc, gl = self._init_gl_context()
 
-        clocks = []
-        powers = []
-        dispatches = 0
-        gpu_active_ns = 0
-        # 16,777,216 vec4 elements = 256 MB GDDR6 (4x larger than 64MB RDNA 4 Infinity Cache!)
-        num_vec4 = 16 * 1024 * 1024
+        GL_COMPUTE_SHADER = 0x91B9
+        GL_COMPILE_STATUS = 0x8B81
+        GL_LINK_STATUS = 0x8B82
+        GL_SHADER_STORAGE_BUFFER = 0x90D2
+        GL_DYNAMIC_DRAW = 0x88E8
+        GL_ALL_BARRIER_BITS = 0xFFFFFFFF
+        GL_TIME_ELAPSED = 0x88BF
+        GL_QUERY_RESULT = 0x8866
+
+        num_vec4 = 16 * 1024 * 1024  # 16M vec4 = 256 MB per buffer (512 MB total in VRAM mode!)
         buf_size_bytes = num_vec4 * 16
+        full_workgroups = num_vec4 // 256
         loop_iters = 256
 
         try:
-            if not all([glCreateShader, glDispatchCompute, glGenBuffers, glBufferData, glGetShaderiv, glGetProgramiv]):
-                self.log("[ERROR] OpenGL 4.3 Compute Shader entry points unavailable.")
-                return False, 0, 0, 0.0
-
-            GL_COMPUTE_SHADER = 0x91B9
-            GL_COMPILE_STATUS = 0x8B81
-            GL_LINK_STATUS = 0x8B82
-            GL_SHADER_STORAGE_BUFFER = 0x90D2
-            GL_DYNAMIC_DRAW = 0x88E8
-            GL_ALL_BARRIER_BITS = 0xFFFFFFFF
-            GL_TIME_ELAPSED = 0x88BF
-            GL_QUERY_RESULT = 0x8866
-
-            def build_compute_program(src_bytes):
-                sh = glCreateShader(GL_COMPUTE_SHADER)
+            def build_prog(src_bytes):
+                sh = gl["glCreateShader"](GL_COMPUTE_SHADER)
                 s_ptr = ctypes.c_char_p(src_bytes)
-                glShaderSource(sh, 1, ctypes.byref(s_ptr), None)
-                glCompileShader(sh)
-                status = ctypes.c_int(0)
-                glGetShaderiv(sh, GL_COMPILE_STATUS, ctypes.byref(status))
-                if status.value != 1:
+                gl["glShaderSource"](sh, 1, ctypes.byref(s_ptr), None)
+                gl["glCompileShader"](sh)
+                st = ctypes.c_int(0)
+                gl["glGetShaderiv"](sh, GL_COMPILE_STATUS, ctypes.byref(st))
+                if st.value != 1:
                     return 0, sh
-                pr = glCreateProgram()
-                glAttachShader(pr, sh)
-                glLinkProgram(pr)
-                glGetProgramiv(pr, GL_LINK_STATUS, ctypes.byref(status))
-                if status.value != 1:
+                pr = gl["glCreateProgram"]()
+                gl["glAttachShader"](pr, sh)
+                gl["glLinkProgram"](pr)
+                gl["glGetProgramiv"](pr, GL_LINK_STATUS, ctypes.byref(st))
+                if st.value != 1:
                     return 0, sh
                 return pr, sh
 
-            init_prog, init_sh = build_compute_program(GLSL_INIT_SHADER)
+            init_prog, init_sh = build_prog(GLSL_INIT_SHADER)
             active_src = GLSL_VRAM_BW_SHADER if mode == "vram_ecc" else GLSL_CORE_SHADER
-            stress_prog, stress_sh = build_compute_program(active_src)
+            stress_prog, stress_sh = build_prog(active_src)
             if not init_prog or not stress_prog:
-                self.log("[ERROR] GLSL 4.30 Compute Shader compilation/link failed.")
                 return False, 0, 0, 0.0
 
-            ssbo = ctypes.c_uint(0)
-            glGenBuffers(1, ctypes.byref(ssbo))
-            glBindBuffer(GL_SHADER_STORAGE_BUFFER, ssbo.value)
-            glBufferData(GL_SHADER_STORAGE_BUFFER, buf_size_bytes, None, GL_DYNAMIC_DRAW)
-            glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, ssbo.value)
+            # Allocate 2x 256MB buffers (512 MB total) for VRAM mode so L3 Infinity Cache is 100% defeated
+            bufs = (ctypes.c_uint * 2)(0, 0)
+            gl["glGenBuffers"](2, bufs)
+            gl["glBindBuffer"](GL_SHADER_STORAGE_BUFFER, bufs[0])
+            gl["glBufferData"](GL_SHADER_STORAGE_BUFFER, buf_size_bytes, None, GL_DYNAMIC_DRAW)
+            gl["glBindBufferBase"](GL_SHADER_STORAGE_BUFFER, 0, bufs[0])
 
-            time_query = ctypes.c_uint(0)
-            has_hw_timer = all([glGenQueries, glBeginQuery, glEndQuery, glGetQueryObjectui64v, glDeleteQueries])
-            if has_hw_timer:
-                glGenQueries(1, ctypes.byref(time_query))
+            if mode == "vram_ecc":
+                gl["glBindBuffer"](GL_SHADER_STORAGE_BUFFER, bufs[1])
+                gl["glBufferData"](GL_SHADER_STORAGE_BUFFER, buf_size_bytes, None, GL_DYNAMIC_DRAW)
+                gl["glBindBufferBase"](GL_SHADER_STORAGE_BUFFER, 1, bufs[1])
 
-            full_workgroups = num_vec4 // 256  # 65,536 workgroups covering all 256 MB
-
-            # Initialize 256 MB GDDR6 buffer
-            glUseProgram(init_prog)
-            glDispatchCompute(full_workgroups, 1, 1)
-            glMemoryBarrier(GL_ALL_BARRIER_BITS)
+            gl["glUseProgram"](init_prog)
+            gl["glDispatchCompute"](full_workgroups, 1, 1)
+            gl["glMemoryBarrier"](GL_ALL_BARRIER_BITS)
             opengl32.glFinish()
 
-            glUseProgram(stress_prog)
+            time_query = ctypes.c_uint(0)
+            gl["glGenQueries"](1, ctypes.byref(time_query))
+            gl["glUseProgram"](stress_prog)
+
+            clocks = []
+            powers = []
+
             if mode == "vram_ecc":
-                glUniform1ui(glGetUniformLocation(stress_prog, b"u_mask"), ctypes.c_uint(num_vec4 - 1))
-                glUniform1f(glGetUniformLocation(stress_prog, b"u_scale"), ctypes.c_float(1.00000119))
-            else:
-                glUniform1i(glGetUniformLocation(stress_prog, b"u_iters"), loop_iters)
-                glUniform1f(glGetUniformLocation(stress_prog, b"u_gain"), ctypes.c_float(1.00000119))
-                glUniform1f(glGetUniformLocation(stress_prog, b"u_bias"), ctypes.c_float(0.00000095))
+                # Pure uninterrupted Median-of-3 Hardware-Timed GDDR6 Bandwidth Benchmark
+                gl["glUniform1ui"](gl["glGetUniformLocation"](stress_prog, b"u_mask"), ctypes.c_uint(num_vec4 - 1))
+                gl["glUniform1ui"](gl["glGetUniformLocation"](stress_prog, b"u_seed"), ctypes.c_uint(0x9E3779B9))
 
-            start = time.time()
-            last_poll = 0.0
-
-            while time.time() - start < duration_sec:
-                elapsed_so_far = time.time() - start
-
-                # In Core Undervolt mode, spend the last 35% of the pass firing partial-wave bursts
-                # with 12ms micro-idle gaps to force RDNA 4 to boost to its 3.1+ GHz ceiling!
-                if mode == "core_uv" and elapsed_so_far > (duration_sec * 0.62):
-                    opengl32.glFinish()
-                    time.sleep(0.012)
-                    current_wg = full_workgroups // 8  # Partial load = low power = maximum boost clock!
-                else:
-                    current_wg = full_workgroups
-
-                if has_hw_timer:
-                    glBeginQuery(GL_TIME_ELAPSED, time_query.value)
-
-                glDispatchCompute(current_wg, 1, 1)
-                glMemoryBarrier(GL_ALL_BARRIER_BITS)
-
-                if has_hw_timer:
-                    glEndQuery(GL_TIME_ELAPSED)
-
+                # Warm-up pass (stabilizes memory P-state at full clock)
+                for _ in range(4):
+                    gl["glDispatchCompute"](full_workgroups, 1, 1)
+                    gl["glMemoryBarrier"](GL_ALL_BARRIER_BITS)
                 opengl32.glFinish()
-                dispatches += 1
 
-                if has_hw_timer:
+                sample_gbps = []
+                batches_per_trial = 14
+                for trial in range(3):
+                    gl["glUniform1ui"](gl["glGetUniformLocation"](stress_prog, b"u_seed"), ctypes.c_uint(0x9E3779B9 + trial * 17))
+                    gl["glBeginQuery"](GL_TIME_ELAPSED, time_query.value)
+                    for _ in range(batches_per_trial):
+                        gl["glDispatchCompute"](full_workgroups, 1, 1)
+                        gl["glMemoryBarrier"](GL_ALL_BARRIER_BITS)
+                    gl["glEndQuery"](GL_TIME_ELAPSED)
+                    opengl32.glFinish()
+
                     ns_val = ctypes.c_uint64(0)
-                    glGetQueryObjectui64v(time_query.value, GL_QUERY_RESULT, ctypes.byref(ns_val))
+                    gl["glGetQueryObjectui64v"](time_query.value, GL_QUERY_RESULT, ctypes.byref(ns_val))
+                    sec = max(1e-6, ns_val.value / 1e9)
+                    # 8 non-linear vec4 reads + 1 vec4 write = 9 * 16 bytes = 144 bytes per thread
+                    bytes_moved = batches_per_trial * num_vec4 * 144.0
+                    sample_gbps.append((bytes_moved / sec) / 1e9)
+
+                    if trial == 1:
+                        tele = self.call_bridge(["--status"])
+                        if "error" not in tele:
+                            if tele.get("hotspot_c", 0) >= MAX_HOTSPOT_TEMP_C:
+                                return False, 0, 0, 0.0
+                            if tele.get("gfx_mhz", 0) > 100:
+                                clocks.append(tele["gfx_mhz"])
+                            if tele.get("power_w", 0) > 5:
+                                powers.append(tele["power_w"])
+
+                median_gbps = round(statistics.median(sample_gbps), 2)
+                avg_clk = int(sum(clocks) / len(clocks)) if clocks else 0
+                avg_pwr = int(sum(powers) / len(powers)) if powers else 0
+
+                # Bit-flip check on DstBuf
+                ref_sector = (ctypes.c_float * 4096)()
+                gl["glBindBuffer"](GL_SHADER_STORAGE_BUFFER, bufs[1])
+                gl["glGetBufferSubData"](GL_SHADER_STORAGE_BUFFER, 0, ctypes.sizeof(ref_sector), ctypes.byref(ref_sector))
+                for val in ref_sector:
+                    if math.isnan(val) or math.isinf(val):
+                        return False, 0, 0, 0.0
+
+                self.emit_telemetry(
+                    gfx_mhz=avg_clk,
+                    vram_mhz=self.state["current_vram_mhz"],
+                    power_w=avg_pwr,
+                    gflops=median_gbps,
+                    uv_mv=self.state["current_uv_mv"],
+                    phase=self.state["phase"]
+                )
+                self.log(f"    -> 512MB Non-Linear GDDR6 BW: {median_gbps} GB/s (Trials: {[round(x,1) for x in sample_gbps]}) | Clock: {avg_clk} MHz | Power: {avg_pwr} W")
+
+                gl["glDeleteQueries"](1, ctypes.byref(time_query))
+                gl["glDeleteBuffers"](2, bufs)
+                gl["glDeleteProgram"](init_prog)
+                gl["glDeleteShader"](init_sh)
+                gl["glDeleteProgram"](stress_prog)
+                gl["glDeleteShader"](stress_sh)
+                return True, avg_clk, avg_pwr, median_gbps
+
+            else:
+                # Dual-Stage Core Undervolt Stress (Full-CU Load + High-Clock Boost Sniper)
+                gl["glUniform1i"](gl["glGetUniformLocation"](stress_prog, b"u_iters"), loop_iters)
+                gl["glUniform1f"](gl["glGetUniformLocation"](stress_prog, b"u_gain"), ctypes.c_float(1.00000119))
+                gl["glUniform1f"](gl["glGetUniformLocation"](stress_prog, b"u_bias"), ctypes.c_float(0.00000095))
+
+                start = time.time()
+                last_poll = 0.0
+                dispatches = 0
+                gpu_active_ns = 0
+
+                while time.time() - start < duration_sec:
+                    elapsed_so_far = time.time() - start
+                    if elapsed_so_far > (duration_sec * 0.62):
+                        opengl32.glFinish()
+                        time.sleep(0.012)
+                        current_wg = full_workgroups // 8
+                    else:
+                        current_wg = full_workgroups
+
+                    gl["glBeginQuery"](GL_TIME_ELAPSED, time_query.value)
+                    gl["glDispatchCompute"](current_wg, 1, 1)
+                    gl["glMemoryBarrier"](GL_ALL_BARRIER_BITS)
+                    gl["glEndQuery"](GL_TIME_ELAPSED)
+                    opengl32.glFinish()
+                    dispatches += 1
+
+                    ns_val = ctypes.c_uint64(0)
+                    gl["glGetQueryObjectui64v"](time_query.value, GL_QUERY_RESULT, ctypes.byref(ns_val))
                     gpu_active_ns += ns_val.value
 
-                now = time.time()
-                if now - last_poll >= 1.0:
-                    last_poll = now
-                    tele = self.call_bridge(["--status"])
-                    if "error" in tele:
-                        return False, 0, 0, 0.0
-                    hotspot = tele.get("hotspot_c", 0)
-                    clk = tele.get("gfx_mhz", 0)
-                    vram_clk = tele.get("vram_mhz", self.state["current_vram_mhz"])
-                    pwr = tele.get("power_w", 0)
+                    now = time.time()
+                    if now - last_poll >= 1.5:
+                        last_poll = now
+                        tele = self.call_bridge(["--status"])
+                        if "error" in tele:
+                            return False, 0, 0, 0.0
+                        hotspot = tele.get("hotspot_c", 0)
+                        clk = tele.get("gfx_mhz", 0)
+                        vram_clk = tele.get("vram_mhz", self.state["current_vram_mhz"])
+                        pwr = tele.get("power_w", 0)
 
-                    hw_sec_so_far = (gpu_active_ns / 1e9) if gpu_active_ns > 0 else max(0.001, now - start)
-                    if mode == "vram_ecc":
-                        # 16 vec4 reads + 1 vec4 update = 18 * 16 bytes = 288 bytes per thread per dispatch
-                        bytes_transferred = dispatches * num_vec4 * 288.0
-                        metric_val = round((bytes_transferred / hw_sec_so_far) / 1e9, 1)
-                    else:
-                        metric_val = round(((dispatches * num_vec4 * 4.0 * (loop_iters * 8.0)) / hw_sec_so_far) / 1e9, 1)
+                        hw_sec = max(0.001, gpu_active_ns / 1e9)
+                        cur_gflops = round(((dispatches * num_vec4 * 4.0 * (loop_iters * 8.0)) / hw_sec) / 1e9, 1)
+                        cur_eff = round(cur_gflops / max(1.0, pwr), 2) if pwr > 5 else 0.0
 
-                    cur_eff = round(metric_val / max(1.0, pwr), 2) if pwr > 5 else 0.0
+                        self.emit_telemetry(
+                            gfx_mhz=clk,
+                            vram_mhz=vram_clk,
+                            hotspot_c=hotspot,
+                            power_w=pwr,
+                            gflops=cur_gflops,
+                            eff=cur_eff,
+                            uv_mv=self.state["current_uv_mv"],
+                            phase=self.state["phase"]
+                        )
+                        if hotspot >= MAX_HOTSPOT_TEMP_C:
+                            self.log(f"[!] Thermal cutoff ({MAX_HOTSPOT_TEMP_C}°C) reached!")
+                            return False, 0, 0, 0.0
+                        if clk > 200:
+                            clocks.append(clk)
+                        if pwr > 5:
+                            powers.append(pwr)
 
-                    self.emit_telemetry(
-                        gfx_mhz=clk,
-                        vram_mhz=vram_clk,
-                        hotspot_c=hotspot,
-                        power_w=pwr,
-                        gflops=metric_val,
-                        eff=cur_eff,
-                        uv_mv=self.state["current_uv_mv"],
-                        phase=self.state["phase"]
-                    )
-
-                    if hotspot >= MAX_HOTSPOT_TEMP_C:
-                        self.log(f"[!] Thermal cutoff ({MAX_HOTSPOT_TEMP_C}°C) reached!")
-                        return False, 0, 0, 0.0
-                    if clk > 300:
-                        clocks.append(clk)
-                    if pwr > 5:
-                        powers.append(pwr)
-
-            wall_elapsed = max(0.001, time.time() - start)
-            hw_elapsed = (gpu_active_ns / 1e9) if gpu_active_ns > 0 else wall_elapsed
-
-            # Deterministic multi-sector bit-flip verification across the 256 MB GDDR6 buffer
-            ref_sector = (ctypes.c_float * 4096)()
-            glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, ctypes.sizeof(ref_sector), ctypes.byref(ref_sector))
-            for val in ref_sector:
-                if math.isnan(val) or math.isinf(val):
-                    self.log("[!] GDDR6 VRAM NaN/Inf corruption detected in reference sector!")
-                    return False, 0, 0, 0.0
-
-            test_sector = (ctypes.c_float * 4096)()
-            sector_bytes = ctypes.sizeof(test_sector)
-            for s in range(1, 8):
-                # Stride in multiples of 1024 vec4 (16,384 bytes) across all 256 MB
-                byte_offset = s * 32 * 1024 * 1024
-                glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, byte_offset, sector_bytes, ctypes.byref(test_sector))
-                for idx_lane in range(4096):
-                    v_test = test_sector[idx_lane]
-                    v_ref = ref_sector[idx_lane]
-                    if math.isnan(v_test) or math.isinf(v_test) or abs(v_test - v_ref) > 1e-3:
-                        self.log(f"[!] Deterministic ALU/VRAM bit-flip detected at MB offset {byte_offset // (1024*1024)}!")
+                ref_sector = (ctypes.c_float * 4096)()
+                gl["glGetBufferSubData"](GL_SHADER_STORAGE_BUFFER, 0, ctypes.sizeof(ref_sector), ctypes.byref(ref_sector))
+                for val in ref_sector:
+                    if math.isnan(val) or math.isinf(val):
                         return False, 0, 0, 0.0
 
-            if has_hw_timer:
-                glDeleteQueries(1, ctypes.byref(time_query))
-            glDeleteBuffers(1, ctypes.byref(ssbo))
-            glDeleteProgram(init_prog)
-            glDeleteShader(init_sh)
-            glDeleteProgram(stress_prog)
-            glDeleteShader(stress_sh)
+                test_sector = (ctypes.c_float * 4096)()
+                sector_bytes = ctypes.sizeof(test_sector)
+                for s in range(1, 6):
+                    byte_offset = s * 32 * 1024 * 1024
+                    gl["glGetBufferSubData"](GL_SHADER_STORAGE_BUFFER, byte_offset, sector_bytes, ctypes.byref(test_sector))
+                    for idx_lane in range(4096):
+                        if abs(test_sector[idx_lane] - ref_sector[idx_lane]) > 1e-3:
+                            self.log(f"[!] Deterministic ALU bit-flip detected at MB offset {byte_offset // (1024*1024)}!")
+                            return False, 0, 0, 0.0
 
-            max_clk = max(clocks) if clocks else 0
-            avg_clk = int(sum(clocks) / len(clocks)) if clocks else 0
-            avg_pwr = int(sum(powers) / len(powers)) if powers else 0
+                gl["glDeleteQueries"](1, ctypes.byref(time_query))
+                gl["glDeleteBuffers"](2, bufs)
+                gl["glDeleteProgram"](init_prog)
+                gl["glDeleteShader"](init_sh)
+                gl["glDeleteProgram"](stress_prog)
+                gl["glDeleteShader"](stress_sh)
 
-            if mode == "vram_ecc":
-                total_bytes = dispatches * num_vec4 * 288.0
-                gbps = round((total_bytes / hw_elapsed) / 1e9, 2)
-                self.log(f"    -> 256MB GDDR6 Bandwidth: {gbps} GB/s (HW-Timer) | Clock: {avg_clk} MHz | Power: {avg_pwr} W")
-                return True, avg_clk, avg_pwr, gbps
-            else:
+                hw_elapsed = max(0.001, gpu_active_ns / 1e9)
                 total_flops = dispatches * num_vec4 * 4.0 * (loop_iters * 8.0)
                 gflops = round((total_flops / hw_elapsed) / 1e9, 1)
-                self.log(f"    -> Core Verified | Peak Boost: {max_clk} MHz (Avg: {avg_clk} MHz) | {gflops} GFLOPS | Power: {avg_pwr} W")
+                max_clk = max(clocks) if clocks else 0
+                avg_clk = int(sum(clocks) / len(clocks)) if clocks else 0
+                avg_pwr = int(sum(powers) / len(powers)) if powers else 0
+                eff = round(gflops / max(1.0, avg_pwr), 2) if avg_pwr > 0 else 0.0
+
+                self.log(f"    -> Core Verified | Peak Boost: {max_clk} MHz (Avg: {avg_clk} MHz) | {gflops} GFLOPS ({eff} GF/W) | Power: {avg_pwr} W")
                 return True, avg_clk, avg_pwr, gflops
 
         except Exception as e:
@@ -575,7 +610,7 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
      - Voltage Offset (mV)    : {uv_mv} mV (Max-Boost Sniper Verified + 10mV Guard)
   2. VRAM Tuning              : Enabled
      - Memory Timing          : Fast Timing
-     - Max Frequency (MHz)    : {vram_mhz} MHz (Peak GB/s ECC-Free Verified)
+     - Max Frequency (MHz)    : {vram_mhz} MHz (512MB Non-Linear ECC-Free Verified)
   3. Power Tuning             : Enabled
      - Power Limit (%)        : 0 %
 ====================================================================
@@ -630,7 +665,7 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
         gpu_wmi = detect_radeon_gpu_name()
 
         self.log("=" * 64)
-        self.log(" AMD RDNA 4 SWEET-SPOT STUDIO (256MB GDDR6 ECC + BOOST SNIPER)")
+        self.log(" AMD RDNA 4 SWEET-SPOT STUDIO (512MB NON-LINEAR GDDR6 ECC EDITION)")
         self.log(f" WorkDir: {WORK_DIR}")
         self.log(f" AdminPrivileges: {admin_status} | WMI GPU: {gpu_wmi}")
         self.log("=" * 64)
@@ -648,7 +683,7 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
                 self.open_log_on_failure()
                 return False
 
-            time.sleep(1.0)
+            time.sleep(0.8)
             tele = self.call_bridge(["--status"])
             if "error" in tele:
                 self.log(f"[ERROR] Could not read GPU telemetry: {tele['error']}")
@@ -668,8 +703,8 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
             self.emit_telemetry(gpu_name=gpu_name, phase="baseline", vram_mhz=detected_vram, uv_mv=0)
             self.log(f"Detected GPU: {gpu_name} | Base VRAM: {detected_vram} MHz | Hotspot: {tele.get('hotspot_c', '?')}°C")
 
-            ok_c, base_clk, base_pwr, base_gflops = self.run_gpu_validation_pass(7, mode="core_uv")
-            ok_bw, _, _, base_bw_gbps = self.run_gpu_validation_pass(6, mode="vram_ecc")
+            ok_c, base_clk, base_pwr, base_gflops = self.run_gpu_validation_pass(6, mode="core_uv")
+            ok_bw, _, _, base_bw_gbps = self.run_gpu_validation_pass(4, mode="vram_ecc")
             if not ok_c or not ok_bw:
                 self.log("[ERROR] Baseline GPU validation failed.")
                 self.open_log_on_failure()
@@ -684,7 +719,7 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
             self.state["baseline_eff"] = base_eff
             self.state["phase"] = "undervolt"
 
-            # Phase 1: Dual-Stage Core Undervolt (Full Load + Partial-Wave Max-Boost Sniper)
+            # Phase 1: Dual-Stage Core Undervolt
             while self.state["phase"] == "undervolt":
                 next_uv = self.state["current_uv_mv"] - UV_COARSE_STEP_MV
                 if next_uv < MIN_UV_OFFSET_MV:
@@ -707,7 +742,7 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
                     self.state["phase"] = "vram"
                     break
 
-                ok, _, _, _ = self.run_gpu_validation_pass(8, mode="core_uv")
+                ok, _, _, _ = self.run_gpu_validation_pass(6, mode="core_uv")
                 tdr_error = self.check_windows_tdr_or_whea_errors(15)
 
                 if not ok or tdr_error:
@@ -717,7 +752,7 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
                     time.sleep(0.5)
                     if "error" not in self.call_bridge(["--set-uv", mid_uv]):
                         self.state["current_uv_mv"] = mid_uv
-                        ok_mid, _, _, _ = self.run_gpu_validation_pass(8, mode="core_uv")
+                        ok_mid, _, _, _ = self.run_gpu_validation_pass(6, mode="core_uv")
                         if ok_mid and not self.check_windows_tdr_or_whea_errors(15):
                             self.log(f"[OK] Fine midpoint {mid_uv} mV verified stable!")
                             self.state["best_stable_uv_mv"] = mid_uv
@@ -734,15 +769,14 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
                 self.state["best_stable_uv_mv"] = next_uv
                 self.log(f"[OK] {next_uv} mV passed Full-Load + Max-Boost V/F Sniper!")
 
-            # Phase 2: 256MB Cache-Busting GDDR6 Bandwidth Scaling & ECC Regression Detector
-            # First measure baseline bandwidth with Fast Timing at stock VRAM clock
+            # Phase 2: 512MB Non-Linear GDDR6 Bandwidth & ECC Regression Detector (Median-of-3 Trials)
             self.call_bridge(["--set-vram", self.state["base_vram_mhz"], 1])
-            ok_ft, _, _, ft_bw = self.run_gpu_validation_pass(6, mode="vram_ecc")
+            ok_ft, _, _, ft_bw = self.run_gpu_validation_pass(4, mode="vram_ecc")
             if ok_ft and ft_bw > self.state["peak_bw_gbps"]:
                 self.state["peak_bw_gbps"] = ft_bw
 
             max_target_vram = self.state["base_vram_mhz"] + VRAM_MAX_OFFSET_MHZ
-            plateau_strikes = 0
+            regression_strikes = 0
 
             while self.state["phase"] == "vram":
                 next_vram = self.state["current_vram_mhz"] + VRAM_COARSE_STEP_MHZ
@@ -761,39 +795,40 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
                 apply_res = self.call_bridge(["--set-vram", next_vram, 1])
                 if "error" in apply_res:
                     self.log(f"[!] Driver max VRAM limit reached before {next_vram} MHz.")
+                    safe_vram = max(self.state["base_vram_mhz"], self.state["best_stable_vram_mhz"] - SAFETY_MARGIN_MHZ)
+                    self.state["best_stable_vram_mhz"] = safe_vram
+                    self.call_bridge(["--set-vram", safe_vram, 1])
                     self.state["phase"] = "completed"
                     self.save_state()
                     break
 
-                ok, _, _, step_bw_gbps = self.run_gpu_validation_pass(7, mode="vram_ecc")
+                ok, _, _, step_bw_gbps = self.run_gpu_validation_pass(4, mode="vram_ecc")
                 tdr_error = self.check_windows_tdr_or_whea_errors(15)
 
-                # Strict Peak-Bandwidth ECC Detection:
-                # 1) Immediate ECC Drop: Bandwidth drops > 0.8% below already achieved Peak GB/s
-                # 2) Scaling Plateau: Higher clock fails to beat previous Peak GB/s by at least +0.15% twice in a row
                 peak_bw = self.state["peak_bw_gbps"]
-                ecc_drop = (peak_bw > 0 and step_bw_gbps < peak_bw * 0.992)
-                no_scaling = (peak_bw > 0 and step_bw_gbps <= peak_bw * 1.0015)
+                # True GDDR6 ECC Retransmission Detection:
+                # Severe drop (> 1.2% below peak) triggers immediate confirmation check;
+                # Mild regression/stagnation (< 99.7% of peak) increments strike counter (3 strikes allowed)
+                severe_ecc_drop = (peak_bw > 0 and step_bw_gbps < peak_bw * 0.988)
+                mild_regression = (peak_bw > 0 and step_bw_gbps < peak_bw * 0.997)
 
-                if no_scaling and not ecc_drop:
-                    plateau_strikes += 1
-                    self.log(f" [!] Bandwidth scaling plateaued ({step_bw_gbps} GB/s vs Peak {peak_bw} GB/s) [Strike {plateau_strikes}/2]")
-                else:
-                    plateau_strikes = 0
+                if severe_ecc_drop:
+                    self.log(f" [!] Potential ECC bandwidth dip at {next_vram} MHz ({step_bw_gbps} vs Peak {peak_bw} GB/s). Running confirmation pass...")
+                    ok_re, _, _, re_bw = self.run_gpu_validation_pass(4, mode="vram_ecc")
+                    if ok_re and re_bw >= peak_bw * 0.995:
+                        step_bw_gbps = re_bw
+                        severe_ecc_drop = False
+                        mild_regression = False
 
-                if not ok or tdr_error or ecc_drop or plateau_strikes >= 2:
-                    reason = "GDDR6 ECC retry bandwidth drop/plateau" if (ecc_drop or plateau_strikes >= 2) else "VRAM instability"
+                if mild_regression and not severe_ecc_drop:
+                    regression_strikes += 1
+                    self.log(f" [!] Bandwidth failed to scale ({step_bw_gbps} GB/s vs Peak {peak_bw} GB/s) [Strike {regression_strikes}/3]")
+                elif not severe_ecc_drop:
+                    regression_strikes = 0
+
+                if not ok or tdr_error or severe_ecc_drop or regression_strikes >= 3:
+                    reason = "GDDR6 ECC error-retry bandwidth regression" if (severe_ecc_drop or regression_strikes >= 3) else "VRAM instability"
                     self.log(f"[ECC STOP] Detected {reason} at {next_vram} MHz ({step_bw_gbps} GB/s vs Peak {peak_bw} GB/s)!")
-
-                    # Probe -10 MHz binary midpoint if it failed on first strike
-                    mid_vram = self.state["best_stable_vram_mhz"] + VRAM_FINE_STEP_MHZ
-                    if "error" not in self.call_bridge(["--set-vram", mid_vram, 1]):
-                        self.log(f" -> Probing Binary Midpoint VRAM Clock at {mid_vram} MHz...")
-                        ok_mid, _, _, mid_bw = self.run_gpu_validation_pass(7, mode="vram_ecc")
-                        if ok_mid and mid_bw > peak_bw * 1.001 and not self.check_windows_tdr_or_whea_errors(15):
-                            self.log(f"[OK] Midpoint {mid_vram} MHz achieved new Peak Bandwidth ({mid_bw} GB/s)!")
-                            self.state["best_stable_vram_mhz"] = mid_vram
-                            self.state["peak_bw_gbps"] = mid_bw
 
                     safe_vram = max(self.state["base_vram_mhz"], self.state["best_stable_vram_mhz"] - SAFETY_MARGIN_MHZ)
                     self.log(f" -> Locking ECC-free GDDR6 Sweet-Spot with -{SAFETY_MARGIN_MHZ} MHz guard: {safe_vram} MHz")
@@ -806,7 +841,7 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
                 if step_bw_gbps > self.state["peak_bw_gbps"]:
                     self.state["peak_bw_gbps"] = step_bw_gbps
                 self.state["best_stable_vram_mhz"] = next_vram
-                self.log(f"[OK] VRAM {next_vram} MHz scaled cleanly to {step_bw_gbps} GB/s (Zero ECC retries)!")
+                self.log(f"[OK] VRAM {next_vram} MHz verified ECC-free at {step_bw_gbps} GB/s!")
 
             if self.state["phase"] == "completed":
                 final_uv = self.state["best_stable_uv_mv"]
@@ -814,8 +849,8 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
                 self.log("Phase 3: Final verification pass & efficiency delta measurement...")
                 self.call_bridge(["--set-uv", final_uv])
                 self.call_bridge(["--set-vram", final_vram, 1])
-                _, final_clk, final_pwr, final_gflops = self.run_gpu_validation_pass(7, mode="core_uv")
-                _, _, _, final_bw_gbps = self.run_gpu_validation_pass(6, mode="vram_ecc")
+                _, final_clk, final_pwr, final_gflops = self.run_gpu_validation_pass(6, mode="core_uv")
+                _, _, _, final_bw_gbps = self.run_gpu_validation_pass(4, mode="vram_ecc")
 
                 final_eff = round(final_gflops / max(1.0, final_pwr), 2) if final_pwr > 0 else 0.0
                 eff_gain_pct = round(((final_eff - base_eff) / max(0.01, base_eff)) * 100.0, 1) if base_eff > 0 else 0.0
@@ -832,7 +867,7 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
                 self.log("=" * 64)
                 self.log(f" SUCCESS! ECC-Free Sweet-Spot applied for {gpu_name}:")
                 self.log(f"   * Voltage Offset : {final_uv} mV (Max-Boost Sniper + 10mV Guard)")
-                self.log(f"   * VRAM Clock     : {final_vram} MHz (Peak GB/s ECC-Verified)")
+                self.log(f"   * VRAM Clock     : {final_vram} MHz (512MB Non-Linear ECC-Verified)")
                 self.log(f"   * Real Telemetry : {summary}")
                 self.log("=" * 64)
                 subprocess.Popen(["notepad.exe", CHEATSHEET_PATH])

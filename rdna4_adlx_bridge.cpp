@@ -84,24 +84,34 @@ int main(int argc, char* argv[]) {
                 if (cmd == "--status") {
                     IADLXPerformanceMonitoringServicesPtr perfService;
                     if (ADLX_SUCCEEDED(sys->GetPerformanceMonitoringServices(&perfService)) && perfService != nullptr) {
+                        // Warm-up SMU 14 PMFW telemetry registers so clock & power counters are non-zero
+                        IADLXGPUMetricsPtr warmupMetrics;
+                        perfService->GetCurrentGPUMetrics(gpu, &warmupMetrics);
+                        Sleep(90);
+
                         IADLXGPUMetricsPtr metrics;
                         if (ADLX_SUCCEEDED(perfService->GetCurrentGPUMetrics(gpu, &metrics)) && metrics != nullptr) {
                             adlx_double hotspot = 0.0;
                             adlx_double edgeTemp = 0.0;
                             adlx_double powerW = 0.0;
+                            adlx_double tbpW = 0.0;
                             adlx_int vramClock = 0;
                             adlx_int gpuClock = 0;
 
                             metrics->GPUHotspotTemperature(&hotspot);
                             metrics->GPUTemperature(&edgeTemp);
                             metrics->GPUPower(&powerW);
+                            metrics->GPUTotalBoardPower(&tbpW);
                             metrics->GPUVRAMClockSpeed(&vramClock);
                             metrics->GPUClockSpeed(&gpuClock);
 
+                            double finalPower = (tbpW > powerW) ? tbpW : powerW;
+                            double finalHotspot = (hotspot > 5.0) ? hotspot : edgeTemp;
+
                             std::cout << "{\"status\": \"ok\", \"gpu_name\": \"" << gpuName << "\""
                                       << ", \"temp_c\": " << edgeTemp
-                                      << ", \"hotspot_c\": " << hotspot
-                                      << ", \"power_w\": " << powerW
+                                      << ", \"hotspot_c\": " << finalHotspot
+                                      << ", \"power_w\": " << finalPower
                                       << ", \"gpu_mhz\": " << gpuClock
                                       << ", \"gfx_mhz\": " << gpuClock
                                       << ", \"vram_mhz\": " << vramClock << "}" << std::endl;
@@ -195,7 +205,6 @@ int main(int argc, char* argv[]) {
 
     std::cout.flush();
     std::cerr.flush();
-    // Bypass async amdadlx64.dll background thread destructor race on FreeLibrary
     TerminateProcess(GetCurrentProcess(), exitCode);
     return exitCode;
 }
