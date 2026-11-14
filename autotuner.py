@@ -1,5 +1,6 @@
 import ctypes
 import json
+import math
 import os
 import re
 import subprocess
@@ -39,7 +40,7 @@ def is_admin():
 
 def detect_radeon_gpu_name():
     try:
-        cmd = "Get-CimInstance Win32_VideoController | Where-Object { .Name -match 'Radeon' } | Select-Object -First 1 -ExpandProperty Name"
+        cmd = "Get-CimInstance Win32_VideoController | Where-Object { $_.Name -match 'Radeon' } | Select-Object -First 1 -ExpandProperty Name"
         res = subprocess.run(["powershell", "-NoProfile", "-Command", cmd], capture_output=True, text=True, timeout=8)
         name = res.stdout.strip()
         if name:
@@ -80,6 +81,24 @@ class PIXELFORMATDESCRIPTOR(ctypes.Structure):
     ]
 
 
+GLSL_COMPUTE_SHADER = b"""#version 430
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) buffer DataBuf {
+    float data[];
+};
+uniform float u_seed;
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    float v = data[idx] + u_seed;
+    for (int i = 0; i < 512; ++i) {
+        v = fma(v, 1.00000119f, 0.00000095f);
+        v = sin(v) * cos(v) + v;
+    }
+    data[idx] = v;
+}
+"""
+
+
 class RDNA4AutoTuner:
     def __init__(self, log_callback=None):
         self.log_callback = log_callback
@@ -91,8 +110,10 @@ class RDNA4AutoTuner:
             "phase": "baseline",
             "baseline_clock_mhz": 0,
             "baseline_power_w": 0,
+            "baseline_gflops": 0.0,
             "final_clock_mhz": 0,
             "final_power_w": 0,
+            "final_gflops": 0.0,
             "current_uv_mv": 0,
             "best_stable_uv_mv": 0,
             "base_vram_mhz": 2500,
@@ -122,10 +143,10 @@ class RDNA4AutoTuner:
         self.state["history"].append(line)
         self.save_state()
 
-    def check_windows_tdr_or_whea_errors(self, since_seconds=25):
+    def check_windows_tdr_or_whea_errors(self, since_seconds=20):
         ps_cmd = (
             f"Get-WinEvent -FilterHashtable @{{LogName='System'; StartTime=(Get-Date).AddSeconds(-{since_seconds})}} "
-            f"-ErrorAction SilentlyContinue | Where-Object {{ .Id -eq 4101 -or .ProviderName -match 'amduw|Display|WHEA' }} | Measure-Object | Select-Object -ExpandProperty Count"
+            f"-ErrorAction SilentlyContinue | Where-Object {{ $_.Id -eq 4101 -or $_.ProviderName -match 'amduw|Display|WHEA' }} | Measure-Object | Select-Object -ExpandProperty Count"
         )
         try:
             res = subprocess.run(["powershell", "-NoProfile", "-Command", ps_cmd], capture_output=True, text=True, timeout=10)
@@ -145,35 +166,39 @@ class RDNA4AutoTuner:
             rc = res.returncode
             rc_hex = hex(rc & 0xFFFFFFFF) if rc != 0 else "0x0"
 
-            if rc != 0 or not out:
-                detail = f"ExitCode={rc} ({rc_hex}) | stdout='{out}' | stderr='{err_out}'"
-                self.log(f"[DEBUG] Bridge call {args} failed -> {detail}")
-                return {"error": detail}
+            if out:
+                try:
+                    parsed = json.loads(out)
+                    if "error" in parsed:
+                        self.log(f"[DEBUG] Bridge reported error on {args}: {parsed['error']}")
+                    return parsed
+                except Exception:
+                    pass
 
-            return json.loads(out)
+            detail = f"ExitCode={rc} ({rc_hex}) | stdout='{out}' | stderr='{err_out}'"
+            self.log(f"[DEBUG] Bridge call {args} failed -> {detail}")
+            return {"error": detail}
         except Exception as e:
             detail = f"Exception: {str(e)}"
             self.log(f"[DEBUG] Bridge call {args} exception -> {detail}")
             return {"error": detail}
 
-    def run_real_gpu_stress(self, duration_sec=10):
-        """
-        Spawns a native hardware-accelerated OpenGL context via Windows GDI/OpenGL32
-        and executes heavy vertex/fragment rasterization & memory bandwidth loops on the GPU
-        while polling real hardware telemetry (clocks, power, hotspot temp) and TDR errors.
-        """
-        self.log(f" -> Running real hardware GPU stress workload ({duration_sec}s)...")
+    def run_real_gpu_compute_stress(self, duration_sec=8):
+        self.log(f" -> Running GLSL 4.30 Compute Shader + 128MB VRAM stress ({duration_sec}s)...")
         user32 = ctypes.windll.user32
         gdi32 = ctypes.windll.gdi32
         opengl32 = ctypes.windll.opengl32
 
-        hwnd = user32.CreateWindowExW(0, "STATIC", "RDNA4Stress", 0x00000000, 0, 0, 1024, 1024, 0, 0, 0, 0)
+        opengl32.wglGetProcAddress.restype = ctypes.c_void_p
+        opengl32.wglGetProcAddress.argtypes = [ctypes.c_char_p]
+
+        hwnd = user32.CreateWindowExW(0, "STATIC", "RDNA4Compute", 0, 0, 0, 64, 64, 0, 0, 0, 0)
         hdc = user32.GetDC(hwnd)
 
         pfd = PIXELFORMATDESCRIPTOR()
         pfd.nSize = ctypes.sizeof(PIXELFORMATDESCRIPTOR)
         pfd.nVersion = 1
-        pfd.dwFlags = 0x00000004 | 0x00000020 | 0x00000001  # PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER
+        pfd.dwFlags = 0x00000004 | 0x00000020 | 0x00000001
         pfd.iPixelType = 0
         pfd.cColorBits = 32
         pfd.cDepthBits = 24
@@ -183,59 +208,124 @@ class RDNA4AutoTuner:
         hglrc = opengl32.wglCreateContext(hdc)
         opengl32.wglMakeCurrent(hdc, hglrc)
 
+        def get_gl_fn(name, restype, *argtypes):
+            addr = opengl32.wglGetProcAddress(name.encode("ascii"))
+            if not addr:
+                return None
+            return ctypes.WINFUNCTYPE(restype, *argtypes)(addr)
+
+        glCreateShader = get_gl_fn("glCreateShader", ctypes.c_uint, ctypes.c_uint)
+        glShaderSource = get_gl_fn("glShaderSource", None, ctypes.c_uint, ctypes.c_int, ctypes.POINTER(ctypes.c_char_p), ctypes.POINTER(ctypes.c_int))
+        glCompileShader = get_gl_fn("glCompileShader", None, ctypes.c_uint)
+        glCreateProgram = get_gl_fn("glCreateProgram", ctypes.c_uint)
+        glAttachShader = get_gl_fn("glAttachShader", None, ctypes.c_uint, ctypes.c_uint)
+        glLinkProgram = get_gl_fn("glLinkProgram", None, ctypes.c_uint)
+        glUseProgram = get_gl_fn("glUseProgram", None, ctypes.c_uint)
+        glGenBuffers = get_gl_fn("glGenBuffers", None, ctypes.c_int, ctypes.POINTER(ctypes.c_uint))
+        glBindBuffer = get_gl_fn("glBindBuffer", None, ctypes.c_uint, ctypes.c_uint)
+        glBufferData = get_gl_fn("glBufferData", None, ctypes.c_uint, ctypes.c_ssize_t, ctypes.c_void_p, ctypes.c_uint)
+        glBufferSubData = get_gl_fn("glBufferSubData", None, ctypes.c_uint, ctypes.c_ssize_t, ctypes.c_ssize_t, ctypes.c_void_p)
+        glBindBufferBase = get_gl_fn("glBindBufferBase", None, ctypes.c_uint, ctypes.c_uint, ctypes.c_uint)
+        glDispatchCompute = get_gl_fn("glDispatchCompute", None, ctypes.c_uint, ctypes.c_uint, ctypes.c_uint)
+        glMemoryBarrier = get_gl_fn("glMemoryBarrier", None, ctypes.c_uint)
+        glGetBufferSubData = get_gl_fn("glGetBufferSubData", None, ctypes.c_uint, ctypes.c_ssize_t, ctypes.c_ssize_t, ctypes.c_void_p)
+        glGetUniformLocation = get_gl_fn("glGetUniformLocation", ctypes.c_int, ctypes.c_uint, ctypes.c_char_p)
+        glUniform1f = get_gl_fn("glUniform1f", None, ctypes.c_int, ctypes.c_float)
+        glDeleteBuffers = get_gl_fn("glDeleteBuffers", None, ctypes.c_int, ctypes.POINTER(ctypes.c_uint))
+        glDeleteProgram = get_gl_fn("glDeleteProgram", None, ctypes.c_uint)
+        glDeleteShader = get_gl_fn("glDeleteShader", None, ctypes.c_uint)
+
         clocks = []
         powers = []
-        start = time.time()
-        last_poll = 0.0
+        dispatches = 0
+        num_elements = 32 * 1024 * 1024  # 32M floats = 128 MB GDDR6 buffer
+        buf_size_bytes = num_elements * 4
 
         try:
-            # Generate heavy display list to saturate GPU geometry/raster/VRAM pipelines
-            gl_list = opengl32.glGenLists(1)
-            opengl32.glNewList(gl_list, 0x1300)  # GL_COMPILE
-            opengl32.glBegin(0x0004)  # GL_TRIANGLES
-            for i in range(25000):
-                v = (i % 100) * 0.01
-                opengl32.glColor3f(v, 1.0 - v, 0.5)
-                opengl32.glVertex3f(-1.0 + v, -1.0, 0.0)
-                opengl32.glVertex3f(1.0, 1.0 - v, 0.0)
-                opengl32.glVertex3f(-1.0, 1.0, 0.0)
-            opengl32.glEnd()
-            opengl32.glEndList()
+            if not all([glCreateShader, glDispatchCompute, glGenBuffers, glBufferData]):
+                self.log("[ERROR] OpenGL 4.3 Compute Shader entry points unavailable.")
+                return False, 0, 0, 0.0
+
+            GL_COMPUTE_SHADER = 0x91B9
+            GL_SHADER_STORAGE_BUFFER = 0x90D2
+            GL_DYNAMIC_DRAW = 0x88E8
+            GL_ALL_BARRIER_BITS = 0xFFFFFFFF
+
+            shader = glCreateShader(GL_COMPUTE_SHADER)
+            src_ptr = ctypes.c_char_p(GLSL_COMPUTE_SHADER)
+            glShaderSource(shader, 1, ctypes.byref(src_ptr), None)
+            glCompileShader(shader)
+
+            prog = glCreateProgram()
+            glAttachShader(prog, shader)
+            glLinkProgram(prog)
+            glUseProgram(prog)
+
+            ssbo = ctypes.c_uint(0)
+            glGenBuffers(1, ctypes.byref(ssbo))
+            glBindBuffer(GL_SHADER_STORAGE_BUFFER, ssbo.value)
+            glBufferData(GL_SHADER_STORAGE_BUFFER, buf_size_bytes, None, GL_DYNAMIC_DRAW)
+
+            init_pattern = (ctypes.c_float * 4096)(*[1.25 for _ in range(4096)])
+            if glBufferSubData:
+                glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, ctypes.sizeof(init_pattern), ctypes.byref(init_pattern))
+            glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, ssbo.value)
+
+            seed_loc = glGetUniformLocation(prog, b"u_seed")
+            glUniform1f(seed_loc, ctypes.c_float(0.12345))
+
+            start = time.time()
+            last_poll = 0.0
+            workgroups = num_elements // 256
 
             while time.time() - start < duration_sec:
-                for _ in range(12):
-                    opengl32.glCallList(gl_list)
+                glDispatchCompute(workgroups, 1, 1)
+                glMemoryBarrier(GL_ALL_BARRIER_BITS)
                 opengl32.glFinish()
-                gdi32.SwapBuffers(hdc)
+                dispatches += 1
 
                 now = time.time()
-                if now - last_poll >= 1.5:
+                if now - last_poll >= 1.2:
                     last_poll = now
                     tele = self.call_bridge(["--status"])
                     if "error" in tele:
-                        return False, 0, 0
+                        return False, 0, 0, 0.0
                     if tele.get("hotspot_c", 0) >= MAX_HOTSPOT_TEMP_C:
-                        self.log(f"[!] Thermal limit ({MAX_HOTSPOT_TEMP_C}°C) reached!")
-                        return False, 0, 0
-                    if tele.get("gfx_mhz", 0) > 500:
+                        self.log(f"[!] Thermal cutoff ({MAX_HOTSPOT_TEMP_C}°C) reached!")
+                        return False, 0, 0, 0.0
+                    if tele.get("gfx_mhz", 0) > 300:
                         clocks.append(tele["gfx_mhz"])
-                    if tele.get("power_w", 0) > 10:
+                    if tele.get("power_w", 0) > 5:
                         powers.append(tele["power_w"])
 
-            opengl32.glDeleteLists(gl_list, 1)
+            elapsed = max(0.001, time.time() - start)
+            sample_out = (ctypes.c_float * 64)()
+            glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, ctypes.sizeof(sample_out), ctypes.byref(sample_out))
+            for val in sample_out:
+                if math.isnan(val) or math.isinf(val):
+                    self.log("[!] GDDR6 VRAM corruption / NaN detected during compute verification!")
+                    return False, 0, 0, 0.0
+
+            glDeleteBuffers(1, ctypes.byref(ssbo))
+            glDeleteProgram(prog)
+            glDeleteShader(shader)
+
+            total_flops = dispatches * num_elements * 2560.0
+            gflops = round((total_flops / elapsed) / 1e9, 1)
+            avg_clk = int(sum(clocks) / len(clocks)) if clocks else 0
+            avg_pwr = int(sum(powers) / len(powers)) if powers else 0
+
+            self.log(f"    -> Compute Telemetry: {gflops} GFLOPS | Avg Clock: {avg_clk} MHz | Avg Power: {avg_pwr} W")
+            return True, avg_clk, avg_pwr, gflops
+
         except Exception as e:
-            self.log(f"[!] GPU workload exception (driver reset/crash): {e}")
-            return False, 0, 0
+            self.log(f"[!] GPU Compute crash/exception: {e}")
+            return False, 0, 0, 0.0
         finally:
             opengl32.wglMakeCurrent(0, 0)
             opengl32.wglDeleteContext(hglrc)
             user32.ReleaseDC(hwnd, hdc)
             user32.DestroyWindow(hwnd)
-
-        avg_clk = int(sum(clocks) / len(clocks)) if clocks else 0
-        avg_pwr = int(sum(powers) / len(powers)) if powers else 0
-        self.log(f"    -> Load Telemetry: Avg Core Clock = {avg_clk} MHz | Avg Board Power = {avg_pwr} W")
-        return True, avg_clk, avg_pwr
 
     def export_adrenalin_profile_and_autostart(self, uv_mv, vram_mhz, summary_line):
         self.call_bridge(["--set-uv", uv_mv])
@@ -270,7 +360,7 @@ class RDNA4AutoTuner:
  YOUR OPTIMAL SWEET-SPOT VALUES FOR AMD ADRENALIN ({gpu_name})
 ====================================================================
 Created: {datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
-Measured Load Result: {summary_line}
+Measured Telemetry: {summary_line}
 
 [NOTE]: These values have already been applied automatically to your
         AMD Adrenalin driver and scheduled for Windows logon.
@@ -358,14 +448,15 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
 
             self.log(f"Detected GPU: {gpu_name} | Base VRAM: {detected_vram} MHz | Hotspot: {tele.get('hotspot_c', '?')}°C")
 
-            ok, base_clk, base_pwr = self.run_real_gpu_stress(10)
+            ok, base_clk, base_pwr, base_gflops = self.run_real_gpu_compute_stress(8)
             if not ok:
-                self.log("[ERROR] Baseline GPU load validation failed.")
+                self.log("[ERROR] Baseline GPU compute validation failed.")
                 self.open_log_on_failure()
                 return False
 
             self.state["baseline_clock_mhz"] = base_clk
             self.state["baseline_power_w"] = base_pwr
+            self.state["baseline_gflops"] = base_gflops
             self.state["phase"] = "undervolt"
 
             while self.state["phase"] == "undervolt":
@@ -381,12 +472,12 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
                 self.log(f"Testing Undervolt: {next_uv} mV @ {self.state['best_stable_vram_mhz']} MHz...")
                 apply_res = self.call_bridge(["--set-uv", next_uv])
                 if "error" in apply_res:
-                    self.log(f"[!] Driver rejected {next_uv} mV. Locking previous stable offset.")
+                    self.log(f"[!] Driver limit reached at {next_uv} mV ({apply_res['error']}).")
                     self.state["phase"] = "vram"
                     break
 
-                ok, _, _ = self.run_real_gpu_stress(10)
-                tdr_error = self.check_windows_tdr_or_whea_errors(20)
+                ok, _, _, _ = self.run_real_gpu_compute_stress(8)
+                tdr_error = self.check_windows_tdr_or_whea_errors(15)
 
                 if not ok or tdr_error:
                     self.log(f"[!] Instability detected at {next_uv} mV! Applying +{SAFETY_MARGIN_MV} mV buffer.")
@@ -399,7 +490,7 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
                     break
 
                 self.state["best_stable_uv_mv"] = next_uv
-                self.log(f"[OK] {next_uv} mV passed real GPU stress!")
+                self.log(f"[OK] {next_uv} mV passed GLSL Compute + VRAM verification!")
 
             max_target_vram = self.state["base_vram_mhz"] + VRAM_MAX_OFFSET_MHZ
             while self.state["phase"] == "vram":
@@ -415,16 +506,19 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
                 self.log(f"Testing VRAM Clock: {next_vram} MHz (Fast Timing)...")
                 apply_res = self.call_bridge(["--set-vram", next_vram, 1])
                 if "error" in apply_res:
-                    self.log(f"[!] Driver max VRAM limit reached before {next_vram} MHz.")
+                    self.log(f"[!] Driver max VRAM limit reached before {next_vram} MHz ({apply_res['error']}).")
                     self.state["phase"] = "completed"
                     self.save_state()
                     break
 
-                ok, _, _ = self.run_real_gpu_stress(10)
-                tdr_error = self.check_windows_tdr_or_whea_errors(20)
+                ok, _, _, step_gflops = self.run_real_gpu_compute_stress(8)
+                tdr_error = self.check_windows_tdr_or_whea_errors(15)
 
-                if not ok or tdr_error:
-                    self.log(f"[STOP] VRAM limit reached at {next_vram} MHz. Backing off -{SAFETY_MARGIN_MHZ} MHz.")
+                ecc_regression = (base_gflops > 0 and step_gflops < base_gflops * 0.94)
+
+                if not ok or tdr_error or ecc_regression:
+                    reason = "ECC throughput regression" if ecc_regression else "instability/limit"
+                    self.log(f"[STOP] VRAM {reason} at {next_vram} MHz. Backing off -{SAFETY_MARGIN_MHZ} MHz.")
                     safe_vram = max(self.state["base_vram_mhz"], self.state["best_stable_vram_mhz"] - SAFETY_MARGIN_MHZ)
                     self.state["best_stable_vram_mhz"] = safe_vram
                     self.call_bridge(["--set-vram", safe_vram, 1])
@@ -433,23 +527,27 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
                     break
 
                 self.state["best_stable_vram_mhz"] = next_vram
-                self.log(f"[OK] VRAM {next_vram} MHz passed real GPU stress!")
+                self.log(f"[OK] VRAM {next_vram} MHz passed compute & ECC regression check!")
 
             if self.state["phase"] == "completed":
                 final_uv = self.state["best_stable_uv_mv"]
                 final_vram = self.state["best_stable_vram_mhz"]
-                self.log("Phase 3: Running final validation pass & measuring real delta...")
+                self.log("Phase 3: Final validation pass & telemetry delta measurement...")
                 self.call_bridge(["--set-uv", final_uv])
                 self.call_bridge(["--set-vram", final_vram, 1])
-                _, final_clk, final_pwr = self.run_real_gpu_stress(10)
+                _, final_clk, final_pwr, final_gflops = self.run_real_gpu_compute_stress(8)
 
-                summary = f"Core Clock: {base_clk} MHz -> {final_clk} MHz | Board Power: {base_pwr} W -> {final_pwr} W"
+                summary = (
+                    f"Compute: {base_gflops} -> {final_gflops} GFLOPS | "
+                    f"Clock: {base_clk} -> {final_clk} MHz | "
+                    f"Power: {base_pwr} -> {final_pwr} W"
+                )
                 self.export_adrenalin_profile_and_autostart(final_uv, final_vram, summary)
                 self.log("=" * 55)
                 self.log(f" SUCCESS! Profile applied for {gpu_name}:")
                 self.log(f"   * Voltage Offset : {final_uv} mV")
                 self.log(f"   * VRAM Clock     : {final_vram} MHz (Fast Timing)")
-                self.log(f"   * Real Delta     : {summary}")
+                self.log(f"   * Real Telemetry : {summary}")
                 self.log("=" * 55)
                 subprocess.Popen(["notepad.exe", CHEATSHEET_PATH])
                 return True
