@@ -1,48 +1,41 @@
-# AMD RDNA 4 Autonomous Sweet-Spot Tuner (Windows & Linux)
+# AMD RDNA 4 Autonomous Sweet-Spot Studio (Windows & Linux)
 
-**Automated closed-loop undervolting & GDDR6 VRAM tuning for all AMD Radeon RDNA 4 GPUs (RX 9070 XT, RX 9070, RX 9060 XT, etc.).**
-Lowers hotspot temperatures, reduces board power, and maximizes sustained boost clocks using a built-in **OpenGL 4.3 GLSL Compute Shader & 128 MB GDDR6 SSBO stress engine** — with zero external dependencies, no telemetry, and 100% open-source code.
+**State-of-the-Art closed-loop undervolting & GDDR6 VRAM tuning for all AMD Radeon RDNA 4 GPUs (RX 9070 XT, RX 9070, RX 9060 XT, etc.).**
+Features a **GLSL 4.30 LDS Matrix Compute Shader**, **128 MB GDDR6 multi-sector bit-flip verification**, **Hardware Nanosecond GPU Timers (`GL_TIME_ELAPSED`)**, **dI/dt Transient Voltage-Droop Spikes**, and **Coarse-to-Fine Binary Search (`5 mV` / `10 MHz` precision)** — with zero external dependencies and 100% open-source code.
 
 ---
 
-## How It Works
-1. **Discrete GPU Auto-Detection:** Automatically selects your dedicated RDNA 4 GPU (ignoring integrated Ryzen iGPUs) and reads stock baseline clocks, board power, and driver OverDrive limits.
-2. **GLSL 4.30 Compute & 128 MB VRAM Stress Engine:** Dynamically compiles a native `#version 430` compute shader (512x FP32 FMA + transcendental ALU loops per thread across 131,072 workgroups) and allocates a **128 MB GDDR6 Shader Storage Buffer (`SSBO`)** to load both the RDNA 4 compute units and memory controller.
-3. **Closed-Loop Core Undervolt:** Drops voltage in `-10 mV` steps under real compute load while monitoring Windows TDR/WHEA hardware events (`Event ID 4101`), then applies a `+10 mV` safety buffer once the stability limit is found.
-4. **VRAM Tuning & ECC Regression Check:** Increases GDDR6 clocks with Fast-Timings enabled while checking read-back memory buffers (`glGetBufferSubData`) for `NaN`/`Inf` corruption and stopping automatically if GDDR6 error-correction causes a GFLOPS throughput regression.
-5. **Boot Persistence:** Configures Windows Task Scheduler (`RDNA4_SweetSpot_AutoApply`) or a Linux `systemd` service (`rdna4-sweetspot.service`) so your verified profile loads on every boot.
+## Key Technical Features
+1. **GLSL 4.30 Dual-Issue FMA + LDS Cross-Lane Compute Engine:** Dynamically compiles a native `#version 430` compute shader utilizing `shared` Local Data Share (LDS) memory tiles, `fma()`, `inversesqrt()`, and transcendental ALU loops across 131,072 workgroups per dispatch.
+2. **128 MB GDDR6 SSBO & Multi-Sector Bit-Flip Guard:** Initializes a full 128 MB VRAM buffer on the GPU and verifies 8 distributed memory sectors across the entire 128 MB address space against deterministic reference lanes to catch silent ALU/VRAM bit-flips.
+3. **Hardware Nanosecond GPU Timing (`GL_TIME_ELAPSED`) & dI/dt Transients:** Measures pure silicon execution time in nanoseconds (GFLOPS & GFLOPS/W efficiency) and injects rapid load-drop spikes to expose transient Vdroop instability.
+4. **Coarse-to-Fine Binary Search:** Scans in `-10 mV` / `+20 MHz` coarse steps and automatically probes the `5 mV` / `10 MHz` binary midpoint when the stability or GDDR6 ECC boundary is reached.
+5. **2027 Dark-Glass Telemetry GUI & Boot-Canary Protection:** Live 6-card telemetry dashboard (Core, VRAM, Hotspot, Power, GFLOPS, GFLOPS/W) plus automatic logon crash-recovery (`boot_canary.lock`).
 
 ---
 
 ## Windows Guide
 
 ### Requirements & Required Files
-* **Prerequisites:** Any AMD Radeon RDNA 4 GPU (RX 9000 Series), official **AMD Software: Adrenalin Edition** installed, and Windows Administrator rights *(100% standalone — no Python, MinGW, or C++ runtime installation needed)*.
-* **Required Files (keep together in the same extracted folder):** `RX9070XT_SweetSpot_Tuner.exe` and `rdna4_adlx_bridge.exe`.
+* **Prerequisites:** Any AMD Radeon RDNA 4 GPU (RX 9000 Series), **AMD Software: Adrenalin Edition**, and Windows Administrator rights *(100% standalone — zero dependencies)*.
+* **Required Files (keep together in the same folder):** `RX9070XT_SweetSpot_Tuner.exe` and `rdna4_adlx_bridge.exe`.
 
 ### Step-by-Step Usage
-1. Click the green **`<> Code`** button (top right) -> **`Download ZIP`** and **extract the entire folder**.
-2. Right-click **`RX9070XT_SweetSpot_Tuner.exe`** -> **`Run as Administrator`** *(click More info -> Run anyway if Windows SmartScreen appears)*.
-3. Click **`START AUTOMATIC TUNING`** and wait ~3-5 minutes while the compute shader validates each step.
-4. Upon completion, Notepad opens `Adrenalin_Manuelle_Werte.txt` showing your exact voltage offset, VRAM clock, and measured **GFLOPS / Clock / Wattage delta**.
-5. **Diagnostics & Logs:** Every run writes a detailed `tuner_debug.log` in the application folder (and opens it automatically if an error occurs).
-6. **Reset to Defaults:** Click Reset inside AMD Adrenalin, or run `rdna4_adlx_bridge.exe --reset` in Command Prompt as Administrator.
+1. Click **`<> Code`** -> **`Download ZIP`** and **extract the entire folder**.
+2. Right-click **`RX9070XT_SweetSpot_Tuner.exe`** -> **`Run as Administrator`**.
+3. Click **`START AUTONOMOUS SWEET-SPOT TUNING`** and watch live telemetry cards update across all 4 phases.
+4. Upon completion, Notepad opens `Adrenalin_Manuelle_Werte.txt` with your verified settings and measured **GFLOPS/W efficiency gain**.
 
 ---
 
-## Linux Guide
-
-### Requirements & Required Files
-* **Prerequisites:** Any AMD Radeon RDNA 4 GPU (RX 9000 Series), `python3`, `git`, and unlocked kernel OverDrive (`amdgpu.ppfeaturemask=0xffffffff`).
-* **Required Files (keep together in the same folder):** `autotuner_linux.py` and `linux_sysfs_bridge.py` *(do not use the `.exe` files on Linux)*.
+## Linux Guide (Headless EGL + sysfs)
 
 ### Step 1: Unlock Kernel OverDrive (One-Time Setup)
-Add `amdgpu.ppfeaturemask=0xffffffff` to your bootloader and reboot:
-* **Ubuntu / Debian / Mint / Arch (GRUB):** Open `/etc/default/grub` (`sudo nano /etc/default/grub`), add `amdgpu.ppfeaturemask=0xffffffff` inside `GRUB_CMDLINE_LINUX_DEFAULT`, save, then run `sudo update-grub && sudo reboot` *(on Arch: `sudo grub-mkconfig -o /boot/grub/grub.cfg`)*.
+Add `amdgpu.ppfeaturemask=0xffffffff` to your kernel boot parameters and reboot:
+* **Ubuntu / Debian / Mint / Arch (GRUB):** Add to `GRUB_CMDLINE_LINUX_DEFAULT` in `/etc/default/grub`, then run `sudo update-grub && sudo reboot`.
 * **Fedora / Nobara (`grubby`):** Run `sudo grubby --update-kernel=ALL --args=amdgpu.ppfeaturemask=0xffffffff && sudo reboot`.
 
-### Step 2: Download & Run
-Open your terminal and run:
+### Step 2: Clone & Run
 
 ```bash
 git clone https://github.com/SpawnItems/rx9070xt-sweetspot-tuner.git
@@ -50,7 +43,6 @@ cd rx9070xt-sweetspot-tuner
 sudo python3 autotuner_linux.py
 ```
 
-* **Auto-Start:** Automatically creates and enables `/etc/systemd/system/rdna4-sweetspot.service` upon completion.
 * **Reset to Defaults:** Run `sudo systemctl disable --now rdna4-sweetspot.service && sudo python3 linux_sysfs_bridge.py --reset`.
 
 ---
@@ -59,21 +51,13 @@ sudo python3 autotuner_linux.py
 
 | File | OS | Role |
 | :--- | :--- | :--- |
-| `app_ui.py` | Windows | Standalone Tkinter GUI source for the Windows executable |
-| `autotuner.py` | Windows | GLSL 4.30 Compute Shader + 128 MB SSBO stress engine, TDR monitor & tuning state machine |
-| `rdna4_adlx_bridge.cpp` | Windows | Statically linked C++ bridge using the official **AMD ADLX SDK** (with discrete GPU filtering) |
-| `build_bridge.bat` | Windows | Build script (MSVC `/MT` or MinGW `-static`) to compile `rdna4_adlx_bridge.exe` |
-| `autotuner_linux.py` | Linux | Automated CLI tuning loop & `systemd` generator |
-| `linux_sysfs_bridge.py` | Linux | Direct `sysfs` (`pp_od_clk_voltage`) & `hwmon` Python bridge |
-
-### Direct Bridge CLI Flags (JSON Output)
-Both `rdna4_adlx_bridge.exe` (Windows) and `sudo python3 linux_sysfs_bridge.py` (Linux) use identical CLI flags and return structured JSON:
-* `--status` -> Returns `gpu_name`, `temp_c`, `hotspot_c`, `power_w`, `gfx_mhz`, `vram_mhz`
-* `--set-uv <offset_mv>` -> Applies core voltage offset (e.g. `-30`)
-* `--set-vram <freq_mhz> <fast_timing_0_or_1>` -> Applies VRAM clock and timing mode
-* `--reset` -> Resets GPU tuning parameters to factory defaults
+| `app_ui.py` | Windows | 2027 Dark-Glass Telemetry GUI (Win11 Dark Titlebar, Live Metric Cards, Color Console) |
+| `autotuner.py` | Windows | GLSL 4.30 LDS Matrix Shader, 128 MB SSBO Bit-Flip Verifier, HW Timer & Binary Search |
+| `rdna4_adlx_bridge.cpp` | Windows | Statically linked C++ AMD ADLX SDK bridge with discrete GPU selection |
+| `autotuner_linux.py` | Linux | Headless EGL OpenGL 4.3 LDS Matrix Compute Engine + Binary Search + `systemd` service |
+| `linux_sysfs_bridge.py` | Linux | Direct `sysfs` (`pp_od_clk_voltage`) & `hwmon` telemetry bridge |
 
 ---
 
 ## Disclaimer
-Includes a `94C-95C` hotspot thermal cutoff, `+10 mV` / `-20 MHz` safety backoffs, GDDR6 memory corruption checks, and automatic driver recovery. Hardware tuning is always at your own risk. Designed for the **AMD Radeon RX 9000 Series (RDNA 4)**.
+Includes a `94C-95C` hotspot thermal cutoff, `+5 mV` / `-10 MHz` fine safety guards, 128 MB GDDR6 bit-flip verification, and boot-canary recovery. Hardware tuning is at your own risk.

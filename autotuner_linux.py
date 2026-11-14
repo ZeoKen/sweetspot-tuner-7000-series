@@ -8,6 +8,8 @@ import sys
 import time
 from datetime import datetime
 
+os.environ["DRI_PRIME"] = "1"
+
 from linux_sysfs_bridge import RDNA4LinuxSysfsBridge
 
 WORK_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -18,12 +20,14 @@ SYSTEMD_SERVICE_PATH = "/etc/systemd/system/rdna4-sweetspot.service"
 
 MAX_HOTSPOT_TEMP_C = 95.0
 MIN_UV_OFFSET_MV = -120
-UV_STEP_MV = 10
-SAFETY_MARGIN_MV = 10
+UV_COARSE_STEP_MV = 10
+UV_FINE_STEP_MV = 5
+SAFETY_MARGIN_MV = 5
 
-VRAM_STEP_MHZ = 20
+VRAM_COARSE_STEP_MHZ = 20
+VRAM_FINE_STEP_MHZ = 10
 VRAM_MAX_OFFSET_MHZ = 300
-SAFETY_MARGIN_MHZ = 20
+SAFETY_MARGIN_MHZ = 10
 
 GLSL_INIT_SHADER = b"""#version 430
 layout(local_size_x = 256) in;
@@ -42,17 +46,23 @@ layout(local_size_x = 256) in;
 layout(std430, binding = 0) buffer DataBuf {
     float data[];
 };
+shared float s_tile[256];
 uniform int u_iters;
 uniform float u_gain;
 uniform float u_bias;
 void main() {
     uint idx = gl_GlobalInvocationID.x;
+    uint lid = gl_LocalInvocationID.x;
     uint partner = idx ^ 512u;
     float v = data[idx];
     float p = data[partner];
+    s_tile[lid] = v + p * 0.0001f;
+    barrier();
+    float lds_val = s_tile[lid ^ 13u] * 0.0000001f;
     for (int i = 0; i < u_iters; ++i) {
-        v = fma(v, u_gain, u_bias + p * 0.0000001f);
-        v = sin(v) * cos(v) + v;
+        v = fma(v, u_gain, u_bias + lds_val);
+        float r = inversesqrt(abs(v) + 1.0001f);
+        v = sin(v) * cos(v) + v + r * 0.00001f;
     }
     data[idx] = v;
 }
@@ -63,6 +73,7 @@ class RDNA4LinuxAutoTuner:
     def __init__(self):
         self.bridge = RDNA4LinuxSysfsBridge()
         self.state = self.load_state()
+        self.logged_renderer = False
 
     def load_state(self):
         return {
@@ -109,12 +120,9 @@ class RDNA4LinuxAutoTuner:
         except Exception:
             return False
 
-    def run_egl_compute_stress(self, duration_sec=8):
-        """
-        Creates a headless EGL OpenGL 4.3 context via libEGL.so.1 / libGL.so.1 on Linux
-        and executes the exact same 128 MB GDDR6 SSBO + GLSL 4.30 Compute Shader verification pass.
-        """
-        self.log(f" -> Running headless EGL GLSL 4.30 Compute + 128MB VRAM verification ({duration_sec}s)...")
+    def run_egl_compute_stress(self, duration_sec=8, test_transients=True):
+        mode_str = "LDS Matrix + 128MB VRAM + dI/dt Transients" if test_transients else "Sustained LDS Matrix + 128MB VRAM"
+        self.log(f" -> Running headless EGL GLSL 4.30 {mode_str} ({duration_sec}s)...")
         try:
             egl = ctypes.CDLL("libEGL.so.1")
             gl = ctypes.CDLL("libGL.so.1")
@@ -138,6 +146,8 @@ class RDNA4LinuxAutoTuner:
         egl.eglTerminate.argtypes = [ctypes.c_void_p]
         egl.eglGetProcAddress.argtypes = [ctypes.c_char_p]
         egl.eglGetProcAddress.restype = ctypes.c_void_p
+        gl.glGetString.argtypes = [ctypes.c_uint]
+        gl.glGetString.restype = ctypes.c_char_p
 
         dpy = egl.eglGetDisplay(None)
         major, minor = ctypes.c_int(0), ctypes.c_int(0)
@@ -145,7 +155,7 @@ class RDNA4LinuxAutoTuner:
             self.log("[ERROR] EGL initialization failed.")
             return False, 0, 0, 0.0
 
-        egl.eglBindAPI(0x30A2)  # EGL_OPENGL_API
+        egl.eglBindAPI(0x30A2)
         cfg_attribs = (ctypes.c_int * 5)(0x3040, 0x0008, 0x3033, 0x0001, 0x3038)
         cfg = ctypes.c_void_p()
         num_cfg = ctypes.c_int(0)
@@ -157,6 +167,12 @@ class RDNA4LinuxAutoTuner:
             egl.eglTerminate(dpy)
             self.log("[ERROR] Could not create headless OpenGL 4.3 context via EGL.")
             return False, 0, 0, 0.0
+
+        if not self.logged_renderer:
+            r_raw = gl.glGetString(0x1F01)
+            r_str = r_raw.decode("utf-8", errors="ignore") if r_raw else "Unknown"
+            self.log(f" [EGL Hardware Context] Renderer: {r_str}")
+            self.logged_renderer = True
 
         def get_gl_fn(name, restype, *argtypes):
             addr = egl.eglGetProcAddress(name.encode("ascii"))
@@ -187,9 +203,16 @@ class RDNA4LinuxAutoTuner:
         glDeleteProgram = get_gl_fn("glDeleteProgram", None, ctypes.c_uint)
         glDeleteShader = get_gl_fn("glDeleteShader", None, ctypes.c_uint)
 
+        glGenQueries = get_gl_fn("glGenQueries", None, ctypes.c_int, ctypes.POINTER(ctypes.c_uint))
+        glDeleteQueries = get_gl_fn("glDeleteQueries", None, ctypes.c_int, ctypes.POINTER(ctypes.c_uint))
+        glBeginQuery = get_gl_fn("glBeginQuery", None, ctypes.c_uint, ctypes.c_uint)
+        glEndQuery = get_gl_fn("glEndQuery", None, ctypes.c_uint)
+        glGetQueryObjectui64v = get_gl_fn("glGetQueryObjectui64v", None, ctypes.c_uint, ctypes.c_uint, ctypes.POINTER(ctypes.c_uint64))
+
         clocks = []
         powers = []
         dispatches = 0
+        gpu_active_ns = 0
         num_elements = 32 * 1024 * 1024
         buf_size_bytes = num_elements * 4
         loop_iters = 512
@@ -201,6 +224,8 @@ class RDNA4LinuxAutoTuner:
             GL_SHADER_STORAGE_BUFFER = 0x90D2
             GL_DYNAMIC_DRAW = 0x88E8
             GL_ALL_BARRIER_BITS = 0xFFFFFFFF
+            GL_TIME_ELAPSED = 0x88BF
+            GL_QUERY_RESULT = 0x8866
 
             def build_prog(src_bytes):
                 sh = glCreateShader(GL_COMPUTE_SHADER)
@@ -230,6 +255,11 @@ class RDNA4LinuxAutoTuner:
             glBufferData(GL_SHADER_STORAGE_BUFFER, buf_size_bytes, None, GL_DYNAMIC_DRAW)
             glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, ssbo.value)
 
+            time_query = ctypes.c_uint(0)
+            has_hw_timer = all([glGenQueries, glBeginQuery, glEndQuery, glGetQueryObjectui64v, glDeleteQueries])
+            if has_hw_timer:
+                glGenQueries(1, ctypes.byref(time_query))
+
             workgroups = num_elements // 256
             glUseProgram(init_prog)
             glDispatchCompute(workgroups, 1, 1)
@@ -243,11 +273,30 @@ class RDNA4LinuxAutoTuner:
 
             start = time.time()
             last_poll = 0.0
+            transient_injected = 0
+
             while time.time() - start < duration_sec:
+                if test_transients and (time.time() - start) > (duration_sec - 2.2) and transient_injected < 3:
+                    gl.glFinish()
+                    time.sleep(0.038)
+                    transient_injected += 1
+
+                if has_hw_timer:
+                    glBeginQuery(GL_TIME_ELAPSED, time_query.value)
+
                 glDispatchCompute(workgroups, 1, 1)
                 glMemoryBarrier(GL_ALL_BARRIER_BITS)
+
+                if has_hw_timer:
+                    glEndQuery(GL_TIME_ELAPSED)
+
                 gl.glFinish()
                 dispatches += 1
+
+                if has_hw_timer:
+                    ns_val = ctypes.c_uint64(0)
+                    glGetQueryObjectui64v(time_query.value, GL_QUERY_RESULT, ctypes.byref(ns_val))
+                    gpu_active_ns += ns_val.value
 
                 now = time.time()
                 if now - last_poll >= 1.2:
@@ -263,7 +312,9 @@ class RDNA4LinuxAutoTuner:
                     if tele.get("power_w", 0) > 5:
                         powers.append(tele["power_w"])
 
-            elapsed = max(0.001, time.time() - start)
+            wall_elapsed = max(0.001, time.time() - start)
+            hw_elapsed = (gpu_active_ns / 1e9) if gpu_active_ns > 0 else wall_elapsed
+
             ref_sector = (ctypes.c_float * 1024)()
             glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, ctypes.sizeof(ref_sector), ctypes.byref(ref_sector))
             for val in ref_sector:
@@ -280,18 +331,21 @@ class RDNA4LinuxAutoTuner:
                         self.log(f"[!] Deterministic VRAM bit-flip detected at sector {s}!")
                         return False, 0, 0, 0.0
 
+            if has_hw_timer:
+                glDeleteQueries(1, ctypes.byref(time_query))
             glDeleteBuffers(1, ctypes.byref(ssbo))
             glDeleteProgram(init_prog)
             glDeleteShader(init_sh)
             glDeleteProgram(stress_prog)
             glDeleteShader(stress_sh)
 
-            total_flops = dispatches * num_elements * (loop_iters * 6.0)
-            gflops = round((total_flops / elapsed) / 1e9, 1)
+            total_flops = dispatches * num_elements * (loop_iters * 8.0)
+            gflops = round((total_flops / hw_elapsed) / 1e9, 1)
             avg_clk = int(sum(clocks) / len(clocks)) if clocks else 0
             avg_pwr = int(sum(powers) / len(powers)) if powers else 0
+            eff = round(gflops / max(1.0, avg_pwr), 2) if avg_pwr > 0 else 0.0
 
-            self.log(f"    -> Verified 128MB VRAM Integrity | {gflops} GFLOPS | Avg Clock: {avg_clk} MHz | Avg Power: {avg_pwr} W")
+            self.log(f"    -> Verified 128MB VRAM + LDS | {gflops} GFLOPS ({eff} GFLOPS/W) | Clock: {avg_clk} MHz | Power: {avg_pwr} W")
             return True, avg_clk, avg_pwr, gflops
         except Exception as e:
             self.log(f"[!] EGL Compute exception: {e}")
@@ -330,8 +384,8 @@ WantedBy=multi-user.target
         with open(SUMMARY_PATH, "w", encoding="utf-8") as f:
             f.write(
                 f"AMD RDNA 4 Linux Sweet-Spot Summary ({gpu_name})\n"
-                f"Voltage Offset: {uv_mv} mV\n"
-                f"VRAM Frequency: {vram_mhz} MHz\n"
+                f"Voltage Offset: {uv_mv} mV (5 mV Fine-Stepped)\n"
+                f"VRAM Frequency: {vram_mhz} MHz (10 MHz Fine-Stepped)\n"
                 f"Measured Telemetry: {summary_line}\n"
             )
 
@@ -341,7 +395,7 @@ WantedBy=multi-user.target
             return False
 
         self.log("=" * 60)
-        self.log(" AMD RDNA 4 AUTONOMOUS SWEET-SPOT TUNER (LINUX SYSFS + EGL)")
+        self.log(" AMD RDNA 4 SWEET-SPOT TUNER (LINUX 2027 EDITION - EGL + LDS)")
         self.log("=" * 60)
 
         res = self.bridge.reset()
@@ -364,26 +418,37 @@ WantedBy=multi-user.target
         self.state["current_vram_mhz"] = base_vram
         self.state["best_stable_vram_mhz"] = base_vram
 
-        ok, base_clk, base_pwr, base_gflops = self.run_egl_compute_stress(8)
+        ok, base_clk, base_pwr, base_gflops = self.run_egl_compute_stress(8, test_transients=False)
         if not ok:
             self.log("[ERROR] Baseline EGL compute stress failed.")
             return False
 
+        base_eff = round(base_gflops / max(1.0, base_pwr), 2) if base_pwr > 0 else 0.0
         self.state["phase"] = "undervolt"
+
         while self.state["phase"] == "undervolt":
-            next_uv = self.state["current_uv_mv"] - UV_STEP_MV
+            next_uv = self.state["current_uv_mv"] - UV_COARSE_STEP_MV
             if next_uv < MIN_UV_OFFSET_MV:
                 self.state["phase"] = "vram"
                 break
 
             self.state["current_uv_mv"] = next_uv
-            self.log(f"Testing Undervolt: {next_uv} mV...")
+            self.log(f"Testing Coarse Undervolt: {next_uv} mV...")
             if "error" in self.bridge.apply_tuning(next_uv, self.state["best_stable_vram_mhz"]):
                 self.state["phase"] = "vram"
                 break
 
-            ok, _, _, _ = self.run_egl_compute_stress(8)
+            ok, _, _, _ = self.run_egl_compute_stress(8, test_transients=True)
             if not ok or self.check_dmesg_amdgpu_errors():
+                mid_uv = self.state["best_stable_uv_mv"] - UV_FINE_STEP_MV
+                self.log(f"[!] Instability at {next_uv} mV. Probing Binary Midpoint at {mid_uv} mV...")
+                self.bridge.reset()
+                time.sleep(0.5)
+                if "error" not in self.bridge.apply_tuning(mid_uv, self.state["best_stable_vram_mhz"]):
+                    ok_mid, _, _, _ = self.run_egl_compute_stress(8, test_transients=True)
+                    if ok_mid and not self.check_dmesg_amdgpu_errors():
+                        self.state["best_stable_uv_mv"] = mid_uv
+
                 safe_uv = min(0, self.state["best_stable_uv_mv"] + SAFETY_MARGIN_MV)
                 self.state["best_stable_uv_mv"] = safe_uv
                 self.bridge.apply_tuning(safe_uv, self.state["best_stable_vram_mhz"])
@@ -394,20 +459,28 @@ WantedBy=multi-user.target
 
         max_vram = self.state["base_vram_mhz"] + VRAM_MAX_OFFSET_MHZ
         while self.state["phase"] == "vram":
-            next_vram = self.state["current_vram_mhz"] + VRAM_STEP_MHZ
+            next_vram = self.state["current_vram_mhz"] + VRAM_COARSE_STEP_MHZ
             if next_vram > max_vram:
                 self.state["phase"] = "completed"
                 break
 
             self.state["current_vram_mhz"] = next_vram
-            self.log(f"Testing VRAM Clock: {next_vram} MHz...")
+            self.log(f"Testing Coarse VRAM Clock: {next_vram} MHz...")
             if "error" in self.bridge.apply_tuning(self.state["best_stable_uv_mv"], next_vram):
                 self.state["phase"] = "completed"
                 break
 
-            ok, _, _, step_gflops = self.run_egl_compute_stress(8)
+            ok, _, _, step_gflops = self.run_egl_compute_stress(8, test_transients=False)
             ecc_regression = (base_gflops > 0 and step_gflops < base_gflops * 0.94)
             if not ok or self.check_dmesg_amdgpu_errors() or ecc_regression:
+                mid_vram = self.state["best_stable_vram_mhz"] + VRAM_FINE_STEP_MHZ
+                self.log(f"[!] Limit at {next_vram} MHz. Probing Binary Midpoint at {mid_vram} MHz...")
+                if "error" not in self.bridge.apply_tuning(self.state["best_stable_uv_mv"], mid_vram):
+                    ok_mid, _, _, mid_gflops = self.run_egl_compute_stress(8, test_transients=False)
+                    mid_ecc = (base_gflops > 0 and mid_gflops < base_gflops * 0.94)
+                    if ok_mid and not mid_ecc and not self.check_dmesg_amdgpu_errors():
+                        self.state["best_stable_vram_mhz"] = mid_vram
+
                 safe_vram = max(self.state["base_vram_mhz"], self.state["best_stable_vram_mhz"] - SAFETY_MARGIN_MHZ)
                 self.state["best_stable_vram_mhz"] = safe_vram
                 self.bridge.apply_tuning(self.state["best_stable_uv_mv"], safe_vram)
@@ -418,8 +491,16 @@ WantedBy=multi-user.target
 
         final_uv = self.state["best_stable_uv_mv"]
         final_vram = self.state["best_stable_vram_mhz"]
-        _, final_clk, final_pwr, final_gflops = self.run_egl_compute_stress(8)
-        summary = f"Compute: {base_gflops} -> {final_gflops} GFLOPS | Clock: {base_clk} -> {final_clk} MHz | Power: {base_pwr} -> {final_pwr} W"
+        _, final_clk, final_pwr, final_gflops = self.run_egl_compute_stress(8, test_transients=True)
+        final_eff = round(final_gflops / max(1.0, final_pwr), 2) if final_pwr > 0 else 0.0
+        eff_gain_pct = round(((final_eff - base_eff) / max(0.01, base_eff)) * 100.0, 1) if base_eff > 0 else 0.0
+
+        summary = (
+            f"Compute: {base_gflops} -> {final_gflops} GFLOPS | "
+            f"Efficiency: {base_eff} -> {final_eff} GFLOPS/W ({eff_gain_pct:+.1f}%) | "
+            f"Clock: {base_clk} -> {final_clk} MHz | "
+            f"Power: {base_pwr} -> {final_pwr} W"
+        )
         self.install_systemd_persistence(final_uv, final_vram, summary)
         self.log(f"SUCCESS! Applied {final_uv} mV | {final_vram} MHz | {summary}")
         return True
