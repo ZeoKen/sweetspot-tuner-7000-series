@@ -22,7 +22,7 @@ void PrintUsage() {
 }
 
 std::string EscapeJson(const char* s) {
-    if (!s) return "AMD Radeon GPU";
+    if (!s) return "AMD Radeon RDNA 4 GPU";
     std::string out;
     for (; *s; ++s) {
         if (*s == '"' || *s == '\\') out += '\\';
@@ -40,12 +40,12 @@ int main(int argc, char* argv[]) {
     ADLX_RESULT res = g_ADLXHelp.Initialize();
     if (ADLX_FAILED(res)) {
         std::cout << "{\"error\": \"ADLX initialization failed\", \"code\": " << res << "}" << std::endl;
-        return 1;
+        std::cout.flush();
+        TerminateProcess(GetCurrentProcess(), 1);
     }
 
     int exitCode = 0;
     {
-        // Inner scope ensures all ADLX COM smart pointers Release() BEFORE Terminate() unloads amdadlx64.dll
         IADLXSystem* sys = g_ADLXHelp.GetSystemServices();
         IADLXGPUListPtr gpus;
         res = sys->GetGPUs(&gpus);
@@ -54,7 +54,6 @@ int main(int argc, char* argv[]) {
             exitCode = 1;
         } else {
             IADLXGPUPtr gpu;
-            // Prefer discrete GPU over integrated Ryzen iGPU
             for (adlx_uint i = 0; i < gpus->Size(); ++i) {
                 IADLXGPUPtr candidate;
                 if (ADLX_SUCCEEDED(gpus->At(i, &candidate)) && candidate != nullptr) {
@@ -192,8 +191,11 @@ int main(int argc, char* argv[]) {
                 }
             }
         }
-    } // <-- All ADLX smart pointers are cleanly destroyed right here while amdadlx64.dll is still loaded!
+    }
 
-    g_ADLXHelp.Terminate();
+    std::cout.flush();
+    std::cerr.flush();
+    // Bypass async amdadlx64.dll background thread destructor race on FreeLibrary
+    TerminateProcess(GetCurrentProcess(), exitCode);
     return exitCode;
 }

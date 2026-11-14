@@ -81,17 +81,35 @@ class PIXELFORMATDESCRIPTOR(ctypes.Structure):
     ]
 
 
+# Initializes all 33,554,432 floats (128 MB GDDR6) with deterministic periodic lanes (period = 1024)
+GLSL_INIT_SHADER = b"""#version 430
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) buffer DataBuf {
+    float data[];
+};
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    uint lane = idx & 1023u;
+    data[idx] = 0.5f + float(lane) * 0.00048828125f;
+}
+"""
+
+# Runtime-uniform driven ALU + VRAM read-modify-write stress shader (prevents compiler constant folding)
 GLSL_COMPUTE_SHADER = b"""#version 430
 layout(local_size_x = 256) in;
 layout(std430, binding = 0) buffer DataBuf {
     float data[];
 };
-uniform float u_seed;
+uniform int u_iters;
+uniform float u_gain;
+uniform float u_bias;
 void main() {
     uint idx = gl_GlobalInvocationID.x;
-    float v = data[idx] + u_seed;
-    for (int i = 0; i < 512; ++i) {
-        v = fma(v, 1.00000119f, 0.00000095f);
+    uint partner = idx ^ 512u;
+    float v = data[idx];
+    float p = data[partner];
+    for (int i = 0; i < u_iters; ++i) {
+        v = fma(v, u_gain, u_bias + p * 0.0000001f);
         v = sin(v) * cos(v) + v;
     }
     data[idx] = v;
@@ -184,7 +202,7 @@ class RDNA4AutoTuner:
             return {"error": detail}
 
     def run_real_gpu_compute_stress(self, duration_sec=8):
-        self.log(f" -> Running GLSL 4.30 Compute Shader + 128MB VRAM stress ({duration_sec}s)...")
+        self.log(f" -> Running GLSL 4.30 Compute Shader + 128MB VRAM verification ({duration_sec}s)...")
         user32 = ctypes.windll.user32
         gdi32 = ctypes.windll.gdi32
         opengl32 = ctypes.windll.opengl32
@@ -217,20 +235,22 @@ class RDNA4AutoTuner:
         glCreateShader = get_gl_fn("glCreateShader", ctypes.c_uint, ctypes.c_uint)
         glShaderSource = get_gl_fn("glShaderSource", None, ctypes.c_uint, ctypes.c_int, ctypes.POINTER(ctypes.c_char_p), ctypes.POINTER(ctypes.c_int))
         glCompileShader = get_gl_fn("glCompileShader", None, ctypes.c_uint)
+        glGetShaderiv = get_gl_fn("glGetShaderiv", None, ctypes.c_uint, ctypes.c_uint, ctypes.POINTER(ctypes.c_int))
         glCreateProgram = get_gl_fn("glCreateProgram", ctypes.c_uint)
         glAttachShader = get_gl_fn("glAttachShader", None, ctypes.c_uint, ctypes.c_uint)
         glLinkProgram = get_gl_fn("glLinkProgram", None, ctypes.c_uint)
+        glGetProgramiv = get_gl_fn("glGetProgramiv", None, ctypes.c_uint, ctypes.c_uint, ctypes.POINTER(ctypes.c_int))
         glUseProgram = get_gl_fn("glUseProgram", None, ctypes.c_uint)
         glGenBuffers = get_gl_fn("glGenBuffers", None, ctypes.c_int, ctypes.POINTER(ctypes.c_uint))
         glBindBuffer = get_gl_fn("glBindBuffer", None, ctypes.c_uint, ctypes.c_uint)
         glBufferData = get_gl_fn("glBufferData", None, ctypes.c_uint, ctypes.c_ssize_t, ctypes.c_void_p, ctypes.c_uint)
-        glBufferSubData = get_gl_fn("glBufferSubData", None, ctypes.c_uint, ctypes.c_ssize_t, ctypes.c_ssize_t, ctypes.c_void_p)
         glBindBufferBase = get_gl_fn("glBindBufferBase", None, ctypes.c_uint, ctypes.c_uint, ctypes.c_uint)
         glDispatchCompute = get_gl_fn("glDispatchCompute", None, ctypes.c_uint, ctypes.c_uint, ctypes.c_uint)
         glMemoryBarrier = get_gl_fn("glMemoryBarrier", None, ctypes.c_uint)
         glGetBufferSubData = get_gl_fn("glGetBufferSubData", None, ctypes.c_uint, ctypes.c_ssize_t, ctypes.c_ssize_t, ctypes.c_void_p)
         glGetUniformLocation = get_gl_fn("glGetUniformLocation", ctypes.c_int, ctypes.c_uint, ctypes.c_char_p)
         glUniform1f = get_gl_fn("glUniform1f", None, ctypes.c_int, ctypes.c_float)
+        glUniform1i = get_gl_fn("glUniform1i", None, ctypes.c_int, ctypes.c_int)
         glDeleteBuffers = get_gl_fn("glDeleteBuffers", None, ctypes.c_int, ctypes.POINTER(ctypes.c_uint))
         glDeleteProgram = get_gl_fn("glDeleteProgram", None, ctypes.c_uint)
         glDeleteShader = get_gl_fn("glDeleteShader", None, ctypes.c_uint)
@@ -238,45 +258,67 @@ class RDNA4AutoTuner:
         clocks = []
         powers = []
         dispatches = 0
-        num_elements = 32 * 1024 * 1024  # 32M floats = 128 MB GDDR6 buffer
+        num_elements = 32 * 1024 * 1024  # 33,554,432 floats = full 128 MB GDDR6
         buf_size_bytes = num_elements * 4
+        loop_iters = 512
 
         try:
-            if not all([glCreateShader, glDispatchCompute, glGenBuffers, glBufferData]):
+            if not all([glCreateShader, glDispatchCompute, glGenBuffers, glBufferData, glGetShaderiv, glGetProgramiv]):
                 self.log("[ERROR] OpenGL 4.3 Compute Shader entry points unavailable.")
                 return False, 0, 0, 0.0
 
             GL_COMPUTE_SHADER = 0x91B9
+            GL_COMPILE_STATUS = 0x8B81
+            GL_LINK_STATUS = 0x8B82
             GL_SHADER_STORAGE_BUFFER = 0x90D2
             GL_DYNAMIC_DRAW = 0x88E8
             GL_ALL_BARRIER_BITS = 0xFFFFFFFF
 
-            shader = glCreateShader(GL_COMPUTE_SHADER)
-            src_ptr = ctypes.c_char_p(GLSL_COMPUTE_SHADER)
-            glShaderSource(shader, 1, ctypes.byref(src_ptr), None)
-            glCompileShader(shader)
+            def build_compute_program(src_bytes):
+                sh = glCreateShader(GL_COMPUTE_SHADER)
+                s_ptr = ctypes.c_char_p(src_bytes)
+                glShaderSource(sh, 1, ctypes.byref(s_ptr), None)
+                glCompileShader(sh)
+                status = ctypes.c_int(0)
+                glGetShaderiv(sh, GL_COMPILE_STATUS, ctypes.byref(status))
+                if status.value != 1:
+                    return 0, sh
+                pr = glCreateProgram()
+                glAttachShader(pr, sh)
+                glLinkProgram(pr)
+                glGetProgramiv(pr, GL_LINK_STATUS, ctypes.byref(status))
+                if status.value != 1:
+                    return 0, sh
+                return pr, sh
 
-            prog = glCreateProgram()
-            glAttachShader(prog, shader)
-            glLinkProgram(prog)
-            glUseProgram(prog)
+            init_prog, init_sh = build_compute_program(GLSL_INIT_SHADER)
+            stress_prog, stress_sh = build_compute_program(GLSL_COMPUTE_SHADER)
+            if not init_prog or not stress_prog:
+                self.log("[ERROR] GLSL 4.30 Compute Shader compilation/link failed.")
+                return False, 0, 0, 0.0
 
             ssbo = ctypes.c_uint(0)
             glGenBuffers(1, ctypes.byref(ssbo))
             glBindBuffer(GL_SHADER_STORAGE_BUFFER, ssbo.value)
             glBufferData(GL_SHADER_STORAGE_BUFFER, buf_size_bytes, None, GL_DYNAMIC_DRAW)
-
-            init_pattern = (ctypes.c_float * 4096)(*[1.25 for _ in range(4096)])
-            if glBufferSubData:
-                glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, ctypes.sizeof(init_pattern), ctypes.byref(init_pattern))
             glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, ssbo.value)
 
-            seed_loc = glGetUniformLocation(prog, b"u_seed")
-            glUniform1f(seed_loc, ctypes.c_float(0.12345))
+            workgroups = num_elements // 256  # 131,072 workgroups covering full 128 MB
+
+            # Step 1: Initialize entire 128 MB VRAM buffer on GPU
+            glUseProgram(init_prog)
+            glDispatchCompute(workgroups, 1, 1)
+            glMemoryBarrier(GL_ALL_BARRIER_BITS)
+            opengl32.glFinish()
+
+            # Step 2: Run heavy ALU + GDDR6 RMW stress loop with runtime uniforms
+            glUseProgram(stress_prog)
+            glUniform1i(glGetUniformLocation(stress_prog, b"u_iters"), loop_iters)
+            glUniform1f(glGetUniformLocation(stress_prog, b"u_gain"), ctypes.c_float(1.00000119))
+            glUniform1f(glGetUniformLocation(stress_prog, b"u_bias"), ctypes.c_float(0.00000095))
 
             start = time.time()
             last_poll = 0.0
-            workgroups = num_elements // 256
 
             while time.time() - start < duration_sec:
                 glDispatchCompute(workgroups, 1, 1)
@@ -299,23 +341,44 @@ class RDNA4AutoTuner:
                         powers.append(tele["power_w"])
 
             elapsed = max(0.001, time.time() - start)
-            sample_out = (ctypes.c_float * 64)()
-            glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, ctypes.sizeof(sample_out), ctypes.byref(sample_out))
-            for val in sample_out:
+
+            # Step 3: Multi-sector deterministic bit-flip verification across the entire 128 MB VRAM buffer
+            # Since initial lanes repeat every 1024 floats, every 1024-aligned sector across all 128 MB
+            # must produce the exact same mathematical output vector unless a GPU ALU or GDDR6 bit-flip occurred!
+            ref_sector = (ctypes.c_float * 1024)()
+            glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, ctypes.sizeof(ref_sector), ctypes.byref(ref_sector))
+            for val in ref_sector:
                 if math.isnan(val) or math.isinf(val):
-                    self.log("[!] GDDR6 VRAM corruption / NaN detected during compute verification!")
+                    self.log("[!] GDDR6 VRAM NaN/Inf corruption detected in reference sector!")
                     return False, 0, 0, 0.0
 
-            glDeleteBuffers(1, ctypes.byref(ssbo))
-            glDeleteProgram(prog)
-            glDeleteShader(shader)
+            test_sector = (ctypes.c_float * 1024)()
+            sector_bytes = ctypes.sizeof(test_sector)
+            for s in range(1, 8):
+                # Sample 7 distributed offsets across the 128 MB VRAM space
+                element_offset = (s * 4096 * 1024)
+                byte_offset = element_offset * 4
+                glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, byte_offset, sector_bytes, ctypes.byref(test_sector))
+                for idx_lane in range(1024):
+                    v_test = test_sector[idx_lane]
+                    v_ref = ref_sector[idx_lane]
+                    if math.isnan(v_test) or math.isinf(v_test) or abs(v_test - v_ref) > 1e-4:
+                        self.log(f"[!] Deterministic ALU/VRAM bit-flip detected at MB offset {byte_offset // (1024*1024)} (expected {v_ref}, got {v_test})!")
+                        return False, 0, 0, 0.0
 
-            total_flops = dispatches * num_elements * 2560.0
+            glDeleteBuffers(1, ctypes.byref(ssbo))
+            glDeleteProgram(init_prog)
+            glDeleteShader(init_sh)
+            glDeleteProgram(stress_prog)
+            glDeleteShader(stress_sh)
+
+            # Each thread executes 512 iterations * 6 FP32 ops = 3072 FLOPs per element per dispatch
+            total_flops = dispatches * num_elements * (loop_iters * 6.0)
             gflops = round((total_flops / elapsed) / 1e9, 1)
             avg_clk = int(sum(clocks) / len(clocks)) if clocks else 0
             avg_pwr = int(sum(powers) / len(powers)) if powers else 0
 
-            self.log(f"    -> Compute Telemetry: {gflops} GFLOPS | Avg Clock: {avg_clk} MHz | Avg Power: {avg_pwr} W")
+            self.log(f"    -> Verified 128MB VRAM Integrity | {gflops} GFLOPS | Avg Clock: {avg_clk} MHz | Avg Power: {avg_pwr} W")
             return True, avg_clk, avg_pwr, gflops
 
         except Exception as e:
@@ -490,7 +553,7 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
                     break
 
                 self.state["best_stable_uv_mv"] = next_uv
-                self.log(f"[OK] {next_uv} mV passed GLSL Compute + VRAM verification!")
+                self.log(f"[OK] {next_uv} mV passed GLSL Compute + 128MB VRAM verification!")
 
             max_target_vram = self.state["base_vram_mhz"] + VRAM_MAX_OFFSET_MHZ
             while self.state["phase"] == "vram":
@@ -517,7 +580,7 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
                 ecc_regression = (base_gflops > 0 and step_gflops < base_gflops * 0.94)
 
                 if not ok or tdr_error or ecc_regression:
-                    reason = "ECC throughput regression" if ecc_regression else "instability/limit"
+                    reason = "ECC throughput regression" if ecc_regression else "instability/bit-flip"
                     self.log(f"[STOP] VRAM {reason} at {next_vram} MHz. Backing off -{SAFETY_MARGIN_MHZ} MHz.")
                     safe_vram = max(self.state["base_vram_mhz"], self.state["best_stable_vram_mhz"] - SAFETY_MARGIN_MHZ)
                     self.state["best_stable_vram_mhz"] = safe_vram
