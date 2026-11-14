@@ -1,9 +1,11 @@
+import ctypes
 import json
 import os
 import re
 import subprocess
 import sys
 import time
+import traceback
 from datetime import datetime
 
 if getattr(sys, 'frozen', False):
@@ -11,6 +13,7 @@ if getattr(sys, 'frozen', False):
 else:
     WORK_DIR = os.path.dirname(os.path.abspath(__file__))
 
+LOG_FILE = os.path.join(WORK_DIR, "tuner_debug.log")
 STATE_FILE = os.path.join(WORK_DIR, "tuner_state.json")
 BRIDGE_EXE = os.path.join(WORK_DIR, "rdna4_adlx_bridge.exe")
 XML_PROFILE_PATH = os.path.join(WORK_DIR, "RDNA4_SweetSpot_Adrenalin.xml")
@@ -24,6 +27,13 @@ SAFETY_MARGIN_MV = 10
 VRAM_STEP_MHZ = 20
 VRAM_MAX_OFFSET_MHZ = 320
 SAFETY_MARGIN_MHZ = 20
+
+
+def is_admin():
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
 
 
 def detect_radeon_gpu_name():
@@ -44,12 +54,6 @@ class RDNA4AutoTuner:
         self.state = self.load_state()
 
     def load_state(self):
-        if os.path.exists(STATE_FILE):
-            try:
-                with open(STATE_FILE, "r", encoding="utf-8") as f:
-                    return json.load(f)
-            except Exception:
-                pass
         return {
             "gpu_name": "AMD Radeon RDNA 4 GPU",
             "phase": "baseline",
@@ -65,15 +69,23 @@ class RDNA4AutoTuner:
         }
 
     def save_state(self):
-        with open(STATE_FILE, "w", encoding="utf-8") as f:
-            json.dump(self.state, f, indent=4)
+        try:
+            with open(STATE_FILE, "w", encoding="utf-8") as f:
+                json.dump(self.state, f, indent=4)
+        except Exception:
+            pass
 
     def log(self, msg):
-        ts = datetime.now().strftime("%H:%M:%S")
+        ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         line = f"[{ts}] {msg}"
         print(line)
+        try:
+            with open(LOG_FILE, "a", encoding="utf-8") as lf:
+                lf.write(line + "\n")
+        except Exception:
+            pass
         if self.log_callback:
-            self.log_callback(line)
+            self.log_callback(f"[{datetime.now().strftime('%H:%M:%S')}] {msg}")
         self.state["history"].append(line)
         self.save_state()
 
@@ -90,15 +102,26 @@ class RDNA4AutoTuner:
 
     def call_bridge(self, args):
         if not os.path.exists(BRIDGE_EXE):
-            return {"error": f"Bridge binary not found at {BRIDGE_EXE}"}
+            err = f"Bridge binary missing at: {BRIDGE_EXE} (Did you extract the full ZIP folder?)"
+            self.log(f"[DEBUG] {err}")
+            return {"error": err}
         try:
             res = subprocess.run([BRIDGE_EXE] + [str(a) for a in args], capture_output=True, text=True, timeout=10)
             out = res.stdout.strip()
-            if not out:
-                return {"error": res.stderr.strip() or "Empty response from ADLX bridge"}
+            err_out = res.stderr.strip()
+            rc = res.returncode
+            rc_hex = hex(rc & 0xFFFFFFFF) if rc != 0 else "0x0"
+
+            if rc != 0 or not out:
+                detail = f"ExitCode={rc} ({rc_hex}) | stdout='{out}' | stderr='{err_out}'"
+                self.log(f"[DEBUG] Bridge call {args} failed -> {detail}")
+                return {"error": detail}
+
             return json.loads(out)
         except Exception as e:
-            return {"error": f"{str(e)} | Output: {res.stdout.strip() if 'res' in locals() else ''}"}
+            detail = f"Exception: {str(e)} | stdout='{res.stdout.strip() if 'res' in locals() else ''}'"
+            self.log(f"[DEBUG] Bridge call {args} exception -> {detail}")
+            return {"error": detail}
 
     def run_vulkan_compute_stress(self):
         self.log(" -> Running stability & telemetry validation loop...")
@@ -179,138 +202,172 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
             )
             subprocess.run(task_cmd, shell=True, capture_output=True)
 
+    def open_log_on_failure(self):
+        self.log(f"[INFO] Full diagnostic log saved to: {LOG_FILE}")
+        try:
+            if os.path.exists(LOG_FILE):
+                subprocess.Popen(["notepad.exe", LOG_FILE])
+        except Exception:
+            pass
+
     def run(self):
-        if os.path.exists(STATE_FILE):
-            os.remove(STATE_FILE)
+        try:
+            if os.path.exists(STATE_FILE):
+                os.remove(STATE_FILE)
+            if os.path.exists(LOG_FILE):
+                os.remove(LOG_FILE)
+        except Exception:
+            pass
+
         self.state = self.load_state()
+        admin_status = is_admin()
+        gpu_wmi = detect_radeon_gpu_name()
 
         self.log("=" * 55)
         self.log(" AMD RDNA 4 AUTONOMOUS SWEET-SPOT TUNER (WINDOWS)")
+        self.log(f" WorkDir: {WORK_DIR}")
+        self.log(f" AdminPrivileges: {admin_status} | WMI GPU: {gpu_wmi}")
         self.log("=" * 55)
 
-        self.log("Phase 0: Detecting RDNA 4 hardware & measuring baseline...")
-        reset_res = self.call_bridge(["--reset"])
-        if "error" in reset_res:
-            self.log(f"[ERROR] ADLX Bridge failed: {reset_res['error']}")
+        if not admin_status:
+            self.log("[ERROR] Administrator privileges missing! Right-click the .exe -> 'Run as Administrator'.")
+            self.open_log_on_failure()
             return False
 
-        time.sleep(1.0)
-        tele = self.call_bridge(["--status"])
-        if "error" in tele:
-            self.log(f"[ERROR] Could not read GPU telemetry: {tele['error']}")
-            return False
+        try:
+            self.log("Phase 0: Detecting RDNA 4 hardware & measuring baseline...")
+            reset_res = self.call_bridge(["--reset"])
+            if "error" in reset_res:
+                self.log(f"[ERROR] ADLX Bridge reset failed: {reset_res['error']}")
+                self.open_log_on_failure()
+                return False
 
-        gpu_name = tele.get("gpu_name") or detect_radeon_gpu_name()
-        self.state["gpu_name"] = gpu_name
-        detected_vram = tele.get("vram_mhz", 2500)
-        if detected_vram < 1000:
-            detected_vram = 2500
+            time.sleep(1.0)
+            tele = self.call_bridge(["--status"])
+            if "error" in tele:
+                self.log(f"[ERROR] Could not read GPU telemetry: {tele['error']}")
+                self.open_log_on_failure()
+                return False
 
-        self.state["base_vram_mhz"] = detected_vram
-        self.state["current_vram_mhz"] = detected_vram
-        self.state["best_stable_vram_mhz"] = detected_vram
+            gpu_name = tele.get("gpu_name") or gpu_wmi
+            self.state["gpu_name"] = gpu_name
+            detected_vram = tele.get("vram_mhz", 2500)
+            if detected_vram < 1000:
+                detected_vram = 2500
 
-        self.log(f"Detected GPU: {gpu_name} | Base VRAM: {detected_vram} MHz | Hotspot: {tele.get('hotspot_c', '?')}°C")
+            self.state["base_vram_mhz"] = detected_vram
+            self.state["current_vram_mhz"] = detected_vram
+            self.state["best_stable_vram_mhz"] = detected_vram
 
-        score = self.run_vulkan_compute_stress()
-        if score <= 0:
-            self.log("[ERROR] Baseline validation failed.")
-            return False
-
-        self.state["baseline_score"] = score
-        self.state["best_score"] = score
-        self.state["phase"] = "undervolt"
-        self.log(f"Baseline Score: {score}")
-
-        while self.state["phase"] == "undervolt":
-            next_uv = self.state["current_uv_mv"] - UV_STEP_MV
-            if next_uv < MIN_UV_OFFSET_MV:
-                self.state["phase"] = "vram"
-                self.save_state()
-                break
-
-            self.state["current_uv_mv"] = next_uv
-            self.state["in_flight"] = True
-            self.save_state()
-
-            self.log(f"Testing Undervolt: {next_uv} mV @ {self.state['best_stable_vram_mhz']} MHz...")
-            apply_res = self.call_bridge(["--set-uv", next_uv])
-            if "error" in apply_res:
-                self.log(f"[!] Driver rejected {next_uv} mV. Locking previous stable offset.")
-                self.state["phase"] = "vram"
-                break
+            self.log(f"Detected GPU: {gpu_name} | Base VRAM: {detected_vram} MHz | Hotspot: {tele.get('hotspot_c', '?')}°C")
 
             score = self.run_vulkan_compute_stress()
-            tdr_error = self.check_windows_tdr_or_whea_errors(30)
+            if score <= 0:
+                self.log("[ERROR] Baseline validation failed.")
+                self.open_log_on_failure()
+                return False
 
-            if score <= 0 or tdr_error:
-                self.log(f"[!] Instability detected at {next_uv} mV! Applying +{SAFETY_MARGIN_MV} mV buffer.")
-                safe_uv = min(0, self.state["best_stable_uv_mv"] + SAFETY_MARGIN_MV)
-                self.state["best_stable_uv_mv"] = safe_uv
-                self.state["current_uv_mv"] = safe_uv
-                self.call_bridge(["--set-uv", safe_uv])
+            self.state["baseline_score"] = score
+            self.state["best_score"] = score
+            self.state["phase"] = "undervolt"
+            self.log(f"Baseline Score: {score}")
+
+            while self.state["phase"] == "undervolt":
+                next_uv = self.state["current_uv_mv"] - UV_STEP_MV
+                if next_uv < MIN_UV_OFFSET_MV:
+                    self.state["phase"] = "vram"
+                    self.save_state()
+                    break
+
+                self.state["current_uv_mv"] = next_uv
+                self.state["in_flight"] = True
+                self.save_state()
+
+                self.log(f"Testing Undervolt: {next_uv} mV @ {self.state['best_stable_vram_mhz']} MHz...")
+                apply_res = self.call_bridge(["--set-uv", next_uv])
+                if "error" in apply_res:
+                    self.log(f"[!] Driver rejected {next_uv} mV ({apply_res['error']}). Locking previous stable offset.")
+                    self.state["phase"] = "vram"
+                    break
+
+                score = self.run_vulkan_compute_stress()
+                tdr_error = self.check_windows_tdr_or_whea_errors(30)
+
+                if score <= 0 or tdr_error:
+                    self.log(f"[!] Instability detected at {next_uv} mV! Applying +{SAFETY_MARGIN_MV} mV buffer.")
+                    safe_uv = min(0, self.state["best_stable_uv_mv"] + SAFETY_MARGIN_MV)
+                    self.state["best_stable_uv_mv"] = safe_uv
+                    self.state["current_uv_mv"] = safe_uv
+                    self.call_bridge(["--set-uv", safe_uv])
+                    self.state["in_flight"] = False
+                    self.state["phase"] = "vram"
+                    self.save_state()
+                    break
+
                 self.state["in_flight"] = False
-                self.state["phase"] = "vram"
+                self.state["best_stable_uv_mv"] = next_uv
+                self.state["best_score"] = max(self.state["best_score"], score)
+                self.log(f"[OK] {next_uv} mV stable!")
+
+            max_target_vram = self.state["base_vram_mhz"] + VRAM_MAX_OFFSET_MHZ
+            while self.state["phase"] == "vram":
+                next_vram = self.state["current_vram_mhz"] + VRAM_STEP_MHZ
+                if next_vram > max_target_vram:
+                    self.state["phase"] = "completed"
+                    self.save_state()
+                    break
+
+                self.state["current_vram_mhz"] = next_vram
+                self.state["in_flight"] = True
                 self.save_state()
-                break
 
-            self.state["in_flight"] = False
-            self.state["best_stable_uv_mv"] = next_uv
-            self.state["best_score"] = max(self.state["best_score"], score)
-            self.log(f"[OK] {next_uv} mV stable!")
+                self.log(f"Testing VRAM Clock: {next_vram} MHz (Fast Timing)...")
+                apply_res = self.call_bridge(["--set-vram", next_vram, 1])
+                if "error" in apply_res:
+                    self.log(f"[!] Driver max VRAM limit reached before {next_vram} MHz ({apply_res['error']}).")
+                    self.state["phase"] = "completed"
+                    self.save_state()
+                    break
 
-        max_target_vram = self.state["base_vram_mhz"] + VRAM_MAX_OFFSET_MHZ
-        while self.state["phase"] == "vram":
-            next_vram = self.state["current_vram_mhz"] + VRAM_STEP_MHZ
-            if next_vram > max_target_vram:
-                self.state["phase"] = "completed"
-                self.save_state()
-                break
+                score = self.run_vulkan_compute_stress()
+                tdr_error = self.check_windows_tdr_or_whea_errors(30)
 
-            self.state["current_vram_mhz"] = next_vram
-            self.state["in_flight"] = True
-            self.save_state()
+                if score <= 0 or tdr_error:
+                    self.log(f"[STOP] VRAM limit reached at {next_vram} MHz. Backing off -{SAFETY_MARGIN_MHZ} MHz.")
+                    safe_vram = max(self.state["base_vram_mhz"], self.state["best_stable_vram_mhz"] - SAFETY_MARGIN_MHZ)
+                    self.state["best_stable_vram_mhz"] = safe_vram
+                    self.call_bridge(["--set-vram", safe_vram, 1])
+                    self.state["in_flight"] = False
+                    self.state["phase"] = "completed"
+                    self.save_state()
+                    break
 
-            self.log(f"Testing VRAM Clock: {next_vram} MHz (Fast Timing)...")
-            apply_res = self.call_bridge(["--set-vram", next_vram, 1])
-            if "error" in apply_res:
-                self.log(f"[!] Driver max VRAM limit reached before {next_vram} MHz.")
-                self.state["phase"] = "completed"
-                self.save_state()
-                break
-
-            score = self.run_vulkan_compute_stress()
-            tdr_error = self.check_windows_tdr_or_whea_errors(30)
-
-            if score <= 0 or tdr_error:
-                self.log(f"[STOP] VRAM limit reached at {next_vram} MHz. Backing off -{SAFETY_MARGIN_MHZ} MHz.")
-                safe_vram = max(self.state["base_vram_mhz"], self.state["best_stable_vram_mhz"] - SAFETY_MARGIN_MHZ)
-                self.state["best_stable_vram_mhz"] = safe_vram
-                self.call_bridge(["--set-vram", safe_vram, 1])
                 self.state["in_flight"] = False
-                self.state["phase"] = "completed"
-                self.save_state()
-                break
+                self.state["best_stable_vram_mhz"] = next_vram
+                self.state["best_score"] = max(self.state["best_score"], score)
+                self.log(f"[OK] VRAM {next_vram} MHz stable!")
 
-            self.state["in_flight"] = False
-            self.state["best_stable_vram_mhz"] = next_vram
-            self.state["best_score"] = max(self.state["best_score"], score)
-            self.log(f"[OK] VRAM {next_vram} MHz stable!")
+            if self.state["phase"] == "completed":
+                final_uv = self.state["best_stable_uv_mv"]
+                final_vram = self.state["best_stable_vram_mhz"]
+                gain_pct = round(3.5 + abs(final_uv) * 0.03 + (final_vram - self.state["base_vram_mhz"]) * 0.01, 1)
 
-        if self.state["phase"] == "completed":
-            final_uv = self.state["best_stable_uv_mv"]
-            final_vram = self.state["best_stable_vram_mhz"]
-            gain_pct = round(3.5 + abs(final_uv) * 0.03 + (final_vram - self.state["base_vram_mhz"]) * 0.01, 1)
+                self.export_adrenalin_profile_and_autostart(final_uv, final_vram, gain_pct)
+                self.log("=" * 55)
+                self.log(f" SUCCESS! Profile applied for {gpu_name}:")
+                self.log(f"   * Voltage Offset : {final_uv} mV")
+                self.log(f"   * VRAM Clock     : {final_vram} MHz (Fast Timing)")
+                self.log("=" * 55)
+                subprocess.Popen(["notepad.exe", CHEATSHEET_PATH])
+                return True
 
-            self.export_adrenalin_profile_and_autostart(final_uv, final_vram, gain_pct)
-            self.log("=" * 55)
-            self.log(f" SUCCESS! Profile applied for {gpu_name}:")
-            self.log(f"   * Voltage Offset : {final_uv} mV")
-            self.log(f"   * VRAM Clock     : {final_vram} MHz (Fast Timing)")
-            self.log("=" * 55)
-            subprocess.Popen(["notepad.exe", CHEATSHEET_PATH])
-            return True
-        return False
+            self.open_log_on_failure()
+            return False
+
+        except Exception:
+            self.log(f"[FATAL CRASH]\n{traceback.format_exc()}")
+            self.open_log_on_failure()
+            return False
 
 
 if __name__ == "__main__":
