@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import os
+import re
 import sys
 import glob
 import json
@@ -26,28 +27,49 @@ def read_int(path, scale=1):
     except Exception:
         return 0
 
+def get_od_ranges(device_path):
+    od_file = os.path.join(device_path, "pp_od_clk_voltage")
+    ranges = {"vram_min": 500, "vram_max": 3000, "vo_min": -200, "vo_max": 0}
+    try:
+        with open(od_file, "r") as f:
+            content = f.read()
+        m_vram = re.search(r"MCLK:\s*(\d+)Mhz\s*(\d+)Mhz", content)
+        if m_vram:
+            ranges["vram_min"] = int(m_vram.group(1))
+            ranges["vram_max"] = int(m_vram.group(2))
+        m_vo = re.search(r"VO:\s*(-?\d+)mV\s*(-?\d+)mV", content)
+        if m_vo:
+            ranges["vo_min"] = int(m_vo.group(1))
+            ranges["vo_max"] = int(m_vo.group(2))
+    except Exception:
+        pass
+    return ranges
+
 def get_status(device_path):
     hwmon = get_hwmon_path(device_path)
     if not hwmon:
         print(json.dumps({"error": "No hwmon interface found"}))
         sys.exit(1)
-    
+
     hotspot = read_int(os.path.join(hwmon, "temp2_input"), 1000)
     if hotspot == 0:
         hotspot = read_int(os.path.join(hwmon, "temp1_input"), 1000)
-        
+
     gpu_mhz = read_int(os.path.join(hwmon, "freq1_input"), 1000000)
     vram_mhz = read_int(os.path.join(hwmon, "freq2_input"), 1000000)
     power_w = read_int(os.path.join(hwmon, "power1_average"), 1000000)
     if power_w == 0:
         power_w = read_int(os.path.join(hwmon, "power1_input"), 1000000)
 
+    ranges = get_od_ranges(device_path)
+
     print(json.dumps({
         "status": "ok",
         "hotspot_c": hotspot,
         "gpu_mhz": gpu_mhz,
         "vram_mhz": vram_mhz,
-        "power_w": power_w
+        "power_w": power_w,
+        "limits": ranges
     }))
 
 def write_od(device_path, commands):
@@ -68,7 +90,7 @@ def write_od(device_path, commands):
         sys.exit(1)
 
 def main():
-    parser = argparse.ArgumentParser(description="Linux sysfs bridge for RX 9070 XT")
+    parser = argparse.ArgumentParser(description="Universal RDNA 4 Linux sysfs bridge")
     parser.add_argument("--status", action="store_true")
     parser.add_argument("--set-uv", type=int, help="Voltage offset in mV (e.g. -30)")
     parser.add_argument("--set-vram", nargs=2, type=int, metavar=('FREQ_MHZ', 'FAST_TIMING'), help="VRAM clock MHz and timing flag")
