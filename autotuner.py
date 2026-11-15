@@ -1049,16 +1049,30 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
                 ):
                     hot_backoff_tries += 1
                     prev_vram = final_vram
-                    final_vram = max(self.state["base_vram_mhz"], final_vram - 15)
+                    prev_bw = final_bw_gbps
+                    probe_vram = max(self.state["base_vram_mhz"], final_vram - 15)
                     self.log(
-                        f" [HOT-VRAM ECC GUARD] Post-Burn-In thermal drift detected at {prev_vram} MHz "
-                        f"({final_bw_gbps} GB/s | Spread: {self.last_vram_jitter} GB/s). Stepping down to {final_vram} MHz..."
+                        f" [HOT-VRAM ECC GUARD] Checking thermal ECC margin at {prev_vram} MHz "
+                        f"({prev_bw} GB/s | Spread: {self.last_vram_jitter} GB/s) -> Probing {probe_vram} MHz..."
                     )
-                    self.state["best_stable_vram_mhz"] = final_vram
-                    self.call_bridge(["--set-vram", final_vram, 1])
-                    time.sleep(0.5)
-                    _, _, _, final_bw_gbps = self.run_gpu_validation_pass(4, mode="vram_ecc")
-                    expected_bw -= 3.5
+                    self.call_bridge(["--set-vram", probe_vram, 1])
+                    time.sleep(0.6)
+                    _, _, _, probe_bw = self.run_gpu_validation_pass(4, mode="vram_ecc")
+
+                    # If dropping 15 MHz lost > 3.2 GB/s of real bandwidth and didn't improve throughput,
+                    # then prev_vram was NOT suffering from ECC (just post-burn-in SMU cooldown jitter).
+                    if (prev_bw - probe_bw) > 3.2 and self.last_vram_jitter <= 9.0:
+                        self.log(f" -> {prev_vram} MHz confirmed faster than {probe_vram} MHz ({prev_bw} vs {probe_bw} GB/s). Restoring {prev_vram} MHz!")
+                        final_vram = prev_vram
+                        final_bw_gbps = prev_bw
+                        self.state["best_stable_vram_mhz"] = final_vram
+                        self.call_bridge(["--set-vram", final_vram, 1])
+                        break
+                    else:
+                        final_vram = probe_vram
+                        final_bw_gbps = probe_bw
+                        self.state["best_stable_vram_mhz"] = final_vram
+                        expected_bw -= 3.5
 
                 final_eff = round(final_gflops / max(1.0, final_pwr), 2) if final_pwr > 0 else 0.0
                 eff_gain_pct = round(((final_eff - base_eff) / max(0.01, base_eff)) * 100.0, 1) if base_eff > 0 else 0.0
