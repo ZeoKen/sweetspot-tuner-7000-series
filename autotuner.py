@@ -39,21 +39,21 @@ SAFETY_PROFILES = {
         "label": "Rock-Solid Gaming (99.9% Stability)",
         "uv_guard_mv": 15,
         "vram_guard_mhz": 25,
-        "min_slope_gbps": 2.4,
+        "min_slope_gbps": 2.2,
         "max_uv_floor_mv": -105
     },
     "balanced": {
         "label": "Balanced Sweet-Spot",
         "uv_guard_mv": 10,
         "vram_guard_mhz": 15,
-        "min_slope_gbps": 2.0,
+        "min_slope_gbps": 1.8,
         "max_uv_floor_mv": -110
     },
     "aggressive": {
         "label": "Max Bench / Silicon Limit",
         "uv_guard_mv": 5,
         "vram_guard_mhz": 10,
-        "min_slope_gbps": 1.4,
+        "min_slope_gbps": 1.2,
         "max_uv_floor_mv": -115
     }
 }
@@ -122,7 +122,6 @@ void main() {
 }
 """
 
-# Heavy Dual-Issue Wave32 + LDS Cross-Lane Matrix + Branch Divergence Torture
 GLSL_CORE_SHADER = b"""#version 430
 layout(local_size_x = 256) in;
 layout(std430, binding = 0) buffer DataBuf {
@@ -150,7 +149,6 @@ void main() {
 }
 """
 
-# Coalesced 512 MB GDDR6 Streaming Kernel (256 MB Read + 64 MB Write = 320 MB per dispatch)
 GLSL_VRAM_BW_SHADER = b"""#version 430
 layout(local_size_x = 256) in;
 layout(std430, binding = 0) readonly buffer SrcBuf {
@@ -186,8 +184,8 @@ class RDNA4AutoTuner:
         self.profile_cfg = SAFETY_PROFILES[self.safety_mode]
         self.state = self.load_state()
         self.logged_renderer = False
-        self.last_valid_clk = 2800
-        self.last_valid_pwr = 200
+        self.last_valid_clk = 2950
+        self.last_valid_pwr = 215
 
     def load_state(self):
         return {
@@ -357,11 +355,6 @@ class RDNA4AutoTuner:
         return user32, gdi32, opengl32, hwnd, hdc, hglrc, funcs
 
     def run_gpu_validation_pass(self, duration_sec=6, mode="core_uv"):
-        """
-        mode='core_uv': 3-Stage Stress (Full Load + Single-CU 3.45GHz Boost Sniper + Asymmetric Vdroop Chopper)
-        mode='vram_ecc': 512MB Coalesced GDDR6 Streamer with Trial-1 Link-Retraining Trap
-        mode='combined_burnin': Interleaved Core Matrix + 512MB GDDR6 Streaming simultaneous burn-in
-        """
         user32, gdi32, opengl32, hwnd, hdc, hglrc, gl = self._init_gl_context()
 
         GL_COMPUTE_SHADER = 0x91B9
@@ -380,10 +373,11 @@ class RDNA4AutoTuner:
         loop_iters = 384
 
         tele_lock = threading.Lock()
-        clocks = []
-        powers = []
-        hotspots = []
+        sustained_clocks = []
+        sustained_powers = []
+        all_clocks = []
         stop_tele = threading.Event()
+        in_chopper_phase = threading.Event()
         thermal_abort = threading.Event()
 
         def _async_telemetry_poller():
@@ -395,25 +389,25 @@ class RDNA4AutoTuner:
                     hs = t_data.get("hotspot_c", 0)
                     vram_c = t_data.get("vram_mhz", self.state["current_vram_mhz"])
                     with tele_lock:
-                        if clk > 500:
-                            clocks.append(clk)
+                        if clk > 1000:
+                            all_clocks.append(clk)
                             self.last_valid_clk = clk
-                        if pwr > 45:
-                            powers.append(pwr)
+                            if not in_chopper_phase.is_set():
+                                sustained_clocks.append(clk)
+                        if pwr > 90 and not in_chopper_phase.is_set():
+                            sustained_powers.append(pwr)
                             self.last_valid_pwr = int(pwr)
-                        if hs > 20:
-                            hotspots.append(hs)
                     if hs >= MAX_HOTSPOT_TEMP_C:
                         thermal_abort.set()
                     self.emit_telemetry(
-                        gfx_mhz=clk if clk > 500 else self.last_valid_clk,
+                        gfx_mhz=clk if clk > 1000 else self.last_valid_clk,
                         vram_mhz=vram_c,
                         hotspot_c=hs,
-                        power_w=pwr if pwr > 45 else self.last_valid_pwr,
+                        power_w=pwr if pwr > 90 else self.last_valid_pwr,
                         uv_mv=self.state["current_uv_mv"],
                         phase=self.state["phase"]
                     )
-                time.sleep(0.25)
+                time.sleep(0.22)
 
         poller_thread = threading.Thread(target=_async_telemetry_poller, daemon=True)
 
@@ -466,8 +460,8 @@ class RDNA4AutoTuner:
                 loc_scale = gl["glGetUniformLocation"](bw_prog, b"u_scale")
                 gl["glUniform1f"](loc_scale, ctypes.c_float(0.1250001))
 
-                # 14 Warm-up dispatches so GDDR6 memory clock & voltage are 100% locked
-                for _ in range(14):
+                # Full 24-dispatch WDDM Page-Table & UCLK P-State Warm-Up (eliminates Trial-0 cold-start dip!)
+                for _ in range(24):
                     gl["glDispatchCompute"](bw_workgroups, 1, 1)
                     gl["glMemoryBarrier"](GL_ALL_BARRIER_BITS)
                 opengl32.glFinish()
@@ -494,20 +488,20 @@ class RDNA4AutoTuner:
                 stop_tele.set()
                 poller_thread.join(timeout=1.0)
 
-                sorted_trials = sorted(sample_gbps)
-                min_trial = sorted_trials[0]
-                median_gbps = sorted_trials[2]
-                trimmed_mean_gbps = round(sum(sorted_trials[1:4]) / 3.0, 2)
+                # Evaluate steady-state Trials 1..4 (ignoring Trial 0 WDDM buffer ramp)
+                warm_trials = sample_gbps[1:]
+                warm_sorted = sorted(warm_trials)
+                warm_min = warm_sorted[0]
+                warm_median = statistics.median(warm_trials)
+                # Average of middle 2 warm trials
+                trimmed_mean_gbps = round((warm_sorted[1] + warm_sorted[2]) / 2.0, 2)
 
                 with tele_lock:
-                    avg_clk = int(sum(clocks) / len(clocks)) if clocks else self.last_valid_clk
-                    avg_pwr = int(sum(powers) / len(powers)) if powers else self.last_valid_pwr
+                    avg_clk = int(sum(sustained_clocks) / len(sustained_clocks)) if sustained_clocks else self.last_valid_clk
+                    avg_pwr = int(sum(sustained_powers) / len(sustained_powers)) if sustained_powers else self.last_valid_pwr
 
-                # CRITICAL NEW GUARD: Catch Trial-1 GDDR6 Link-Retraining / ECC Stall Spikes!
-                # Look at 2800 MHz in user log: Trial 1 dropped to 414.2 GB/s while median was 653 GB/s (a 36% drop!).
-                # If ANY trial drops more than 11% below the median during steady-state streaming after 14 warmup passes,
-                # the GDDR6 memory controller experienced an error-retraining stall!
-                retraining_stall = (min_trial < median_gbps * 0.89)
+                # True GDDR6 Link-Retraining Spike: only triggers if one of the WARM trials (1..4) drops > 9% below warm median!
+                retraining_stall = (warm_min < warm_median * 0.91)
 
                 ref_sector = (ctypes.c_float * 4096)()
                 gl["glBindBuffer"](GL_SHADER_STORAGE_BUFFER, bufs[1])
@@ -524,8 +518,8 @@ class RDNA4AutoTuner:
                     uv_mv=self.state["current_uv_mv"],
                     phase=self.state["phase"]
                 )
-                stall_tag = " [LINK-RETRAINING SPIKE DETECTED!]" if retraining_stall else ""
-                self.log(f"    -> 512MB GDDR6 BW: {trimmed_mean_gbps} GB/s (Trials: {[round(x,1) for x in sample_gbps]}){stall_tag} | Clock: {avg_clk} MHz | Power: {avg_pwr} W")
+                stall_tag = " [WARM LINK-RETRAINING SPIKE!]" if retraining_stall else ""
+                self.log(f"    -> 512MB GDDR6 BW: {trimmed_mean_gbps} GB/s (Warm Trials: {[round(x,1) for x in warm_trials]}){stall_tag}")
 
                 gl["glDeleteQueries"](1, ctypes.byref(time_query))
                 gl["glDeleteBuffers"](2, bufs)
@@ -533,12 +527,11 @@ class RDNA4AutoTuner:
                     gl["glDeleteProgram"](p)
                     gl["glDeleteShader"](s)
 
-                if retraining_stall and self.state["current_vram_mhz"] > self.state["base_vram_mhz"] + 100:
+                if retraining_stall and self.state["current_vram_mhz"] > self.state["base_vram_mhz"] + 50:
                     return False, avg_clk, avg_pwr, trimmed_mean_gbps
                 return True, avg_clk, avg_pwr, trimmed_mean_gbps
 
             else:
-                # Core UV or Combined Burn-In Stress
                 gl["glUseProgram"](core_prog)
                 gl["glUniform1i"](gl["glGetUniformLocation"](core_prog, b"u_iters"), loop_iters)
                 gl["glUniform1f"](gl["glGetUniformLocation"](core_prog, b"u_gain"), ctypes.c_float(1.00000119))
@@ -546,8 +539,8 @@ class RDNA4AutoTuner:
                 loc_bw_scale = gl["glGetUniformLocation"](bw_prog, b"u_scale")
 
                 start = time.time()
-                dispatches = 0
-                gpu_active_ns = 0
+                sustained_dispatches = 0
+                sustained_gpu_ns = 0
                 chopper_idx = 0
                 chopper_sleeps = [0.003, 0.007, 0.014, 0.004]
 
@@ -559,10 +552,9 @@ class RDNA4AutoTuner:
                     elapsed_so_far = time.time() - start
 
                     if mode == "combined_burnin":
-                        # Interleave heavy Core Matrix + 512MB GDDR6 Streaming simultaneously!
                         gl["glBeginQuery"](GL_TIME_ELAPSED, time_query.value)
                         gl["glUseProgram"](core_prog)
-                        for _ in range(3):
+                        for _ in range(4):
                             gl["glDispatchCompute"](full_workgroups, 1, 1)
                             gl["glMemoryBarrier"](GL_ALL_BARRIER_BITS)
                         gl["glUseProgram"](bw_prog)
@@ -572,38 +564,47 @@ class RDNA4AutoTuner:
                             gl["glMemoryBarrier"](GL_ALL_BARRIER_BITS)
                         gl["glEndQuery"](GL_TIME_ELAPSED)
                         opengl32.glFinish()
-                        dispatches += 3
+                        sustained_dispatches += 4
+                        ns_val = ctypes.c_uint64(0)
+                        gl["glGetQueryObjectui64v"](time_query.value, GL_QUERY_RESULT, ctypes.byref(ns_val))
+                        sustained_gpu_ns += ns_val.value
                     else:
-                        # 3-Stage Core Undervolt Torture:
-                        # 0-55%: Sustained Full-CU Load (high current / thermal Vdroop)
-                        # 55-80%: Asymmetric Multi-Frequency Chopper (rapid Full <-> Low load transients)
-                        # 80-100%: Ultra-Light Partial-Wave Sniper (forces 3425+ MHz maximum boost ceiling)
-                        if elapsed_so_far < (duration_sec * 0.55):
+                        # Stage 1 (0 - 62%): Pure Sustained Full-Load (used for clean, consistent GFLOPS & Watt metering)
+                        # Stage 2 (62 - 82%): Multi-Frequency Vdroop Chopper
+                        # Stage 3 (82 - 100%): 3.43+ GHz Maximum Boost Ceiling Sniper
+                        if elapsed_so_far < (duration_sec * 0.62):
+                            in_chopper_phase.clear()
                             batch_count = 6
                             current_wg = full_workgroups
-                        elif elapsed_so_far < (duration_sec * 0.80):
+                            gl["glBeginQuery"](GL_TIME_ELAPSED, time_query.value)
+                            for _ in range(batch_count):
+                                gl["glDispatchCompute"](current_wg, 1, 1)
+                                gl["glMemoryBarrier"](GL_ALL_BARRIER_BITS)
+                            gl["glEndQuery"](GL_TIME_ELAPSED)
+                            opengl32.glFinish()
+                            sustained_dispatches += batch_count
+                            ns_val = ctypes.c_uint64(0)
+                            gl["glGetQueryObjectui64v"](time_query.value, GL_QUERY_RESULT, ctypes.byref(ns_val))
+                            sustained_gpu_ns += ns_val.value
+                        elif elapsed_so_far < (duration_sec * 0.82):
+                            in_chopper_phase.set()
                             opengl32.glFinish()
                             time.sleep(chopper_sleeps[chopper_idx % len(chopper_sleeps)])
                             chopper_idx += 1
                             batch_count = 3 if (chopper_idx % 2 == 0) else 1
                             current_wg = full_workgroups if (chopper_idx % 2 == 0) else (full_workgroups // 8)
+                            for _ in range(batch_count):
+                                gl["glDispatchCompute"](current_wg, 1, 1)
+                                gl["glMemoryBarrier"](GL_ALL_BARRIER_BITS)
+                            opengl32.glFinish()
                         else:
+                            in_chopper_phase.set()
                             opengl32.glFinish()
                             time.sleep(0.009)
-                            batch_count = 2
-                            current_wg = full_workgroups // 12  # Maximum 3.4+ GHz clock boost!
-
-                        gl["glBeginQuery"](GL_TIME_ELAPSED, time_query.value)
-                        for _ in range(batch_count):
-                            gl["glDispatchCompute"](current_wg, 1, 1)
-                            gl["glMemoryBarrier"](GL_ALL_BARRIER_BITS)
-                        gl["glEndQuery"](GL_TIME_ELAPSED)
-                        opengl32.glFinish()
-                        dispatches += batch_count
-
-                    ns_val = ctypes.c_uint64(0)
-                    gl["glGetQueryObjectui64v"](time_query.value, GL_QUERY_RESULT, ctypes.byref(ns_val))
-                    gpu_active_ns += ns_val.value
+                            for _ in range(2):
+                                gl["glDispatchCompute"](full_workgroups // 12, 1, 1)
+                                gl["glMemoryBarrier"](GL_ALL_BARRIER_BITS)
+                            opengl32.glFinish()
 
                 stop_tele.set()
                 poller_thread.join(timeout=1.0)
@@ -631,19 +632,21 @@ class RDNA4AutoTuner:
                     gl["glDeleteProgram"](p)
                     gl["glDeleteShader"](s)
 
-                hw_elapsed = max(0.001, gpu_active_ns / 1e9)
-                total_flops = dispatches * num_vec4 * 4.0 * (loop_iters * 8.0)
+                hw_elapsed = max(0.001, sustained_gpu_ns / 1e9)
+                total_flops = sustained_dispatches * num_vec4 * 4.0 * (loop_iters * 8.0)
                 gflops = round((total_flops / hw_elapsed) / 1e9, 1)
 
                 with tele_lock:
-                    max_clk = max(clocks) if clocks else self.last_valid_clk
-                    avg_clk = int(sum(clocks) / len(clocks)) if clocks else self.last_valid_clk
-                    avg_pwr = int(sum(powers) / len(powers)) if powers else self.last_valid_pwr
+                    max_clk = max(all_clocks) if all_clocks else self.last_valid_clk
+                    avg_clk = int(sum(sustained_clocks) / len(sustained_clocks)) if sustained_clocks else self.last_valid_clk
+                    avg_pwr = int(sum(sustained_powers) / len(sustained_powers)) if sustained_powers else self.last_valid_pwr
 
                 eff = round(gflops / max(1.0, avg_pwr), 2) if avg_pwr > 0 else 0.0
                 self.emit_telemetry(gfx_mhz=avg_clk, power_w=avg_pwr, gflops=gflops, eff=eff)
-                tag = "Combined Cross-Load Burn-In" if mode == "combined_burnin" else "Core Verified"
-                self.log(f"    -> {tag} | Peak Boost: {max_clk} MHz (Avg: {avg_clk} MHz) | {gflops} GFLOPS ({eff} GF/W) | Power: {avg_pwr} W")
+                if mode == "combined_burnin":
+                    self.log(f"    -> Combined Cross-Load Burn-In Passed! | Peak Boost: {max_clk} MHz (Avg: {avg_clk} MHz) | Power: {avg_pwr} W")
+                else:
+                    self.log(f"    -> Core Verified | Peak Boost: {max_clk} MHz (Sustained: {avg_clk} MHz) | {gflops} GFLOPS ({eff} GF/W) | Power: {avg_pwr} W")
                 return True, avg_clk, avg_pwr, gflops
 
         except Exception as e:
@@ -700,10 +703,10 @@ Telemetry     : {summary_line}
 
 Manual Reference Values in AMD Software: Adrenalin Edition:
   1. GPU Tuning               : Enabled
-     - Voltage Offset (mV)    : {uv_mv} mV (3-Stage Vdroop + Boost Verified)
+     - Voltage Offset (mV)    : {uv_mv} mV (3-Stage Vdroop + Cross-Load Verified)
   2. VRAM Tuning              : Enabled
      - Memory Timing          : Fast Timing
-     - Max Frequency (MHz)    : {vram_mhz} MHz (Derivative Slope ECC-Free Verified)
+     - Max Frequency (MHz)    : {vram_mhz} MHz (Warm-Trial Slope ECC-Free Verified)
   3. Power Tuning             : Enabled
      - Power Limit (%)        : 0 %
 ====================================================================
@@ -762,7 +765,7 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
         uv_floor = self.profile_cfg["max_uv_floor_mv"]
 
         self.log("=" * 68)
-        self.log(" AMD RDNA 4 SWEET-SPOT STUDIO (SLOPE-ECC + 3-STAGE VDROOP EDITION)")
+        self.log(" AMD RDNA 4 SWEET-SPOT STUDIO (WARM-SLOPE ECC + 3-STAGE VDROOP)")
         self.log(f" Safety Preset : {self.profile_cfg['label']}")
         self.log(f" Guards        : +{uv_guard} mV Core Guard | -{vram_guard} MHz GDDR6 Guard | Min Slope: +{min_slope} GB/s")
         self.log("=" * 68)
@@ -816,7 +819,7 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
             self.state["baseline_eff"] = base_eff
             self.state["phase"] = "undervolt"
 
-            # Phase 1: 3-Stage Core Undervolt (Sustained + Chopper + 3.45GHz Boost Sniper)
+            # Phase 1: 3-Stage Core Undervolt
             while self.state["phase"] == "undervolt":
                 next_uv = self.state["current_uv_mv"] - UV_COARSE_STEP_MV
                 if next_uv < uv_floor:
@@ -866,17 +869,17 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
                 self.state["best_stable_uv_mv"] = next_uv
                 self.log(f"[OK] {next_uv} mV passed 3-Stage Core & Transient Chopper!")
 
-            # Phase 2: Derivative-Slope GDDR6 Bandwidth & Link-Retraining ECC Detector
+            # Phase 2: Warm-Trial Derivative-Slope GDDR6 Bandwidth & ECC Detector
             self.call_bridge(["--set-vram", self.state["base_vram_mhz"], 1])
             time.sleep(0.8)
             ok_ft, _, _, ft_bw = self.run_gpu_validation_pass(4, mode="vram_ecc")
             if ok_ft and ft_bw > 0:
                 self.state["peak_bw_gbps"] = ft_bw
-                prev_step_bw = ft_bw
             else:
-                prev_step_bw = base_bw_gbps
+                self.state["peak_bw_gbps"] = base_bw_gbps
 
             max_target_vram = self.state["base_vram_mhz"] + VRAM_MAX_OFFSET_MHZ
+            low_slope_strikes = 0
 
             while self.state["phase"] == "vram":
                 next_vram = self.state["current_vram_mhz"] + VRAM_COARSE_STEP_MHZ
@@ -906,17 +909,34 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
                 ok, _, _, step_bw_gbps = self.run_gpu_validation_pass(4, mode="vram_ecc")
                 tdr_error = self.check_windows_tdr_or_whea_errors(15)
 
-                delta_gbps = round(step_bw_gbps - prev_step_bw, 2)
-                # Derivative Slope Check:
-                # Above 2600 MHz, each +25 MHz step linearly adds ~4.5 to 6.8 GB/s.
-                # If delta_gbps drops below min_slope (e.g. +1.63 GB/s at 2800 MHz), ECC retries are eating the clock gain!
-                slope_saturation = (next_vram > self.state["base_vram_mhz"] + 100 and delta_gbps < min_slope)
+                peak_bw = self.state["peak_bw_gbps"]
+                gain_over_peak = round(step_bw_gbps - peak_bw, 2)
 
-                if not ok or tdr_error or slope_saturation:
+                # If gain over previous verified peak is below min_slope (e.g. +1.6 GB/s at 2800 MHz),
+                # run a quick re-verification pass to distinguish a 1-time OS jitter from real GDDR6 ECC saturation!
+                if ok and not tdr_error and next_vram > self.state["base_vram_mhz"] + 75 and gain_over_peak < min_slope:
+                    self.log(f" [!] Low bandwidth scaling (+{gain_over_peak} GB/s < +{min_slope} GB/s). Re-verifying {next_vram} MHz...")
+                    time.sleep(0.4)
+                    ok2, _, _, re_bw = self.run_gpu_validation_pass(4, mode="vram_ecc")
+                    if ok2 and re_bw > step_bw_gbps:
+                        step_bw_gbps = re_bw
+                        gain_over_peak = round(step_bw_gbps - peak_bw, 2)
+
+                slope_saturated = (next_vram > self.state["base_vram_mhz"] + 75 and gain_over_peak < min_slope)
+                ecc_drop = (step_bw_gbps < peak_bw * 0.992)
+
+                if slope_saturated and not ecc_drop:
+                    low_slope_strikes += 1
+                else:
+                    low_slope_strikes = 0
+
+                if not ok or tdr_error or ecc_drop or low_slope_strikes >= 1:
                     if not ok:
-                        reason = "GDDR6 Link-Retraining Spike (Trial-1 drop)"
-                    elif slope_saturation:
-                        reason = f"GDDR6 ECC Slope Saturation (+{delta_gbps} GB/s < +{min_slope} GB/s expected)"
+                        reason = "Warm-Trial GDDR6 Link-Retraining Spike"
+                    elif ecc_drop:
+                        reason = f"GDDR6 ECC Bandwidth Drop ({step_bw_gbps} vs Peak {peak_bw} GB/s)"
+                    elif low_slope_strikes >= 1:
+                        reason = f"GDDR6 ECC Slope Saturation (+{gain_over_peak} GB/s < +{min_slope} GB/s expected)"
                     else:
                         reason = "TDR/WHEA error"
 
@@ -931,31 +951,31 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
                     self.save_state()
                     break
 
-                prev_step_bw = step_bw_gbps
                 if step_bw_gbps > self.state["peak_bw_gbps"]:
                     self.state["peak_bw_gbps"] = step_bw_gbps
                 self.state["best_stable_vram_mhz"] = next_vram
-                self.log(f"[OK] VRAM {next_vram} MHz scaled linearly (+{delta_gbps} GB/s -> {step_bw_gbps} GB/s, Zero ECC)!")
+                self.log(f"[OK] VRAM {next_vram} MHz scaled linearly (+{gain_over_peak} GB/s -> {step_bw_gbps} GB/s, Zero ECC)!")
 
             if self.state["phase"] == "completed":
                 final_uv = self.state["best_stable_uv_mv"]
                 final_vram = self.state["best_stable_vram_mhz"]
-                self.log("Phase 3: Running 12s Combined Cross-Load Torture Burn-In (Simultaneous Core Matrix + 512MB GDDR6)...")
+                self.log("Phase 3a: Running 10s Combined Cross-Load Torture Burn-In (Simultaneous Core + 512MB GDDR6)...")
                 self.call_bridge(["--set-uv", final_uv])
                 self.call_bridge(["--set-vram", final_vram, 1])
                 time.sleep(0.6)
 
-                ok_burn, final_clk, final_pwr, final_gflops = self.run_gpu_validation_pass(12, mode="combined_burnin")
+                ok_burn, _, _, _ = self.run_gpu_validation_pass(10, mode="combined_burnin")
                 if not ok_burn or self.check_windows_tdr_or_whea_errors(15):
-                    self.log("[!] Combined Cross-Load Burn-In detected slight instability! Adding extra +5 mV / -10 MHz cushion...")
+                    self.log("[!] Combined Cross-Load Burn-In detected slight instability! Adding +5 mV / -10 MHz cushion...")
                     final_uv = min(0, final_uv + 5)
                     final_vram = max(self.state["base_vram_mhz"], final_vram - 10)
                     self.state["best_stable_uv_mv"] = final_uv
                     self.state["best_stable_vram_mhz"] = final_vram
                     self.call_bridge(["--set-uv", final_uv])
                     self.call_bridge(["--set-vram", final_vram, 1])
-                    _, final_clk, final_pwr, final_gflops = self.run_gpu_validation_pass(6, mode="core_uv")
 
+                self.log("Phase 3b: Measuring final 1:1 Apples-to-Apples Compute & Bandwidth Delta...")
+                _, final_clk, final_pwr, final_gflops = self.run_gpu_validation_pass(6, mode="core_uv")
                 _, _, _, final_bw_gbps = self.run_gpu_validation_pass(4, mode="vram_ecc")
 
                 final_eff = round(final_gflops / max(1.0, final_pwr), 2) if final_pwr > 0 else 0.0
@@ -974,7 +994,7 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
                 self.log(f" SUCCESS! Burn-In Verified Sweet-Spot applied for {gpu_name}:")
                 self.log(f"   * Safety Preset  : {self.profile_cfg['label']}")
                 self.log(f"   * Voltage Offset : {final_uv} mV (3-Stage Vdroop + Cross-Load Verified)")
-                self.log(f"   * VRAM Clock     : {final_vram} MHz (Derivative Slope ECC-Free Verified)")
+                self.log(f"   * VRAM Clock     : {final_vram} MHz (Warm-Trial Slope ECC-Free Verified)")
                 self.log(f"   * Real Telemetry : {summary}")
                 self.log("=" * 68)
                 subprocess.Popen(["notepad.exe", CHEATSHEET_PATH])
