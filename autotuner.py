@@ -455,9 +455,6 @@ class RDNA4AutoTuner:
             gl["glGenQueries"](1, ctypes.byref(time_query))
 
             if mode == "vram_ecc":
-                # IMPORTANT: Do NOT run the background ADLX subprocess poller during the 1.2s hardware-timed
-                # VRAM bandwidth trials! Polling SMU registers via PCIe mid-trial stalls the memory controller
-                # for ~4ms and creates artificial 12-16 GB/s jitter on whichever trial it collides with!
                 gl["glUseProgram"](bw_prog)
                 loc_scale = gl["glGetUniformLocation"](bw_prog, b"u_scale")
                 gl["glUniform1f"](loc_scale, ctypes.c_float(0.1250001))
@@ -492,7 +489,6 @@ class RDNA4AutoTuner:
                 trimmed_mean_gbps = round((warm_sorted[1] + warm_sorted[2]) / 2.0, 2)
                 self.last_vram_jitter = round(warm_max - warm_min, 2)
 
-                # Without PCIe polling interference, a true GDDR6 link-retraining stall drops a warm trial by >8%
                 retraining_stall = (warm_min < warm_median * 0.92)
 
                 ref_sector = (ctypes.c_float * 4096)()
@@ -519,7 +515,7 @@ class RDNA4AutoTuner:
                     gl["glDeleteProgram"](p)
                     gl["glDeleteShader"](s)
 
-                if retraining_stall and self.state["current_vram_mhz"] > self.state["base_vram_mhz"] + 50:
+                if retraining_stall and self.state["current_vram_mhz"] > self.state["base_vram_mhz"] + 150:
                     return False, self.last_valid_clk, self.last_valid_pwr, trimmed_mean_gbps
                 return True, self.last_valid_clk, self.last_valid_pwr, trimmed_mean_gbps
 
@@ -838,17 +834,18 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
                 ok, step_clk, _, step_gflops = self.run_gpu_validation_pass(6, mode="core_uv")
                 tdr_error = self.check_windows_tdr_or_whea_errors(15)
 
+                # Catch even subtle -6 MHz sustained clock-stretching coupled with a GFLOPS dip (like -90mV -> -100mV)
                 clock_stretched = (
                     next_uv <= -85
                     and prev_sustained_clk > 3000
-                    and step_clk <= prev_sustained_clk - 10
-                    and step_gflops < prev_gflops
+                    and step_clk <= prev_sustained_clk - 6
+                    and step_gflops < prev_gflops - 2.0
                 )
 
                 if not ok or tdr_error or clock_stretched:
                     if clock_stretched:
-                        self.log(f"[CLOCK-STRETCH DETECTED] Sustained clock dropped ({prev_sustained_clk} -> {step_clk} MHz) & GFLOPS dipped at {next_uv} mV!")
-                        self.log(f" -> Peak silicon efficiency reached at {self.state['best_stable_uv_mv']} mV ({prev_sustained_clk} MHz).")
+                        self.log(f"[CLOCK-STRETCH DETECTED] Sustained clock dipped ({prev_sustained_clk} -> {step_clk} MHz) & GFLOPS dropped at {next_uv} mV!")
+                        self.log(f" -> True peak silicon efficiency reached at {self.state['best_stable_uv_mv']} mV ({prev_sustained_clk} MHz).")
                     else:
                         mid_uv = self.state["best_stable_uv_mv"] - UV_FINE_STEP_MV
                         self.log(f"[!] Instability at {next_uv} mV. Probing Binary Midpoint at {mid_uv} mV...")
@@ -876,15 +873,18 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
                 self.log(f"[OK] {next_uv} mV passed 3-Stage Core & Transient Chopper!")
 
             # Phase 2: Zero-Poll GDDR6 Bandwidth Scaling & Inflection-Knee ECC Detector
+            # Let core & FCLK cool down for 1.5s after Phase 1 so 2500 MHz Fast-Timing baseline doesn't get a hot-FCLK spike (like 605.01 GB/s)!
             self.call_bridge(["--set-vram", self.state["base_vram_mhz"], 1])
-            time.sleep(0.8)
+            time.sleep(1.5)
             ok_ft, _, _, ft_bw = self.run_gpu_validation_pass(4, mode="vram_ecc")
             if ok_ft and ft_bw > 0:
-                self.state["peak_bw_gbps"] = ft_bw
+                # Clamp any hot-FCLK transient spike at 2500 MHz to at most base_bw_gbps + 1.5 GB/s
+                self.state["peak_bw_gbps"] = min(ft_bw, round(base_bw_gbps + 1.5, 2))
             else:
                 self.state["peak_bw_gbps"] = base_bw_gbps
 
             max_target_vram = self.state["base_vram_mhz"] + VRAM_MAX_OFFSET_MHZ
+            consecutive_stalls = 0
 
             while self.state["phase"] == "vram":
                 next_vram = self.state["current_vram_mhz"] + VRAM_COARSE_STEP_MHZ
@@ -910,35 +910,55 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
                     self.save_state()
                     break
 
-                time.sleep(0.5)
+                time.sleep(0.6)
                 ok, _, _, step_bw_gbps = self.run_gpu_validation_pass(4, mode="vram_ecc")
                 tdr_error = self.check_windows_tdr_or_whea_errors(15)
 
                 peak_bw = self.state["peak_bw_gbps"]
                 gain_over_peak = round(step_bw_gbps - peak_bw, 2)
 
-                # High-Clock Inflection-Knee Zone starts at >= 2750 MHz (+250 MHz over base).
-                # If a step adds less than min_slope (e.g. +2.6 GB/s), always re-verify once before calling ECC boundary!
-                active_min_slope = min_slope if next_vram >= self.state["base_vram_mhz"] + 250 else 1.8
+                # Zone rules:
+                # 1) Low/Mid Zone (< 2700 MHz): GDDR6 internal strap transitions can cause a single flat step; only require >= +1.2 GB/s or 2 consecutive stalls.
+                # 2) High-Clock ECC Zone (>= 2725 MHz): Require full linear slope (+2.6 to +3.0 GB/s per 25 MHz).
+                in_high_ecc_zone = (next_vram >= self.state["base_vram_mhz"] + 225)
+                in_mid_zone = (next_vram >= self.state["base_vram_mhz"] + 100)
+                active_min_slope = min_slope if in_high_ecc_zone else (1.4 if in_mid_zone else 0.5)
 
-                if ok and not tdr_error and next_vram >= self.state["base_vram_mhz"] + 75 and gain_over_peak < active_min_slope:
-                    self.log(f" [!] Low scaling (+{gain_over_peak} GB/s < +{active_min_slope} GB/s). Re-verifying {next_vram} MHz...")
-                    time.sleep(0.4)
+                # ALWAYS re-verify any suspected drop or low slope before taking action!
+                if ok and not tdr_error and (gain_over_peak < active_min_slope or step_bw_gbps < peak_bw * 0.994):
+                    self.log(f" [!] Step delta (+{gain_over_peak} GB/s) below target (+{active_min_slope} GB/s). Re-verifying {next_vram} MHz...")
+                    time.sleep(0.5)
                     ok2, _, _, re_bw = self.run_gpu_validation_pass(4, mode="vram_ecc")
                     if ok2 and re_bw > step_bw_gbps:
                         step_bw_gbps = re_bw
                         gain_over_peak = round(step_bw_gbps - peak_bw, 2)
 
-                knee_detected = (next_vram >= self.state["base_vram_mhz"] + 75 and gain_over_peak < active_min_slope)
-                ecc_drop = (step_bw_gbps < peak_bw * 0.992)
+                ecc_drop = (next_vram >= self.state["base_vram_mhz"] + 100 and step_bw_gbps < peak_bw * 0.993)
+                slope_low = (gain_over_peak < active_min_slope)
 
-                if not ok or tdr_error or ecc_drop or knee_detected:
+                if slope_low and not in_high_ecc_zone:
+                    consecutive_stalls += 1
+                elif not slope_low:
+                    consecutive_stalls = 0
+
+                # Stop immediately on high-clock knee (>=2725 MHz) or severe drop, or 2 consecutive mid-range stalls
+                trigger_ecc_stop = (
+                    not ok
+                    or tdr_error
+                    or ecc_drop
+                    or (in_high_ecc_zone and slope_low)
+                    or (consecutive_stalls >= 2)
+                )
+
+                if trigger_ecc_stop:
                     if not ok:
                         reason = "Warm-Trial GDDR6 Link-Retraining Spike"
                     elif ecc_drop:
                         reason = f"GDDR6 ECC Bandwidth Drop ({step_bw_gbps} vs Peak {peak_bw} GB/s)"
-                    elif knee_detected:
-                        reason = f"GDDR6 ECC Inflection Knee (+{gain_over_peak} GB/s < +{active_min_slope} GB/s required)"
+                    elif in_high_ecc_zone and slope_low:
+                        reason = f"GDDR6 High-Clock ECC Inflection Knee (+{gain_over_peak} GB/s < +{active_min_slope} GB/s required)"
+                    elif consecutive_stalls >= 2:
+                        reason = f"GDDR6 Bandwidth Plateau (2 consecutive stalls at {step_bw_gbps} GB/s)"
                     else:
                         reason = "TDR/WHEA error"
 
