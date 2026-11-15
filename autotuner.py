@@ -26,34 +26,28 @@ XML_PROFILE_PATH = os.path.join(WORK_DIR, "RDNA4_SweetSpot_Adrenalin.xml")
 CHEATSHEET_PATH = os.path.join(WORK_DIR, "Adrenalin_Manuelle_Werte.txt")
 
 MAX_HOTSPOT_TEMP_C = 94.0
-MIN_UV_OFFSET_MV = -115
-UV_COARSE_STEP_MV = 10
-UV_FINE_STEP_MV = 5
-
-VRAM_COARSE_STEP_MHZ = 25
-VRAM_FINE_STEP_MHZ = 10
 VRAM_MAX_OFFSET_MHZ = 350
 
 SAFETY_PROFILES = {
     "rock_solid": {
         "label": "Rock-Solid Gaming (99.9% Stability)",
-        "uv_guard_mv": 15,
-        "vram_guard_mhz": 25,
-        "min_slope_gbps": 3.0,
+        "uv_guard_mv": 12,
+        "vram_guard_mhz": 20,
+        "min_slope_per_25mhz": 3.0,
         "max_uv_floor_mv": -105
     },
     "balanced": {
         "label": "Balanced Sweet-Spot",
-        "uv_guard_mv": 10,
-        "vram_guard_mhz": 15,
-        "min_slope_gbps": 2.6,
-        "max_uv_floor_mv": -105
+        "uv_guard_mv": 8,
+        "vram_guard_mhz": 10,
+        "min_slope_per_25mhz": 2.6,
+        "max_uv_floor_mv": -108
     },
     "aggressive": {
         "label": "Max Bench / Silicon Limit",
-        "uv_guard_mv": 5,
-        "vram_guard_mhz": 10,
-        "min_slope_gbps": 1.8,
+        "uv_guard_mv": 4,
+        "vram_guard_mhz": 5,
+        "min_slope_per_25mhz": 1.8,
         "max_uv_floor_mv": -115
     }
 }
@@ -689,10 +683,10 @@ Telemetry     : {summary_line}
 
 Manual Reference Values in AMD Software: Adrenalin Edition:
   1. GPU Tuning               : Enabled
-     - Voltage Offset (mV)    : {uv_mv} mV (Clock-Stretching & Vdroop Verified)
+     - Voltage Offset (mV)    : {uv_mv} mV (1mV Funnel + Vdroop Verified)
   2. VRAM Tuning              : Enabled
      - Memory Timing          : Fast Timing
-     - Max Frequency (MHz)    : {vram_mhz} MHz (Zero-Poll Slope ECC-Free Verified)
+     - Max Frequency (MHz)    : {vram_mhz} MHz (5MHz Funnel ECC-Free Verified)
   3. Power Tuning             : Enabled
      - Power Limit (%)        : 0 %
 ====================================================================
@@ -747,14 +741,15 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
         gpu_wmi = detect_radeon_gpu_name()
         uv_guard = self.profile_cfg["uv_guard_mv"]
         vram_guard = self.profile_cfg["vram_guard_mhz"]
-        min_slope = self.profile_cfg["min_slope_gbps"]
+        min_slope_25 = self.profile_cfg["min_slope_per_25mhz"]
         uv_floor = self.profile_cfg["max_uv_floor_mv"]
 
-        self.log("=" * 70)
-        self.log(" AMD RDNA 4 SWEET-SPOT STUDIO (ZERO-POLL SLOPE ECC + CLOCK-STRETCH)")
+        self.log("=" * 72)
+        self.log(" AMD RDNA 4 SWEET-SPOT STUDIO (PROGRESSIVE FUNNEL: 1mV & 5MHz PRECISION)")
         self.log(f" Safety Preset : {self.profile_cfg['label']}")
-        self.log(f" Guards        : +{uv_guard} mV Core Guard | -{vram_guard} MHz GDDR6 Guard | High-Clock Knee: +{min_slope} GB/s")
-        self.log("=" * 70)
+        self.log(f" Funnel Steps  : UV (15 -> 5 -> 2 -> 1 mV) | VRAM (50 -> 25 -> 10 -> 5 MHz)")
+        self.log(f" Safety Guards : +{uv_guard} mV Core Guard | -{vram_guard} MHz GDDR6 Guard")
+        self.log("=" * 72)
 
         if not admin_status:
             self.log("[ERROR] Administrator privileges missing! Right-click the .exe -> 'Run as Administrator'.")
@@ -808,9 +803,19 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
             prev_sustained_clk = base_clk
             prev_gflops = base_gflops
 
-            # Phase 1: 3-Stage Core Undervolt + DFLL Clock-Stretching Detection
+            # ==================================================================
+            # PHASE 1: PROGRESSIVE FUNNEL CORE UNDERVOLT (15mV -> 5mV -> 2mV -> 1mV)
+            # ==================================================================
+            fine_uv_steps = [2, 1]
+            fine_uv_idx = -1  # -1 means we are in adaptive coarse/medium mode (15mV up to -60mV, then 5mV)
+
             while self.state["phase"] == "undervolt":
-                next_uv = self.state["current_uv_mv"] - UV_COARSE_STEP_MV
+                if fine_uv_idx < 0:
+                    step_mv = 15 if self.state["best_stable_uv_mv"] > -60 else 5
+                else:
+                    step_mv = fine_uv_steps[fine_uv_idx]
+
+                next_uv = self.state["best_stable_uv_mv"] - step_mv
                 if next_uv < uv_floor:
                     safe_uv = min(0, self.state["best_stable_uv_mv"] + uv_guard)
                     self.log(f" -> Reached preset UV floor ({uv_floor} mV). Applying +{uv_guard} mV guard -> Locking {safe_uv} mV")
@@ -824,19 +829,20 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
                 self.state["current_uv_mv"] = next_uv
                 self.save_state()
 
-                self.log(f"Testing Core Undervolt: {next_uv} mV (Full-Load + Vdroop Chopper + 3.4GHz Sniper)...")
+                stage_name = f"Fine-{step_mv}mV" if fine_uv_idx >= 0 else f"Step-{step_mv}mV"
+                self.log(f"Testing Core Undervolt: {next_uv} mV [{stage_name}] (Full-Load + Chopper + 3.4GHz Sniper)...")
                 apply_res = self.call_bridge(["--set-uv", next_uv])
                 if "error" in apply_res:
                     self.log(f"[!] Driver limit reached at {next_uv} mV.")
                     self.state["phase"] = "vram"
                     break
 
-                ok, step_clk, _, step_gflops = self.run_gpu_validation_pass(6, mode="core_uv")
+                pass_sec = 5 if fine_uv_idx >= 0 else 6
+                ok, step_clk, _, step_gflops = self.run_gpu_validation_pass(pass_sec, mode="core_uv")
                 tdr_error = self.check_windows_tdr_or_whea_errors(15)
 
-                # Catch even subtle -6 MHz sustained clock-stretching coupled with a GFLOPS dip (like -90mV -> -100mV)
                 clock_stretched = (
-                    next_uv <= -85
+                    next_uv <= -80
                     and prev_sustained_clk > 3000
                     and step_clk <= prev_sustained_clk - 6
                     and step_gflops < prev_gflops - 2.0
@@ -844,50 +850,58 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
 
                 if not ok or tdr_error or clock_stretched:
                     if clock_stretched:
-                        self.log(f"[CLOCK-STRETCH DETECTED] Sustained clock dipped ({prev_sustained_clk} -> {step_clk} MHz) & GFLOPS dropped at {next_uv} mV!")
-                        self.log(f" -> True peak silicon efficiency reached at {self.state['best_stable_uv_mv']} mV ({prev_sustained_clk} MHz).")
+                        self.log(f" [!] Clock-stretching detected at {next_uv} mV ({prev_sustained_clk} -> {step_clk} MHz).")
                     else:
-                        mid_uv = self.state["best_stable_uv_mv"] - UV_FINE_STEP_MV
-                        self.log(f"[!] Instability at {next_uv} mV. Probing Binary Midpoint at {mid_uv} mV...")
+                        self.log(f" [!] Instability boundary hit at {next_uv} mV.")
                         self.call_bridge(["--reset"])
                         time.sleep(0.5)
-                        if "error" not in self.call_bridge(["--set-uv", mid_uv]):
-                            self.state["current_uv_mv"] = mid_uv
-                            ok_mid, mid_clk, _, _ = self.run_gpu_validation_pass(6, mode="core_uv")
-                            if ok_mid and mid_clk >= prev_sustained_clk - 5 and not self.check_windows_tdr_or_whea_errors(15):
-                                self.log(f"[OK] Fine midpoint {mid_uv} mV verified stable!")
-                                self.state["best_stable_uv_mv"] = mid_uv
 
-                    safe_uv = min(0, self.state["best_stable_uv_mv"] + uv_guard)
-                    self.log(f" -> Locking Core Undervolt with +{uv_guard} mV gaming guard: {safe_uv} mV")
-                    self.state["best_stable_uv_mv"] = safe_uv
-                    self.state["current_uv_mv"] = safe_uv
-                    self.call_bridge(["--set-uv", safe_uv])
-                    self.state["phase"] = "vram"
-                    self.save_state()
-                    break
+                    # Narrow the funnel to 2mV -> 1mV steps from best_stable_uv_mv!
+                    fine_uv_idx += 1
+                    if fine_uv_idx < len(fine_uv_steps):
+                        next_fine = fine_uv_steps[fine_uv_idx]
+                        self.log(f" -> Narrowing UV Funnel to -{next_fine} mV precision from {self.state['best_stable_uv_mv']} mV...")
+                        self.call_bridge(["--set-uv", self.state["best_stable_uv_mv"]])
+                        continue
+                    else:
+                        safe_uv = min(0, self.state["best_stable_uv_mv"] + uv_guard)
+                        self.log(f" -> Exact 1mV silicon limit found at {self.state['best_stable_uv_mv']} mV!")
+                        self.log(f" -> Applying +{uv_guard} mV safety guard -> Locking {safe_uv} mV")
+                        self.state["best_stable_uv_mv"] = safe_uv
+                        self.state["current_uv_mv"] = safe_uv
+                        self.call_bridge(["--set-uv", safe_uv])
+                        self.state["phase"] = "vram"
+                        self.save_state()
+                        break
 
                 prev_sustained_clk = max(prev_sustained_clk, step_clk)
                 prev_gflops = max(prev_gflops, step_gflops)
                 self.state["best_stable_uv_mv"] = next_uv
-                self.log(f"[OK] {next_uv} mV passed 3-Stage Core & Transient Chopper!")
+                self.log(f"[OK] {next_uv} mV verified stable ({step_clk} MHz | {step_gflops} GFLOPS)!")
 
-            # Phase 2: Zero-Poll GDDR6 Bandwidth Scaling & Inflection-Knee ECC Detector
-            # Let core & FCLK cool down for 1.5s after Phase 1 so 2500 MHz Fast-Timing baseline doesn't get a hot-FCLK spike (like 605.01 GB/s)!
+            # ==================================================================
+            # PHASE 2: PROGRESSIVE FUNNEL GDDR6 TUNING (50MHz -> 25MHz -> 10MHz -> 5MHz)
+            # ==================================================================
             self.call_bridge(["--set-vram", self.state["base_vram_mhz"], 1])
             time.sleep(1.5)
             ok_ft, _, _, ft_bw = self.run_gpu_validation_pass(4, mode="vram_ecc")
             if ok_ft and ft_bw > 0:
-                # Clamp any hot-FCLK transient spike at 2500 MHz to at most base_bw_gbps + 1.5 GB/s
                 self.state["peak_bw_gbps"] = min(ft_bw, round(base_bw_gbps + 1.5, 2))
             else:
                 self.state["peak_bw_gbps"] = base_bw_gbps
 
             max_target_vram = self.state["base_vram_mhz"] + VRAM_MAX_OFFSET_MHZ
+            fine_vram_steps = [10, 5]
+            fine_vram_idx = -1  # -1 = adaptive coarse/medium (50 MHz up to 2650 MHz, then 25 MHz)
             consecutive_stalls = 0
 
             while self.state["phase"] == "vram":
-                next_vram = self.state["current_vram_mhz"] + VRAM_COARSE_STEP_MHZ
+                if fine_vram_idx < 0:
+                    step_mhz = 50 if self.state["best_stable_vram_mhz"] < (self.state["base_vram_mhz"] + 150) else 25
+                else:
+                    step_mhz = fine_vram_steps[fine_vram_idx]
+
+                next_vram = self.state["best_stable_vram_mhz"] + step_mhz
                 if next_vram > max_target_vram:
                     safe_vram = max(self.state["base_vram_mhz"], self.state["best_stable_vram_mhz"] - vram_guard)
                     self.state["best_stable_vram_mhz"] = safe_vram
@@ -899,7 +913,8 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
                 self.state["current_vram_mhz"] = next_vram
                 self.save_state()
 
-                self.log(f"Testing GDDR6 Clock: {next_vram} MHz (Fast Timing | Peak BW: {self.state['peak_bw_gbps']} GB/s)...")
+                stage_label = f"Fine+{step_mhz}MHz" if fine_vram_idx >= 0 else f"Step+{step_mhz}MHz"
+                self.log(f"Testing GDDR6 Clock: {next_vram} MHz [{stage_label}] (Fast Timing | Peak BW: {self.state['peak_bw_gbps']} GB/s)...")
                 apply_res = self.call_bridge(["--set-vram", next_vram, 1])
                 if "error" in apply_res:
                     self.log(f"[!] Driver max VRAM limit reached before {next_vram} MHz.")
@@ -917,14 +932,13 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
                 peak_bw = self.state["peak_bw_gbps"]
                 gain_over_peak = round(step_bw_gbps - peak_bw, 2)
 
-                # Zone rules:
-                # 1) Low/Mid Zone (< 2700 MHz): GDDR6 internal strap transitions can cause a single flat step; only require >= +1.2 GB/s or 2 consecutive stalls.
-                # 2) High-Clock ECC Zone (>= 2725 MHz): Require full linear slope (+2.6 to +3.0 GB/s per 25 MHz).
-                in_high_ecc_zone = (next_vram >= self.state["base_vram_mhz"] + 225)
+                # Scale required minimum bandwidth gain proportionally to step_mhz (e.g. 50MHz, 25MHz, 10MHz, 5MHz)
+                scale_factor = step_mhz / 25.0
+                in_high_ecc_zone = (next_vram >= self.state["base_vram_mhz"] + 220)
                 in_mid_zone = (next_vram >= self.state["base_vram_mhz"] + 100)
-                active_min_slope = min_slope if in_high_ecc_zone else (1.4 if in_mid_zone else 0.5)
+                base_req = min_slope_25 if in_high_ecc_zone else (1.4 if in_mid_zone else 0.5)
+                active_min_slope = round(max(0.35, base_req * scale_factor), 2)
 
-                # ALWAYS re-verify any suspected drop or low slope before taking action!
                 if ok and not tdr_error and (gain_over_peak < active_min_slope or step_bw_gbps < peak_bw * 0.994):
                     self.log(f" [!] Step delta (+{gain_over_peak} GB/s) below target (+{active_min_slope} GB/s). Re-verifying {next_vram} MHz...")
                     time.sleep(0.5)
@@ -936,47 +950,51 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
                 ecc_drop = (next_vram >= self.state["base_vram_mhz"] + 100 and step_bw_gbps < peak_bw * 0.993)
                 slope_low = (gain_over_peak < active_min_slope)
 
-                if slope_low and not in_high_ecc_zone:
+                if slope_low and not in_high_ecc_zone and fine_vram_idx < 0:
                     consecutive_stalls += 1
                 elif not slope_low:
                     consecutive_stalls = 0
 
-                # Stop immediately on high-clock knee (>=2725 MHz) or severe drop, or 2 consecutive mid-range stalls
-                trigger_ecc_stop = (
+                trigger_boundary = (
                     not ok
                     or tdr_error
                     or ecc_drop
-                    or (in_high_ecc_zone and slope_low)
+                    or ((in_high_ecc_zone or fine_vram_idx >= 0) and slope_low)
                     or (consecutive_stalls >= 2)
                 )
 
-                if trigger_ecc_stop:
+                if trigger_boundary:
                     if not ok:
                         reason = "Warm-Trial GDDR6 Link-Retraining Spike"
                     elif ecc_drop:
                         reason = f"GDDR6 ECC Bandwidth Drop ({step_bw_gbps} vs Peak {peak_bw} GB/s)"
-                    elif in_high_ecc_zone and slope_low:
-                        reason = f"GDDR6 High-Clock ECC Inflection Knee (+{gain_over_peak} GB/s < +{active_min_slope} GB/s required)"
-                    elif consecutive_stalls >= 2:
-                        reason = f"GDDR6 Bandwidth Plateau (2 consecutive stalls at {step_bw_gbps} GB/s)"
                     else:
-                        reason = "TDR/WHEA error"
+                        reason = f"GDDR6 ECC Inflection Knee (+{gain_over_peak} GB/s < +{active_min_slope} GB/s for +{step_mhz}MHz)"
 
-                    self.log(f"[ECC BOUNDARY] Detected {reason} at {next_vram} MHz!")
-                    self.log(f" -> True 100% Linear ECC-Free Peak was {self.state['best_stable_vram_mhz']} MHz ({self.state['peak_bw_gbps']} GB/s).")
+                    self.log(f" [ECC BOUNDARY] {reason} at {next_vram} MHz.")
 
-                    safe_vram = max(self.state["base_vram_mhz"], self.state["best_stable_vram_mhz"] - vram_guard)
-                    self.log(f" -> Applying -{vram_guard} MHz safety guard -> Locking {safe_vram} MHz!")
-                    self.state["best_stable_vram_mhz"] = safe_vram
-                    self.call_bridge(["--set-vram", safe_vram, 1])
-                    self.state["phase"] = "completed"
-                    self.save_state()
-                    break
+                    # Narrow the VRAM funnel: 25 MHz -> 10 MHz -> 5 MHz!
+                    fine_vram_idx += 1
+                    if fine_vram_idx < len(fine_vram_steps) and not tdr_error:
+                        next_fine_mhz = fine_vram_steps[fine_vram_idx]
+                        self.log(f" -> Narrowing GDDR6 Funnel to +{next_fine_mhz} MHz precision from {self.state['best_stable_vram_mhz']} MHz ({self.state['peak_bw_gbps']} GB/s)...")
+                        self.call_bridge(["--set-vram", self.state["best_stable_vram_mhz"], 1])
+                        time.sleep(0.4)
+                        continue
+                    else:
+                        self.log(f" -> Exact 5MHz ECC-Free Peak locked at {self.state['best_stable_vram_mhz']} MHz ({self.state['peak_bw_gbps']} GB/s).")
+                        safe_vram = max(self.state["base_vram_mhz"], self.state["best_stable_vram_mhz"] - vram_guard)
+                        self.log(f" -> Applying -{vram_guard} MHz safety guard -> Locking {safe_vram} MHz!")
+                        self.state["best_stable_vram_mhz"] = safe_vram
+                        self.call_bridge(["--set-vram", safe_vram, 1])
+                        self.state["phase"] = "completed"
+                        self.save_state()
+                        break
 
                 if step_bw_gbps > self.state["peak_bw_gbps"]:
                     self.state["peak_bw_gbps"] = step_bw_gbps
                 self.state["best_stable_vram_mhz"] = next_vram
-                self.log(f"[OK] VRAM {next_vram} MHz scaled linearly (+{gain_over_peak} GB/s -> {step_bw_gbps} GB/s, Zero ECC)!")
+                self.log(f"[OK] VRAM {next_vram} MHz [{stage_label}] scaled linearly (+{gain_over_peak} GB/s -> {step_bw_gbps} GB/s, Zero ECC)!")
 
             if self.state["phase"] == "completed":
                 final_uv = self.state["best_stable_uv_mv"]
@@ -988,8 +1006,8 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
 
                 ok_burn, _, _, _ = self.run_gpu_validation_pass(10, mode="combined_burnin")
                 if not ok_burn or self.check_windows_tdr_or_whea_errors(15):
-                    self.log("[!] Combined Cross-Load Burn-In detected slight instability! Adding +5 mV / -10 MHz cushion...")
-                    final_uv = min(0, final_uv + 5)
+                    self.log("[!] Combined Cross-Load Burn-In detected slight instability! Adding +4 mV / -10 MHz cushion...")
+                    final_uv = min(0, final_uv + 4)
                     final_vram = max(self.state["base_vram_mhz"], final_vram - 10)
                     self.state["best_stable_uv_mv"] = final_uv
                     self.state["best_stable_vram_mhz"] = final_vram
@@ -1012,13 +1030,13 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
                 )
                 self.emit_telemetry(phase="completed", uv_mv=final_uv, vram_mhz=final_vram, gflops=final_gflops, eff=final_eff)
                 self.export_adrenalin_profile_and_autostart(final_uv, final_vram, summary)
-                self.log("=" * 70)
-                self.log(f" SUCCESS! Burn-In Verified Sweet-Spot applied for {gpu_name}:")
+                self.log("=" * 72)
+                self.log(f" SUCCESS! Progressive-Funnel Sweet-Spot applied for {gpu_name}:")
                 self.log(f"   * Safety Preset  : {self.profile_cfg['label']}")
-                self.log(f"   * Voltage Offset : {final_uv} mV (Clock-Stretching & Cross-Load Verified)")
-                self.log(f"   * VRAM Clock     : {final_vram} MHz (Zero-Poll Slope ECC-Free Verified)")
+                self.log(f"   * Voltage Offset : {final_uv} mV (1mV Funnel + Cross-Load Verified)")
+                self.log(f"   * VRAM Clock     : {final_vram} MHz (5MHz Funnel ECC-Free Verified)")
                 self.log(f"   * Real Telemetry : {summary}")
-                self.log("=" * 70)
+                self.log("=" * 72)
                 subprocess.Popen(["notepad.exe", CHEATSHEET_PATH])
                 return True
 

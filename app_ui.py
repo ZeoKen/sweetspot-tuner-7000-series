@@ -34,9 +34,9 @@ def apply_win11_dark_titlebar(root):
 class SweetSpotDashboardApp:
     def __init__(self, root):
         self.root = root
-        self.root.title("AMD RDNA 4 Autonomous Sweet-Spot Studio — Slope-ECC & Cross-Load Edition")
-        self.root.geometry("940x700")
-        self.root.minsize(900, 650)
+        self.root.title("AMD RDNA 4 Autonomous Sweet-Spot Studio — 1mV / 5MHz Funnel Edition")
+        self.root.geometry("980x720")
+        self.root.minsize(920, 660)
         self.root.configure(bg=BG_MAIN)
         apply_win11_dark_titlebar(self.root)
 
@@ -48,7 +48,7 @@ class SweetSpotDashboardApp:
     def build_ui(self):
         tk.Frame(self.root, bg=AMD_RED, height=3).pack(fill="x", side="top")
 
-        hdr = tk.Frame(self.root, bg=BG_MAIN, padx=22, pady=12)
+        hdr = tk.Frame(self.root, bg=BG_MAIN, padx=22, pady=10)
         hdr.pack(fill="x")
 
         title_col = tk.Frame(hdr, bg=BG_MAIN)
@@ -57,14 +57,14 @@ class SweetSpotDashboardApp:
         tk.Label(
             title_col,
             text="RDNA 4 AUTONOMOUS SWEET-SPOT STUDIO",
-            font=("Segoe UI", 16, "bold"),
+            font=("Segoe UI", 15, "bold"),
             fg=TEXT_PRIMARY,
             bg=BG_MAIN
         ).pack(anchor="w")
 
         tk.Label(
             title_col,
-            text="Derivative-Slope GDDR6 ECC Detector • Trial-1 Retraining Trap • 3-Stage Vdroop Chopper • Cross-Load Burn-In",
+            text="Progressive Multi-Stage Funnel (15→5→2→1 mV & 50→25→10→5 MHz) • Zero-Poll ECC Detector • Cross-Load Burn-In",
             font=("Segoe UI", 9),
             fg=TEXT_MUTED,
             bg=BG_MAIN
@@ -81,25 +81,33 @@ class SweetSpotDashboardApp:
         )
         self.gpu_badge.pack()
 
-        # Safety Preset Selector Bar
-        preset_bar = tk.Frame(self.root, bg=BG_MAIN, padx=22, pady=4)
-        preset_bar.pack(fill="x")
+        # 3-Column Equal-Width Stability Preset Bar (guarantees all 3 buttons are always visible!)
+        preset_outer = tk.Frame(self.root, bg=BG_MAIN, padx=22, pady=4)
+        preset_outer.pack(fill="x")
+
         tk.Label(
-            preset_bar,
-            text="STABILITY PRESET:",
-            font=("Segoe UI", 9, "bold"),
+            preset_outer,
+            text="SELECT STABILITY PRESET (3 MODES):",
+            font=("Segoe UI", 8, "bold"),
             fg=TEXT_MUTED,
             bg=BG_MAIN
-        ).pack(side="left", padx=(0, 10))
+        ).pack(anchor="w", pady=(0, 4))
+
+        preset_grid = tk.Frame(preset_outer, bg=BG_MAIN)
+        preset_grid.pack(fill="x")
+        for c in range(3):
+            preset_grid.grid_columnconfigure(c, weight=1, uniform="preset_cols")
 
         presets = [
-            ("rock_solid", "🛡️ Rock-Solid Gaming (+15mV / -25MHz Guard, Recommended)"),
-            ("balanced", "⚖️ Balanced Sweet-Spot (+10mV / -15MHz Guard)"),
-            ("aggressive", "🔥 Max Bench Limit (+5mV / -10MHz Guard)")
+            ("rock_solid", "🛡️ 1. Rock-Solid Gaming (+12mV / -20MHz Guard)"),
+            ("balanced", "⚖️ 2. Balanced Sweet-Spot (+8mV / -10MHz Guard)"),
+            ("aggressive", "🔥 3. Max Silicon Limit (+4mV / -5MHz Guard)")
         ]
-        for val, text in presets:
+        for idx, (val, text) in enumerate(presets):
+            cell = tk.Frame(preset_grid, bg=BG_CARD, highlightbackground=BORDER_CLR, highlightthickness=1)
+            cell.grid(row=0, column=idx, sticky="ew", padx=(0 if idx == 0 else 6, 0))
             rb = tk.Radiobutton(
-                preset_bar,
+                cell,
                 text=text,
                 variable=self.safety_mode_var,
                 value=val,
@@ -110,10 +118,11 @@ class SweetSpotDashboardApp:
                 activebackground=BG_CARD,
                 activeforeground=ACCENT_CYAN,
                 indicatoron=1,
-                padx=10,
-                pady=4
+                padx=8,
+                pady=6,
+                anchor="w"
             )
-            rb.pack(side="left", padx=(0, 8))
+            rb.pack(fill="x", expand=True)
 
         # Phase Stepper Indicator Bar
         phase_bar = tk.Frame(self.root, bg=BG_MAIN, padx=22, pady=6)
@@ -121,9 +130,9 @@ class SweetSpotDashboardApp:
         self.phase_labels = {}
         phases = [
             ("baseline", "01  STOCK BASELINE"),
-            ("undervolt", "02  3-STAGE VDROOP CORE UV"),
-            ("vram", "03  SLOPE-ECC GDDR6 TUNING"),
-            ("completed", "04  CROSS-LOAD BURN-IN VERIFIED")
+            ("undervolt", "02  FUNNEL CORE UV (15→1mV)"),
+            ("vram", "03  FUNNEL GDDR6 (50→5MHz)"),
+            ("completed", "04  BURN-IN VERIFIED")
         ]
         for idx, (key, title) in enumerate(phases):
             lbl = tk.Label(
@@ -132,7 +141,7 @@ class SweetSpotDashboardApp:
                 font=("Segoe UI", 9, "bold"),
                 fg=TEXT_MUTED,
                 bg=BG_CARD,
-                padx=12,
+                padx=10,
                 pady=6,
                 highlightbackground=BORDER_CLR,
                 highlightthickness=1
@@ -141,7 +150,7 @@ class SweetSpotDashboardApp:
             self.phase_labels[key] = lbl
 
         # 6 Telemetry Metric Cards
-        cards_frame = tk.Frame(self.root, bg=BG_MAIN, padx=22, pady=8)
+        cards_frame = tk.Frame(self.root, bg=BG_MAIN, padx=22, pady=6)
         cards_frame.pack(fill="x")
 
         self.metric_vars = {}
@@ -252,7 +261,7 @@ class SweetSpotDashboardApp:
         )
         self.log_btn.pack(side="left", padx=(10, 0))
 
-        self.append_log("Ready. Select your Stability Preset above (Rock-Solid Gaming recommended) and click START.")
+        self.append_log("Ready. Choose one of the 3 Stability Presets above and click START.")
 
     def highlight_phase(self, active_phase):
         for key, lbl in self.phase_labels.items():
@@ -309,7 +318,7 @@ class SweetSpotDashboardApp:
             return
         self.is_running = True
         chosen_mode = self.safety_mode_var.get()
-        self.start_btn.config(state="disabled", text="⏳  TUNING & SLOPE-ECC VERIFICATION IN PROGRESS...", bg="#374151")
+        self.start_btn.config(state="disabled", text="⏳  PROGRESSIVE FUNNEL TUNING IN PROGRESS...", bg="#374151")
         self.log_text.config(state="normal")
         self.log_text.delete("1.0", "end")
         self.log_text.config(state="disabled")
@@ -324,7 +333,7 @@ class SweetSpotDashboardApp:
             def _finish():
                 self.is_running = False
                 if ok:
-                    self.start_btn.config(state="normal", text="✔  BURN-IN VERIFIED & APPLIED (CLICK TO RE-RUN)", bg=ACCENT_GREEN, fg="#000000")
+                    self.start_btn.config(state="normal", text="✔  FUNNEL SWEET-SPOT VERIFIED & APPLIED (CLICK TO RE-RUN)", bg=ACCENT_GREEN, fg="#000000")
                 else:
                     self.start_btn.config(state="normal", text="▶  RETRY AUTONOMOUS SWEET-SPOT TUNING", bg=AMD_RED, fg="#FFFFFF")
             self.root.after(0, _finish)
