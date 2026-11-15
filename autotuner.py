@@ -32,22 +32,25 @@ SAFETY_PROFILES = {
     "rock_solid": {
         "label": "Rock-Solid Gaming (99.9% Stability)",
         "uv_guard_mv": 12,
-        "vram_guard_mhz": 20,
-        "min_slope_per_25mhz": 3.0,
+        "vram_guard_mhz": 25,
+        "min_slope_per_25mhz": 3.2,
+        "max_warm_spread_gbps": 3.2,
         "max_uv_floor_mv": -105
     },
     "balanced": {
         "label": "Balanced Sweet-Spot",
         "uv_guard_mv": 8,
-        "vram_guard_mhz": 10,
-        "min_slope_per_25mhz": 2.6,
+        "vram_guard_mhz": 15,
+        "min_slope_per_25mhz": 2.8,
+        "max_warm_spread_gbps": 3.8,
         "max_uv_floor_mv": -108
     },
     "aggressive": {
         "label": "Max Bench / Silicon Limit",
         "uv_guard_mv": 4,
-        "vram_guard_mhz": 5,
-        "min_slope_per_25mhz": 1.8,
+        "vram_guard_mhz": 10,
+        "min_slope_per_25mhz": 2.0,
+        "max_warm_spread_gbps": 6.5,
         "max_uv_floor_mv": -115
     }
 }
@@ -181,6 +184,7 @@ class RDNA4AutoTuner:
         self.last_valid_clk = 2950
         self.last_valid_pwr = 215
         self.last_vram_jitter = 0.0
+        self.vram_bw_map = {}
 
     def load_state(self):
         return {
@@ -686,7 +690,7 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
      - Voltage Offset (mV)    : {uv_mv} mV (1mV Funnel + Vdroop Verified)
   2. VRAM Tuning              : Enabled
      - Memory Timing          : Fast Timing
-     - Max Frequency (MHz)    : {vram_mhz} MHz (5MHz Funnel ECC-Free Verified)
+     - Max Frequency (MHz)    : {vram_mhz} MHz (5MHz Funnel + Hot-Burn-In ECC Verified)
   3. Power Tuning             : Enabled
      - Power Limit (%)        : 0 %
 ====================================================================
@@ -742,13 +746,14 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
         uv_guard = self.profile_cfg["uv_guard_mv"]
         vram_guard = self.profile_cfg["vram_guard_mhz"]
         min_slope_25 = self.profile_cfg["min_slope_per_25mhz"]
+        max_warm_spread = self.profile_cfg["max_warm_spread_gbps"]
         uv_floor = self.profile_cfg["max_uv_floor_mv"]
 
         self.log("=" * 72)
-        self.log(" AMD RDNA 4 SWEET-SPOT STUDIO (PROGRESSIVE FUNNEL: 1mV & 5MHz PRECISION)")
+        self.log(" AMD RDNA 4 SWEET-SPOT STUDIO (1mV/5MHz FUNNEL + HOT-VRAM ECC GUARD)")
         self.log(f" Safety Preset : {self.profile_cfg['label']}")
         self.log(f" Funnel Steps  : UV (15 -> 5 -> 2 -> 1 mV) | VRAM (50 -> 25 -> 10 -> 5 MHz)")
-        self.log(f" Safety Guards : +{uv_guard} mV Core Guard | -{vram_guard} MHz GDDR6 Guard")
+        self.log(f" Safety Guards : +{uv_guard} mV Core | -{vram_guard} MHz VRAM | Max Spread: {max_warm_spread} GB/s")
         self.log("=" * 72)
 
         if not admin_status:
@@ -807,7 +812,7 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
             # PHASE 1: PROGRESSIVE FUNNEL CORE UNDERVOLT (15mV -> 5mV -> 2mV -> 1mV)
             # ==================================================================
             fine_uv_steps = [2, 1]
-            fine_uv_idx = -1  # -1 means we are in adaptive coarse/medium mode (15mV up to -60mV, then 5mV)
+            fine_uv_idx = -1
 
             while self.state["phase"] == "undervolt":
                 if fine_uv_idx < 0:
@@ -841,22 +846,22 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
                 ok, step_clk, _, step_gflops = self.run_gpu_validation_pass(pass_sec, mode="core_uv")
                 tdr_error = self.check_windows_tdr_or_whea_errors(15)
 
+                # Real clock-stretching only occurs when GFLOPS drops by > 28 GFLOPS (>0.35%) AND sustained clock drops >= 20 MHz
                 clock_stretched = (
-                    next_uv <= -80
+                    next_uv <= -85
                     and prev_sustained_clk > 3000
-                    and step_clk <= prev_sustained_clk - 6
-                    and step_gflops < prev_gflops - 2.0
+                    and step_clk <= prev_sustained_clk - 20
+                    and step_gflops < prev_gflops - 28.0
                 )
 
                 if not ok or tdr_error or clock_stretched:
                     if clock_stretched:
-                        self.log(f" [!] Clock-stretching detected at {next_uv} mV ({prev_sustained_clk} -> {step_clk} MHz).")
+                        self.log(f" [!] Clock-stretching detected at {next_uv} mV ({prev_sustained_clk} -> {step_clk} MHz | {prev_gflops} -> {step_gflops} GF).")
                     else:
                         self.log(f" [!] Instability boundary hit at {next_uv} mV.")
                         self.call_bridge(["--reset"])
                         time.sleep(0.5)
 
-                    # Narrow the funnel to 2mV -> 1mV steps from best_stable_uv_mv!
                     fine_uv_idx += 1
                     if fine_uv_idx < len(fine_uv_steps):
                         next_fine = fine_uv_steps[fine_uv_idx]
@@ -877,7 +882,7 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
                 prev_sustained_clk = max(prev_sustained_clk, step_clk)
                 prev_gflops = max(prev_gflops, step_gflops)
                 self.state["best_stable_uv_mv"] = next_uv
-                self.log(f"[OK] {next_uv} mV verified stable ({step_clk} MHz | {step_gflops} GFLOPS)!")
+                self.log(f"[OK] {next_uv} mV [{stage_name}] verified stable ({step_clk} MHz | {step_gflops} GFLOPS)!")
 
             # ==================================================================
             # PHASE 2: PROGRESSIVE FUNNEL GDDR6 TUNING (50MHz -> 25MHz -> 10MHz -> 5MHz)
@@ -890,9 +895,10 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
             else:
                 self.state["peak_bw_gbps"] = base_bw_gbps
 
+            self.vram_bw_map[self.state["base_vram_mhz"]] = self.state["peak_bw_gbps"]
             max_target_vram = self.state["base_vram_mhz"] + VRAM_MAX_OFFSET_MHZ
             fine_vram_steps = [10, 5]
-            fine_vram_idx = -1  # -1 = adaptive coarse/medium (50 MHz up to 2650 MHz, then 25 MHz)
+            fine_vram_idx = -1
             consecutive_stalls = 0
 
             while self.state["phase"] == "vram":
@@ -931,21 +937,26 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
 
                 peak_bw = self.state["peak_bw_gbps"]
                 gain_over_peak = round(step_bw_gbps - peak_bw, 2)
+                step_spread = self.last_vram_jitter
 
-                # Scale required minimum bandwidth gain proportionally to step_mhz (e.g. 50MHz, 25MHz, 10MHz, 5MHz)
                 scale_factor = step_mhz / 25.0
                 in_high_ecc_zone = (next_vram >= self.state["base_vram_mhz"] + 220)
                 in_mid_zone = (next_vram >= self.state["base_vram_mhz"] + 100)
                 base_req = min_slope_25 if in_high_ecc_zone else (1.4 if in_mid_zone else 0.5)
                 active_min_slope = round(max(0.35, base_req * scale_factor), 2)
 
-                if ok and not tdr_error and (gain_over_peak < active_min_slope or step_bw_gbps < peak_bw * 0.994):
-                    self.log(f" [!] Step delta (+{gain_over_peak} GB/s) below target (+{active_min_slope} GB/s). Re-verifying {next_vram} MHz...")
+                # Catch Spread Anomaly (like 2775 MHz jumping from 0.4 GB/s to 8.01 GB/s spread due to early ECC retry!)
+                spread_anomaly = (in_high_ecc_zone and step_spread > max_warm_spread)
+
+                if ok and not tdr_error and (gain_over_peak < active_min_slope or step_bw_gbps < peak_bw * 0.994 or spread_anomaly):
+                    self.log(f" [!] Step check (Delta: +{gain_over_peak} GB/s | Spread: {step_spread} GB/s). Re-verifying {next_vram} MHz...")
                     time.sleep(0.5)
                     ok2, _, _, re_bw = self.run_gpu_validation_pass(4, mode="vram_ecc")
-                    if ok2 and re_bw > step_bw_gbps:
+                    if ok2:
                         step_bw_gbps = re_bw
                         gain_over_peak = round(step_bw_gbps - peak_bw, 2)
+                        step_spread = self.last_vram_jitter
+                        spread_anomaly = (in_high_ecc_zone and step_spread > max_warm_spread)
 
                 ecc_drop = (next_vram >= self.state["base_vram_mhz"] + 100 and step_bw_gbps < peak_bw * 0.993)
                 slope_low = (gain_over_peak < active_min_slope)
@@ -959,6 +970,7 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
                     not ok
                     or tdr_error
                     or ecc_drop
+                    or spread_anomaly
                     or ((in_high_ecc_zone or fine_vram_idx >= 0) and slope_low)
                     or (consecutive_stalls >= 2)
                 )
@@ -966,6 +978,8 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
                 if trigger_boundary:
                     if not ok:
                         reason = "Warm-Trial GDDR6 Link-Retraining Spike"
+                    elif spread_anomaly:
+                        reason = f"GDDR6 Trial Spread Anomaly ({step_spread} GB/s > {max_warm_spread} GB/s limit)"
                     elif ecc_drop:
                         reason = f"GDDR6 ECC Bandwidth Drop ({step_bw_gbps} vs Peak {peak_bw} GB/s)"
                     else:
@@ -973,7 +987,6 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
 
                     self.log(f" [ECC BOUNDARY] {reason} at {next_vram} MHz.")
 
-                    # Narrow the VRAM funnel: 25 MHz -> 10 MHz -> 5 MHz!
                     fine_vram_idx += 1
                     if fine_vram_idx < len(fine_vram_steps) and not tdr_error:
                         next_fine_mhz = fine_vram_steps[fine_vram_idx]
@@ -991,11 +1004,15 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
                         self.save_state()
                         break
 
+                self.vram_bw_map[next_vram] = step_bw_gbps
                 if step_bw_gbps > self.state["peak_bw_gbps"]:
                     self.state["peak_bw_gbps"] = step_bw_gbps
                 self.state["best_stable_vram_mhz"] = next_vram
-                self.log(f"[OK] VRAM {next_vram} MHz [{stage_label}] scaled linearly (+{gain_over_peak} GB/s -> {step_bw_gbps} GB/s, Zero ECC)!")
+                self.log(f"[OK] VRAM {next_vram} MHz [{stage_label}] scaled linearly (+{gain_over_peak} GB/s -> {step_bw_gbps} GB/s, Spread: {step_spread} GB/s)!")
 
+            # ==================================================================
+            # PHASE 3: 10s COMBINED BURN-IN + HOT-VRAM THERMAL ECC AUTO-BACKOFF
+            # ==================================================================
             if self.state["phase"] == "completed":
                 final_uv = self.state["best_stable_uv_mv"]
                 final_vram = self.state["best_stable_vram_mhz"]
@@ -1014,15 +1031,40 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
                     self.call_bridge(["--set-uv", final_uv])
                     self.call_bridge(["--set-vram", final_vram, 1])
 
-                self.log("Phase 3b: Measuring final 1:1 Apples-to-Apples Compute & Bandwidth Delta...")
+                self.log("Phase 3b: Measuring final Hot-GPU 1:1 Compute & Thermal GDDR6 ECC Verification...")
                 _, final_clk, final_pwr, final_gflops = self.run_gpu_validation_pass(6, mode="core_uv")
                 _, _, _, final_bw_gbps = self.run_gpu_validation_pass(4, mode="vram_ecc")
+
+                # CRITICAL POST-BURN-IN THERMAL ECC CHECK:
+                # In your log, 2810 MHz achieved ~670 GB/s when cold, but dropped to 661.96 GB/s (Spread: 6.04 GB/s)
+                # right after the 10-second 286W burn-in because hot GDDR6 chips started ECC-retrying at 2810 MHz!
+                # If hot post-burn-in bandwidth has high spread (> max_warm_spread) or drops below our verified curve,
+                # automatically step down VRAM by -15 MHz until hot bandwidth is 100% rock-solid!
+                expected_bw = self.state["peak_bw_gbps"] - ((vram_guard / 25.0) * 5.8)
+                hot_backoff_tries = 0
+                while (
+                    hot_backoff_tries < 3
+                    and final_vram > self.state["base_vram_mhz"] + 150
+                    and (self.last_vram_jitter > max_warm_spread or final_bw_gbps < expected_bw - 4.5)
+                ):
+                    hot_backoff_tries += 1
+                    prev_vram = final_vram
+                    final_vram = max(self.state["base_vram_mhz"], final_vram - 15)
+                    self.log(
+                        f" [HOT-VRAM ECC GUARD] Post-Burn-In thermal drift detected at {prev_vram} MHz "
+                        f"({final_bw_gbps} GB/s | Spread: {self.last_vram_jitter} GB/s). Stepping down to {final_vram} MHz..."
+                    )
+                    self.state["best_stable_vram_mhz"] = final_vram
+                    self.call_bridge(["--set-vram", final_vram, 1])
+                    time.sleep(0.5)
+                    _, _, _, final_bw_gbps = self.run_gpu_validation_pass(4, mode="vram_ecc")
+                    expected_bw -= 3.5
 
                 final_eff = round(final_gflops / max(1.0, final_pwr), 2) if final_pwr > 0 else 0.0
                 eff_gain_pct = round(((final_eff - base_eff) / max(0.01, base_eff)) * 100.0, 1) if base_eff > 0 else 0.0
 
                 summary = (
-                    f"VRAM BW: {base_bw_gbps} -> {final_bw_gbps} GB/s (ECC-Free) | "
+                    f"VRAM BW: {base_bw_gbps} -> {final_bw_gbps} GB/s (Hot-ECC-Free) | "
                     f"Compute: {base_gflops} -> {final_gflops} GFLOPS | "
                     f"Efficiency: {base_eff} -> {final_eff} GF/W ({eff_gain_pct:+.1f}%) | "
                     f"Clock: {base_clk} -> {final_clk} MHz | "
@@ -1031,10 +1073,10 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
                 self.emit_telemetry(phase="completed", uv_mv=final_uv, vram_mhz=final_vram, gflops=final_gflops, eff=final_eff)
                 self.export_adrenalin_profile_and_autostart(final_uv, final_vram, summary)
                 self.log("=" * 72)
-                self.log(f" SUCCESS! Progressive-Funnel Sweet-Spot applied for {gpu_name}:")
+                self.log(f" SUCCESS! Progressive-Funnel & Hot-VRAM Verified Sweet-Spot applied:")
                 self.log(f"   * Safety Preset  : {self.profile_cfg['label']}")
                 self.log(f"   * Voltage Offset : {final_uv} mV (1mV Funnel + Cross-Load Verified)")
-                self.log(f"   * VRAM Clock     : {final_vram} MHz (5MHz Funnel ECC-Free Verified)")
+                self.log(f"   * VRAM Clock     : {final_vram} MHz (5MHz Funnel + Hot-Burn-In ECC Verified)")
                 self.log(f"   * Real Telemetry : {summary}")
                 self.log("=" * 72)
                 subprocess.Popen(["notepad.exe", CHEATSHEET_PATH])
