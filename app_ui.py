@@ -1,27 +1,44 @@
+"""RDNA 4 Sweet-Spot Tuner – desktop UI (tkinter only, no extra dependencies)."""
 import ctypes
 import os
 import subprocess
-import sys
 import threading
 import tkinter as tk
 from tkinter import messagebox
 
 from autotuner import BRIDGE_EXE, LOG_FILE, RDNA4AutoTuner, detect_radeon_gpu_name
 
-BG_MAIN = "#090B10"
-BG_CARD = "#121621"
-BG_TERM = "#06080C"
-BORDER_CLR = "#1F2637"
-AMD_RED = "#ED1C24"
-AMD_RED_HOVER = "#FF333B"
-ACCENT_CYAN = "#00E5FF"
-ACCENT_GREEN = "#00E676"
-ACCENT_WARN = "#FFB300"
-TEXT_PRIMARY = "#F3F6FA"
-TEXT_MUTED = "#7E8B9B"
+BG = "#101216"
+PANEL = "#171A21"
+RAISED = "#1F232D"
+LINE = "#2A2F3B"
+TEXT = "#ECEEF2"
+MUTED = "#8A91A0"
+RED = "#E5322D"
+RED_HI = "#F0514C"
+AMBER = "#F2B258"
+MINT = "#5AD1A8"
+TERM = "#0B0D11"
+
+F_TITLE = ("Bahnschrift", 20, "bold")
+F_HEAD = ("Bahnschrift", 11, "bold")
+F_BODY = ("Segoe UI", 10)
+F_SMALL = ("Segoe UI", 9)
+F_VALUE = ("Bahnschrift", 17, "bold")
+F_MONO = ("Consolas", 9)
+
+PRESETS = [
+    ("rock_solid", "Rock-Solid", "Games + AI. Largest reserve, 5 min AI soak."),
+    ("balanced", "Balanced", "AI-verified sweet spot, 3 min AI soak."),
+    ("aggressive", "Max Silicon Limit", "Benchmark runs. Minimal reserve, 90 s soak."),
+]
+PHASES = [("baseline", "Baseline"), ("undervolt", "Undervolt"), ("vram", "VRAM"),
+          ("ai_hardening", "AI hardening"), ("completed", "Applied")]
+TILES = [("uv_mv", "Voltage offset"), ("vram_mhz", "VRAM clock"), ("gfx_mhz", "Core clock"), ("hotspot_c", "Hotspot"),
+         ("power_w", "Board power"), ("fan_rpm", "Fan"), ("gflops", "Compute"), ("eff", "Efficiency")]
 
 
-def apply_win11_dark_titlebar(root):
+def dark_titlebar(root):
     try:
         root.update()
         hwnd = ctypes.windll.user32.GetParent(root.winfo_id())
@@ -31,333 +48,296 @@ def apply_win11_dark_titlebar(root):
         pass
 
 
-class SweetSpotDashboardApp:
+class Toggle(tk.Canvas):
+    """Pill switch. .get() -> bool"""
+
+    def __init__(self, parent, value=False, command=None, bg=PANEL):
+        super().__init__(parent, width=44, height=24, bg=bg, highlightthickness=0, cursor="hand2")
+        self.value, self.command, self.enabled = bool(value), command, True
+        self.bind("<Button-1>", self._click)
+        self._draw()
+
+    def _draw(self):
+        self.delete("all")
+        track = RED if self.value else LINE
+        self.create_oval(1, 2, 21, 22, fill=track, outline=track)
+        self.create_oval(23, 2, 43, 22, fill=track, outline=track)
+        self.create_rectangle(11, 2, 33, 22, fill=track, outline=track)
+        x = 24 if self.value else 4
+        self.create_oval(x, 5, x + 14, 19, fill=TEXT if self.value else MUTED, outline="")
+
+    def _click(self, _event=None):
+        if not self.enabled:
+            return
+        self.value = not self.value
+        self._draw()
+        if self.command:
+            self.command(self.value)
+
+    def get(self):
+        return self.value
+
+
+class SweetSpotApp:
     def __init__(self, root):
         self.root = root
-        self.root.title("AMD RDNA 4 Autonomous Sweet-Spot Studio — 1mV / 5MHz Funnel Edition")
-        self.root.geometry("980x720")
-        self.root.minsize(920, 660)
-        self.root.configure(bg=BG_MAIN)
-        apply_win11_dark_titlebar(self.root)
-
+        root.title("RDNA 4 Sweet-Spot Tuner")
+        root.geometry("1120x840")
+        root.minsize(1000, 800)
+        root.configure(bg=BG)
+        dark_titlebar(root)
         self.is_running = False
-        self.gpu_name = detect_radeon_gpu_name()
-        self.safety_mode_var = tk.StringVar(value="rock_solid")
-        self.build_ui()
+        self.tuner = None
+        self.preset = "rock_solid"
+        self.power_limit = 0
+        self.build()
 
-    def build_ui(self):
-        tk.Frame(self.root, bg=AMD_RED, height=3).pack(fill="x", side="top")
+    # ------------------------------------------------------------------ layout
+    def card(self, parent, title=None, **pack):
+        outer = tk.Frame(parent, bg=PANEL, highlightbackground=LINE, highlightthickness=1)
+        outer.pack(**pack)
+        if title:
+            tk.Label(outer, text=title, font=F_HEAD, fg=MUTED, bg=PANEL, anchor="w").pack(fill="x", padx=16, pady=(12, 4))
+        return outer
 
-        hdr = tk.Frame(self.root, bg=BG_MAIN, padx=22, pady=10)
-        hdr.pack(fill="x")
+    def build(self):
+        head = tk.Frame(self.root, bg=BG)
+        head.pack(fill="x", padx=22, pady=(18, 10))
+        tk.Label(head, text="RDNA 4 Sweet-Spot Tuner", font=F_TITLE, fg=TEXT, bg=BG).pack(side="left")
+        self.gpu_badge = tk.Label(head, text=detect_radeon_gpu_name(), font=F_BODY, fg=MUTED, bg=BG)
+        self.gpu_badge.pack(side="right", pady=(8, 0))
 
-        title_col = tk.Frame(hdr, bg=BG_MAIN)
-        title_col.pack(side="left", fill="x", expand=True)
+        body = tk.Frame(self.root, bg=BG)
+        body.pack(fill="both", expand=True, padx=22, pady=(0, 20))
+        left = tk.Frame(body, bg=BG, width=350)
+        left.pack(side="left", fill="y")
+        left.pack_propagate(False)
+        right = tk.Frame(body, bg=BG)
+        right.pack(side="left", fill="both", expand=True, padx=(16, 0))
 
-        tk.Label(
-            title_col,
-            text="RDNA 4 AUTONOMOUS SWEET-SPOT STUDIO",
-            font=("Segoe UI", 15, "bold"),
-            fg=TEXT_PRIMARY,
-            bg=BG_MAIN
-        ).pack(anchor="w")
+        # --- presets
+        pc = self.card(left, "Stability preset", fill="x")
+        self.preset_rows = {}
+        for key, name, hint in PRESETS:
+            row = tk.Frame(pc, bg=PANEL, cursor="hand2", highlightthickness=1, highlightbackground=PANEL)
+            row.pack(fill="x", padx=10, pady=3)
+            n = tk.Label(row, text=name, font=("Segoe UI", 11, "bold"), fg=TEXT, bg=PANEL, anchor="w")
+            n.pack(fill="x", padx=10, pady=(7, 0))
+            h = tk.Label(row, text=hint, font=F_SMALL, fg=MUTED, bg=PANEL, anchor="w", justify="left", wraplength=300)
+            h.pack(fill="x", padx=10, pady=(0, 7))
+            for w in (row, n, h):
+                w.bind("<Button-1>", lambda _e, k=key: self.select_preset(k))
+            self.preset_rows[key] = (row, n, h)
+        tk.Frame(pc, bg=PANEL, height=8).pack()
+        self.select_preset(self.preset)
 
-        tk.Label(
-            title_col,
-            text="Progressive Multi-Stage Funnel (15→5→2→1 mV & 50→25→10→5 MHz) • Zero-Poll ECC Detector • Cross-Load Burn-In",
-            font=("Segoe UI", 9),
-            fg=TEXT_MUTED,
-            bg=BG_MAIN
-        ).pack(anchor="w", pady=(2, 0))
+        # --- options
+        oc = self.card(left, "Options", fill="x", pady=(12, 0))
+        self.t_fast = self.option(oc, "Fast VRAM timing", "Off = driver default timing. Some cards crash in games with fast timing.", False)
+        self.t_fan = self.option(oc, "Log fan speed", "Adds fan RPM to the log and writes telemetry_log.csv.", False)
+        self.t_keepfan = self.option(oc, "Keep my fan curve", "Saves your Adrenalin fan curve and restores it after tuning and at logon.", True)
+        self.t_auto = self.option(oc, "Apply at Windows logon", "Re-applies the result at sign-in, with crash-reboot protection.", True)
+        pl = tk.Frame(oc, bg=PANEL)
+        pl.pack(fill="x", padx=16, pady=(8, 14))
+        tk.Label(pl, text="Power limit", font=F_BODY, fg=TEXT, bg=PANEL).pack(side="left")
+        self.pl_plus = self.small_btn(pl, "+", lambda: self.bump_power(1))
+        self.pl_plus.pack(side="right")
+        self.pl_label = tk.Label(pl, text="0 %", font=("Bahnschrift", 12, "bold"), fg=TEXT, bg=PANEL, width=6)
+        self.pl_label.pack(side="right")
+        self.pl_minus = self.small_btn(pl, "–", lambda: self.bump_power(-1))
+        self.pl_minus.pack(side="right")
 
-        badge_frame = tk.Frame(hdr, bg=BG_CARD, highlightbackground=AMD_RED, highlightthickness=1, padx=12, pady=6)
-        badge_frame.pack(side="right")
-        self.gpu_badge = tk.Label(
-            badge_frame,
-            text=f"GPU: {self.gpu_name}",
-            font=("Consolas", 10, "bold"),
-            fg=ACCENT_CYAN,
-            bg=BG_CARD
-        )
-        self.gpu_badge.pack()
+        # --- actions
+        self.start_btn = tk.Button(left, text="Start tuning", font=("Bahnschrift", 13, "bold"), fg="#FFFFFF", bg=RED,
+                                   activebackground=RED_HI, activeforeground="#FFFFFF", relief="flat", bd=0, cursor="hand2",
+                                   command=self.start_tuning)
+        self.start_btn.pack(fill="x", pady=(14, 8), ipady=11)
+        row = tk.Frame(left, bg=BG)
+        row.pack(fill="x")
+        self.flat_btn(row, "Reset to factory", self.reset_to_factory).pack(side="left", fill="x", expand=True, padx=(0, 4))
+        self.flat_btn(row, "Open log file", self.open_debug_log).pack(side="left", fill="x", expand=True, padx=(4, 0))
 
-        # 3-Column Equal-Width Stability Preset Bar (guarantees all 3 buttons are always visible!)
-        preset_outer = tk.Frame(self.root, bg=BG_MAIN, padx=22, pady=4)
-        preset_outer.pack(fill="x")
+        # --- live values
+        grid = tk.Frame(right, bg=BG)
+        grid.pack(fill="x")
+        self.metric = {}
+        for i, (key, label) in enumerate(TILES):
+            cell = tk.Frame(grid, bg=PANEL, highlightbackground=LINE, highlightthickness=1)
+            cell.grid(row=i // 4, column=i % 4, sticky="nsew", padx=(0 if i % 4 == 0 else 8, 0), pady=(0, 8))
+            grid.columnconfigure(i % 4, weight=1, uniform="t")
+            tk.Label(cell, text=label, font=F_SMALL, fg=MUTED, bg=PANEL, anchor="w").pack(fill="x", padx=12, pady=(9, 0))
+            var = tk.StringVar(value="–")
+            tk.Label(cell, textvariable=var, font=F_VALUE, fg=TEXT, bg=PANEL, anchor="w").pack(fill="x", padx=12, pady=(0, 9))
+            self.metric[key] = var
 
-        tk.Label(
-            preset_outer,
-            text="SELECT STABILITY PRESET (3 MODES):",
-            font=("Segoe UI", 8, "bold"),
-            fg=TEXT_MUTED,
-            bg=BG_MAIN
-        ).pack(anchor="w", pady=(0, 4))
+        # --- phases
+        ph = tk.Frame(right, bg=BG)
+        ph.pack(fill="x", pady=(4, 10))
+        self.phase_lbl = {}
+        for i, (key, label) in enumerate(PHASES):
+            l = tk.Label(ph, text=label, font=F_SMALL, fg=MUTED, bg=RAISED, pady=6)
+            l.grid(row=0, column=i, sticky="ew", padx=(0 if i == 0 else 6, 0))
+            ph.columnconfigure(i, weight=1, uniform="p")
+            self.phase_lbl[key] = l
 
-        preset_grid = tk.Frame(preset_outer, bg=BG_MAIN)
-        preset_grid.pack(fill="x")
-        for c in range(3):
-            preset_grid.grid_columnconfigure(c, weight=1, uniform="preset_cols")
+        # --- log
+        lc = tk.Frame(right, bg=TERM, highlightbackground=LINE, highlightthickness=1)
+        lc.pack(fill="both", expand=True)
+        sb = tk.Scrollbar(lc)
+        sb.pack(side="right", fill="y")
+        self.log_text = tk.Text(lc, bg=TERM, fg="#B9C0CC", font=F_MONO, relief="flat", bd=0, wrap="word",
+                                padx=12, pady=10, state="disabled", yscrollcommand=sb.set, insertbackground=TEXT)
+        self.log_text.pack(fill="both", expand=True)
+        sb.config(command=self.log_text.yview)
+        for tag, color in (("ok", MINT), ("err", RED_HI), ("warn", AMBER), ("tele", "#7FB6E6"), ("hdr", TEXT)):
+            self.log_text.tag_config(tag, foreground=color)
+        self.write_log("Close games and other AI programs, pick a preset and press Start tuning.")
+        self.write_log("The screen may go black for a moment while the tuner looks for the limit - that is expected.")
 
-        presets = [
-            ("rock_solid", "🛡️ 1. Rock-Solid Gaming (+12mV / -20MHz Guard)"),
-            ("balanced", "⚖️ 2. Balanced Sweet-Spot (+8mV / -10MHz Guard)"),
-            ("aggressive", "🔥 3. Max Silicon Limit (+4mV / -5MHz Guard)")
-        ]
-        for idx, (val, text) in enumerate(presets):
-            cell = tk.Frame(preset_grid, bg=BG_CARD, highlightbackground=BORDER_CLR, highlightthickness=1)
-            cell.grid(row=0, column=idx, sticky="ew", padx=(0 if idx == 0 else 6, 0))
-            rb = tk.Radiobutton(
-                cell,
-                text=text,
-                variable=self.safety_mode_var,
-                value=val,
-                font=("Segoe UI", 9, "bold"),
-                fg=TEXT_PRIMARY,
-                bg=BG_CARD,
-                selectcolor=BG_MAIN,
-                activebackground=BG_CARD,
-                activeforeground=ACCENT_CYAN,
-                indicatoron=1,
-                padx=8,
-                pady=6,
-                anchor="w"
-            )
-            rb.pack(fill="x", expand=True)
+    def option(self, parent, title, hint, value):
+        row = tk.Frame(parent, bg=PANEL)
+        row.pack(fill="x", padx=16, pady=5)
+        t = Toggle(row, value)
+        t.pack(side="right", padx=(8, 0))
+        tk.Label(row, text=title, font=F_BODY, fg=TEXT, bg=PANEL, anchor="w").pack(fill="x")
+        tk.Label(row, text=hint, font=F_SMALL, fg=MUTED, bg=PANEL, anchor="w", justify="left", wraplength=250).pack(fill="x")
+        return t
 
-        # Phase Stepper Indicator Bar
-        phase_bar = tk.Frame(self.root, bg=BG_MAIN, padx=22, pady=6)
-        phase_bar.pack(fill="x")
-        self.phase_labels = {}
-        phases = [
-            ("baseline", "01  STOCK BASELINE"),
-            ("undervolt", "02  FUNNEL CORE UV (15→1mV)"),
-            ("vram", "03  FUNNEL GDDR6 (50→5MHz)"),
-            ("completed", "04  BURN-IN VERIFIED")
-        ]
-        for idx, (key, title) in enumerate(phases):
-            lbl = tk.Label(
-                phase_bar,
-                text=title,
-                font=("Segoe UI", 9, "bold"),
-                fg=TEXT_MUTED,
-                bg=BG_CARD,
-                padx=10,
-                pady=6,
-                highlightbackground=BORDER_CLR,
-                highlightthickness=1
-            )
-            lbl.pack(side="left", fill="x", expand=True, padx=(0 if idx == 0 else 6, 0))
-            self.phase_labels[key] = lbl
+    def small_btn(self, parent, text, cmd):
+        return tk.Button(parent, text=text, font=("Segoe UI", 11, "bold"), fg=TEXT, bg=RAISED, activebackground=LINE,
+                         activeforeground=TEXT, relief="flat", bd=0, width=3, cursor="hand2", command=cmd)
 
-        # 6 Telemetry Metric Cards
-        cards_frame = tk.Frame(self.root, bg=BG_MAIN, padx=22, pady=6)
-        cards_frame.pack(fill="x")
+    def flat_btn(self, parent, text, cmd):
+        return tk.Button(parent, text=text, font=F_BODY, fg=TEXT, bg=RAISED, activebackground=LINE, activeforeground=TEXT,
+                         relief="flat", bd=0, cursor="hand2", pady=8, command=cmd)
 
-        self.metric_vars = {}
-        card_specs = [
-            ("gfx_mhz", "CORE CLOCK", "-- MHz", ACCENT_CYAN),
-            ("vram_mhz", "GDDR6 CLOCK", "-- MHz", ACCENT_CYAN),
-            ("hotspot_c", "HOTSPOT TEMP", "-- °C", ACCENT_WARN),
-            ("power_w", "BOARD POWER", "-- W", TEXT_PRIMARY),
-            ("gflops", "THROUGHPUT", "-- GF/GBps", ACCENT_GREEN),
-            ("eff", "EFFICIENCY", "-- GF/W", ACCENT_GREEN),
-        ]
+    # ------------------------------------------------------------------ interaction
+    def select_preset(self, key):
+        if self.is_running:
+            return
+        self.preset = key
+        for k, (row, n, h) in self.preset_rows.items():
+            on = k == key
+            bg = RAISED if on else PANEL
+            row.config(bg=bg, highlightbackground=RED if on else PANEL)
+            n.config(bg=bg)
+            h.config(bg=bg)
 
-        for idx, (key, title, default_val, color) in enumerate(card_specs):
-            card = tk.Frame(
-                cards_frame,
-                bg=BG_CARD,
-                highlightbackground=BORDER_CLR,
-                highlightthickness=1,
-                padx=10,
-                pady=8
-            )
-            card.pack(side="left", fill="both", expand=True, padx=(0 if idx == 0 else 6, 0))
+    def bump_power(self, step):
+        if self.is_running:
+            return
+        self.power_limit = max(-10, min(10, self.power_limit + step))
+        self.pl_label.config(text=f"{self.power_limit:+d} %" if self.power_limit else "0 %")
 
-            tk.Label(card, text=title, font=("Segoe UI", 8, "bold"), fg=TEXT_MUTED, bg=BG_CARD).pack(anchor="w")
-            val_var = tk.StringVar(value=default_val)
-            self.metric_vars[key] = val_var
-            tk.Label(card, textvariable=val_var, font=("Consolas", 13, "bold"), fg=color, bg=BG_CARD).pack(anchor="w", pady=(3, 0))
-
-        # Terminal Output Console
-        term_outer = tk.Frame(self.root, bg=BG_MAIN, padx=22, pady=4)
-        term_outer.pack(fill="both", expand=True)
-
-        term_box = tk.Frame(term_outer, bg=BG_TERM, highlightbackground=BORDER_CLR, highlightthickness=1)
-        term_box.pack(fill="both", expand=True)
-
-        scrollbar = tk.Scrollbar(term_box, bg=BG_CARD)
-        scrollbar.pack(side="right", fill="y")
-
-        self.log_text = tk.Text(
-            term_box,
-            bg=BG_TERM,
-            fg=TEXT_PRIMARY,
-            font=("Consolas", 9),
-            bd=0,
-            padx=12,
-            pady=10,
-            yscrollcommand=scrollbar.set,
-            state="disabled"
-        )
-        self.log_text.pack(side="left", fill="both", expand=True)
-        scrollbar.config(command=self.log_text.yview)
-
-        self.log_text.tag_config("ok", foreground=ACCENT_GREEN)
-        self.log_text.tag_config("warn", foreground=ACCENT_WARN)
-        self.log_text.tag_config("err", foreground=AMD_RED)
-        self.log_text.tag_config("tele", foreground=ACCENT_CYAN)
-        self.log_text.tag_config("hdr", foreground="#FFFFFF", font=("Consolas", 9, "bold"))
-
-        # Bottom Control Bar
-        ctrl = tk.Frame(self.root, bg=BG_MAIN, padx=22, pady=12)
-        ctrl.pack(fill="x", side="bottom")
-
-        self.start_btn = tk.Button(
-            ctrl,
-            text="▶  START AUTONOMOUS SWEET-SPOT TUNING",
-            font=("Segoe UI", 11, "bold"),
-            bg=AMD_RED,
-            fg="#FFFFFF",
-            activebackground=AMD_RED_HOVER,
-            activeforeground="#FFFFFF",
-            bd=0,
-            padx=22,
-            pady=10,
-            cursor="hand2",
-            command=self.start_tuning
-        )
-        self.start_btn.pack(side="left", fill="x", expand=True)
-
-        self.reset_btn = tk.Button(
-            ctrl,
-            text="↺  FACTORY RESET",
-            font=("Segoe UI", 9, "bold"),
-            bg=BG_CARD,
-            fg=TEXT_PRIMARY,
-            activebackground=BORDER_CLR,
-            activeforeground="#FFFFFF",
-            bd=0,
-            padx=14,
-            pady=11,
-            cursor="hand2",
-            command=self.reset_to_factory
-        )
-        self.reset_btn.pack(side="left", padx=(10, 0))
-
-        self.log_btn = tk.Button(
-            ctrl,
-            text="📄  OPEN DEBUG LOG",
-            font=("Segoe UI", 9, "bold"),
-            bg=BG_CARD,
-            fg=ACCENT_CYAN,
-            activebackground=BORDER_CLR,
-            activeforeground="#FFFFFF",
-            bd=0,
-            padx=14,
-            pady=11,
-            cursor="hand2",
-            command=self.open_debug_log
-        )
-        self.log_btn.pack(side="left", padx=(10, 0))
-
-        self.append_log("Ready. Choose one of the 3 Stability Presets above and click START.")
-
-    def highlight_phase(self, active_phase):
-        for key, lbl in self.phase_labels.items():
-            if key == active_phase:
-                lbl.config(fg="#FFFFFF", bg=AMD_RED, highlightbackground=AMD_RED)
+    def set_phase(self, active):
+        keys = [k for k, _ in PHASES]
+        idx = keys.index(active) if active in keys else -1
+        for i, k in enumerate(keys):
+            lbl = self.phase_lbl[k]
+            if i < idx or active == "completed":
+                lbl.config(bg=RAISED, fg=MINT)
+            elif i == idx:
+                lbl.config(bg=RED, fg="#FFFFFF")
             else:
-                lbl.config(fg=TEXT_MUTED, bg=BG_CARD, highlightbackground=BORDER_CLR)
+                lbl.config(bg=RAISED, fg=MUTED)
 
     def on_telemetry(self, data):
         def _update():
-            if "gpu_name" in data and data["gpu_name"]:
-                self.gpu_badge.config(text=f"GPU: {data['gpu_name']}")
+            m = self.metric
+            if data.get("gpu_name"):
+                self.gpu_badge.config(text=data["gpu_name"])
             if "phase" in data:
-                self.highlight_phase(data["phase"])
-            if "gfx_mhz" in data and data["gfx_mhz"]:
-                self.metric_vars["gfx_mhz"].set(f"{data['gfx_mhz']} MHz")
-            if "vram_mhz" in data and data["vram_mhz"]:
-                self.metric_vars["vram_mhz"].set(f"{data['vram_mhz']} MHz")
-            if "hotspot_c" in data and data["hotspot_c"] is not None:
-                self.metric_vars["hotspot_c"].set(f"{int(data['hotspot_c'])} °C")
-            if "power_w" in data and data["power_w"] is not None:
-                self.metric_vars["power_w"].set(f"{int(data['power_w'])} W")
-            if "gflops" in data and data["gflops"]:
-                self.metric_vars["gflops"].set(f"{data['gflops']}")
-            if "eff" in data and data["eff"]:
-                self.metric_vars["eff"].set(f"{data['eff']} GF/W")
+                self.set_phase(data["phase"])
+            if data.get("uv_mv") is not None and "uv_mv" in data:
+                m["uv_mv"].set(f"{int(data['uv_mv'])} mV")
+            if data.get("gfx_mhz"):
+                m["gfx_mhz"].set(f"{data['gfx_mhz']} MHz")
+            if data.get("vram_mhz"):
+                m["vram_mhz"].set(f"{data['vram_mhz']} MHz")
+            if data.get("hotspot_c") is not None and "hotspot_c" in data:
+                m["hotspot_c"].set(f"{int(data['hotspot_c'])} °C")
+            if data.get("power_w") is not None and "power_w" in data:
+                m["power_w"].set(f"{int(data['power_w'])} W")
+            if data.get("gflops"):
+                m["gflops"].set(f"{data['gflops']}")
+            if data.get("eff"):
+                m["eff"].set(f"{data['eff']} GF/W")
+            fan = getattr(self.tuner, "last_fan", 0) if self.tuner else 0
+            if fan:
+                m["fan_rpm"].set(f"{fan} RPM")
         self.root.after(0, _update)
 
-    def append_log(self, line):
-        def _write():
-            self.log_text.config(state="normal")
-            tag = None
-            if "[OK]" in line or "SUCCESS!" in line:
-                tag = "ok"
-            elif "[ERROR]" in line or "[FATAL" in line:
-                tag = "err"
-            elif "[!]" in line or "[ECC" in line:
-                tag = "warn"
-            elif "->" in line or "[OpenGL" in line:
-                tag = "tele"
-            elif "===" in line:
-                tag = "hdr"
+    def write_log(self, line):
+        self.log_text.config(state="normal")
+        tag = None
+        if "[OK]" in line or "SUCCESS" in line:
+            tag = "ok"
+        elif "[ERROR]" in line or "[FATAL" in line or "FAILED" in line:
+            tag = "err"
+        elif "[!]" in line or "[ECC" in line:
+            tag = "warn"
+        elif "->" in line or "[OpenGL" in line:
+            tag = "tele"
+        elif "===" in line:
+            tag = "hdr"
+        self.log_text.insert("end", line + "\n", tag or ())
+        self.log_text.see("end")
+        self.log_text.config(state="disabled")
 
-            if tag:
-                self.log_text.insert("end", line + "\n", tag)
-            else:
-                self.log_text.insert("end", line + "\n")
-            self.log_text.see("end")
-            self.log_text.config(state="disabled")
-        self.root.after(0, _write)
+    def append_log(self, line):
+        self.root.after(0, lambda: self.write_log(line))
+
+    def lock(self, running):
+        self.is_running = running
+        for t in (self.t_fast, self.t_fan, self.t_keepfan, self.t_auto):
+            t.enabled = not running
 
     def start_tuning(self):
         if self.is_running:
             return
-        self.is_running = True
-        chosen_mode = self.safety_mode_var.get()
-        self.start_btn.config(state="disabled", text="⏳  PROGRESSIVE FUNNEL TUNING IN PROGRESS...", bg="#374151")
+        self.lock(True)
+        self.start_btn.config(state="disabled", text="Tuning in progress …", bg=RAISED)
         self.log_text.config(state="normal")
         self.log_text.delete("1.0", "end")
         self.log_text.config(state="disabled")
+        opts = dict(safety_mode=self.preset, fast_timing=self.t_fast.get(), power_limit=self.power_limit,
+                    log_fan=self.t_fan.get(), autostart=self.t_auto.get(), keep_fan=self.t_keepfan.get())
 
-        def _worker():
-            tuner = RDNA4AutoTuner(
-                log_callback=self.append_log,
-                telemetry_callback=self.on_telemetry,
-                safety_mode=chosen_mode
-            )
-            ok = tuner.run()
-            def _finish():
-                self.is_running = False
+        def worker():
+            self.tuner = RDNA4AutoTuner(log_callback=self.append_log, telemetry_callback=self.on_telemetry, **opts)
+            ok = self.tuner.run()
+
+            def finish():
+                self.lock(False)
                 if ok:
-                    self.start_btn.config(state="normal", text="✔  FUNNEL SWEET-SPOT VERIFIED & APPLIED (CLICK TO RE-RUN)", bg=ACCENT_GREEN, fg="#000000")
+                    self.set_phase("completed")
+                    self.start_btn.config(state="normal", text="Sweet spot applied – run again", bg=MINT, fg="#0B1A14",
+                                          activebackground=MINT)
                 else:
-                    self.start_btn.config(state="normal", text="▶  RETRY AUTONOMOUS SWEET-SPOT TUNING", bg=AMD_RED, fg="#FFFFFF")
-            self.root.after(0, _finish)
+                    self.start_btn.config(state="normal", text="Try again", bg=RED, fg="#FFFFFF", activebackground=RED_HI)
+            self.root.after(0, finish)
 
-        threading.Thread(target=_worker, daemon=True).start()
+        threading.Thread(target=worker, daemon=True).start()
 
     def reset_to_factory(self):
         if self.is_running:
             return
         try:
             subprocess.run([BRIDGE_EXE, "--reset"], capture_output=True, timeout=8)
-            subprocess.run('schtasks /Delete /TN "RDNA4_SweetSpot_AutoApply" /F', shell=True, capture_output=True)
-            self.append_log("[OK] GPU reset to factory defaults and Windows logon task removed.")
+            for task in ("RDNA4_SweetSpot_AutoApply", "RX9070XT_SweetSpot_AutoApply"):
+                subprocess.run(f'schtasks /Delete /TN "{task}" /F', shell=True, capture_output=True)
+            self.write_log("[OK] GPU reset to factory values. Logon tasks removed.")
         except Exception as e:
-            self.append_log(f"[ERROR] Factory reset failed: {e}")
+            self.write_log(f"[ERROR] Reset failed: {e}")
 
     def open_debug_log(self):
         if os.path.exists(LOG_FILE):
             subprocess.Popen(["notepad.exe", LOG_FILE])
         else:
-            messagebox.showinfo("Debug Log", "No tuner_debug.log file found yet. Start a tuning pass first.")
+            messagebox.showinfo("Log file", "No tuner_debug.log yet. Start a tuning run first.")
 
 
 if __name__ == "__main__":
     root = tk.Tk()
-    app = SweetSpotDashboardApp(root)
+    SweetSpotApp(root)
     root.mainloop()

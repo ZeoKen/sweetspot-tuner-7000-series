@@ -1,121 +1,120 @@
-# 🚀 AMD RDNA 4 Autonomous Sweet-Spot Studio (RX 9070 XT / RX 9060 XT)
+# RDNA 4 Sweet-Spot Tuner (RX 9070 XT / RX 9070 / RX 9060 XT)
 
-**Zero-Dependency Autonomous Undervolting, GDDR6 ECC Bandwidth Profiler & Cross-Load Torture Suite for AMD RDNA 4 GPUs (Windows & Linux)**
+Finds an undervolt and a GDDR6 clock for AMD RDNA 4 cards automatically, then proves the result against a real AI
+workload before applying it. Windows (ADLX) and Linux (amdgpu sysfs).
 
-[![Platform](https://img.shields.io/badge/Platform-Windows%2011%20%7C%20Linux-00E5FF?style=for-the-badge)](#)
-[![Architecture](https://img.shields.io/badge/GPU-AMD%20RDNA%204%20(GFX12)-ED1C24?style=for-the-badge)](#)
-[![License](https://img.shields.io/badge/License-MIT-00E676?style=for-the-badge)](#)
+> **v2 – what changed.** Earlier versions validated each step with a few seconds of synthetic load. Community
+> testing showed those results could crash in games and under AI load. v2 keeps the fast search but adds a long
+> AI hardening phase, larger preset reserves, default VRAM timing and several fixes listed below.
 
----
+## What it does
 
-## 💡 Why This Tool Exists
+1. **Baseline** – resets the card to factory values and measures compute throughput and memory bandwidth.
+2. **Undervolt search** – lowers the voltage offset in 15 → 5 → 2 → 1 mV steps. Every step runs sustained load,
+   load chopping and partial-load boost, with bit-exact result checks.
+3. **GDDR6 search** – raises the memory clock in 50 → 25 → 10 → 5 MHz steps and stops where bandwidth stops scaling
+   (the point where error correction starts eating the gain).
+4. **Hardening soak** – the candidate must survive a long soak before anything is applied. With no extra software
+   this is the **built-in soak** (core + VRAM cross-load, load chopping and partial-load boost, alternating for the
+   full soak time, zero dependencies). If a Python with ROCm PyTorch is found, the tuner uses a real AI workload
+   instead (`ai_stress.py`):
+   * about 70 % of free VRAM filled with test patterns that are re-verified bit by bit
+   * FP16 matrix and attention chains, as in diffusion and language models
+   * load steps between idle and full load, a partial-load phase, and RAM ↔ VRAM transfers
+   * the Windows event log / kernel log is checked for driver resets after every round
 
-Manual GPU tuning in AMD Adrenalin or sysfs has two classic pitfalls on **RDNA 4 (RX 9070 XT / RX 9070 / RX 9060 XT)**:
-1. **Silent GDDR6 ECC Bandwidth Regression:** Pushing GDDR6 memory clocks too high rarely crashes the card immediately. Instead, hardware error-correction (**ECC**) silently activates in the background—consuming memory cycles for retransmissions and making your card **slower** at 2830 MHz than at 2770 MHz.
-2. **Partial-Load Boost Transients (3.4+ GHz):** A heavy 100% all-core benchmark hits the board power limit around ~2800 MHz, letting overly aggressive undervolts (-120 mV) pass—only for your game to crash hours later during a light scene or loading screen when a few Compute Units boost to **3425+ MHz**.
+   If a round fails, voltage is given back (+6 mV per round; VRAM clock −15 MHz from the second failure or on
+   memory faults) until one complete soak passes. Then the preset reserve is added.
+5. **Apply** – writes the values to the driver and, if enabled, re-applies them at logon / boot.
 
-**RDNA 4 Autonomous Sweet-Spot Studio** solves both problems automatically in **~3 minutes**.
+## Presets
 
----
+| Preset | Reserve on raw limit | Deepest offset tried | AI soak per round | Extra reserve after pass |
+|---|---|---|---|---|
+| Rock-Solid (games + AI) | +24 mV | −90 mV | 300 s | +4 mV |
+| Balanced (AI-verified) | +14 mV | −100 mV | 180 s | +3 mV |
+| Max Silicon Limit (benchmark) | +6 mV | −112 mV | 90 s | 0 mV |
 
-## ✨ Key Features & Architecture
+A passed soak makes long-run stability likely, not certain. If a game still crashes, re-run with Rock-Solid or
+add 10–15 mV by hand.
 
-* 🔬 **512 MB Coalesced GDDR6 Streamer & Zero-Poll ECC Detector:**
-  Allocates a **512 MB** dual-buffer footprint (**8x larger** than RDNA 4's 64 MB Infinity Cache) and streams 7.68 GB per trial timed via hardware GL_TIME_ELAPSED nanosecond queries (with PCIe telemetry polling paused during timing to achieve < 0.5 GB/s measurement spread). Detects the exact **Inflection Knee** and **Trial Spread Anomaly** where GDDR6 ECC retries begin.
-* 🎯 **Progressive Multi-Stage Funnel Search (1 mV & 5 MHz Precision):**
-  * **Core Undervolt Funnel:** Sweeps in fast -15 mV steps up to -60 mV, switches to -5 mV steps, and upon hitting instability or clock-stretching, narrows the funnel down to **-2 mV and -1 mV precision**.
-  * **GDDR6 Frequency Funnel:** Sweeps in +50 MHz steps up to 2650 MHz, then +25 MHz steps, and narrows down to **+10 MHz and +5 MHz precision** right at the ECC boundary.
-* ⚡ **3-Stage Core Torture & DFLL Clock-Stretching Guard:**
-  Each undervolt step must survive **Sustained Full-Wave32 Matrix Load**, **Multi-Frequency Vdroop Chopping** (3 ms / 7 ms / 14 ms transients), and **Partial-Wave High-Boost Sniping** (forcing 3.42+ GHz peak boost clocks) while monitoring for RDNA 4 adaptive clock-stretching.
-* 🔥 **Phase 3 Combined Cross-Load Burn-In & Hot-VRAM ECC Guard:**
-  Runs simultaneous Core Matrix + 512 MB GDDR6 streaming torture to heat-soak the silicon, followed by a differential **Hot-VRAM ECC verification** that automatically steps down memory clocks if thermal drift occurs under full gaming heat.
-* 🛡️ **3 Stability Presets Built-In:**
-  * **🛡️ 1. Rock-Solid Gaming (Recommended):** +12 mV Core / -25 MHz VRAM guard for 99.9% stability across heavy Unreal Engine 5 & Path-Tracing titles.
-  * **⚖️ 2. Balanced Sweet-Spot:** +8 mV Core / -15 MHz VRAM guard (typical RX 9070 XT result: **-97 mV | 2770 MHz | +53 GB/s bandwidth | +92 MHz sustained clock**).
-  * **🔥 3. Max Silicon Limit:** +4 mV Core / -10 MHz VRAM guard for benchmarking.
+## Options
 
----
+* **Fast VRAM timing** (toggle, default off) – Adrenalin's "Fast Timing". It is a real driver setting, but several
+  cards crash in games with it even at stock clocks, so the tuner now uses default timing unless you switch it on.
+* **Power limit** (−10 … +10 %) – applied *before* tuning, so every test runs at that limit. Do not change it
+  afterwards while a game is running. Requires the v2 bridge (`rdna4_adlx_bridge.exe` rebuilt from this repo).
+* **Log fan speed** (toggle) – appends fan RPM to result lines in the log window and `tuner_debug.log`, and writes
+  one row per second to `telemetry_log.csv`. Requires the v2 bridge.
+* **Keep my fan curve** (toggle, default on) – the tuner resets the card to factory values while it works, which
+  also wipes a custom fan curve. With this on, your Adrenalin fan curve and Zero-RPM setting are read first,
+  restored at the end and re-applied by the logon task. Requires the v2 bridge.
+* **Apply at Windows logon** (toggle, default on) – scheduled task with crash-reboot protection: if the previous
+  boot did not survive 15 s with the profile, the task resets to factory values instead.
 
-## 🖥️ Windows Quick Start (Portable Zero-Dependency .exe)
-
-No Python, no SDKs, and no external benchmarks required.
-
-1. Download the repository.
-2. Keep **RX9070XT_SweetSpot_Tuner.exe** and **rdna4_adlx_bridge.exe** in the same directory.
-3. **Right-click RX9070XT_SweetSpot_Tuner.exe -> Run as Administrator**.
-4. Select your **Stability Preset** (Rock-Solid Gaming, Balanced Sweet-Spot, or Max Silicon Limit) and click **START AUTONOMOUS SWEET-SPOT TUNING**.
-
-### What happens after completion on Windows?
-* Automatically applies the verified voltage offset and Fast-Timing VRAM frequency directly to the AMD Adrenalin driver via native C++ ADLX.
-* Registers a **Canary Boot-Loop Protected** Windows Logon Scheduled Task (RDNA4_SweetSpot_AutoApply) that re-applies your profile at login—and automatically resets to factory defaults if an unexpected reboot occurs within 15 seconds.
-* Exports RDNA4_SweetSpot_Adrenalin.xml and opens Adrenalin_Manuelle_Werte.txt with your before/after GFLOPS, GB/s, Wattage, and Efficiency telemetry.
-
----
-
-## 🐧 Linux Quick Start (Native amdgpu sysfs + Headless EGL Compute)
-
-Supports Ubuntu / Fedora / Arch / CachyOS / Bazzite on Linux Kernel 6.12+ with amdgpu OverDrive enabled.
-
-### 1. Enable amdgpu OverDrive (ppfeaturemask)
-Ensure the kernel parameter amdgpu.ppfeaturemask=0xffffffff is enabled so /sys/class/drm/card*/device/pp_od_clk_voltage is writable:
-```
-bash
-# Check if OverDrive interface is active:
-ls -l /sys/class/drm/card*/device/pp_od_clk_voltage
-```
-*(If missing, add amdgpu.ppfeaturemask=0xffffffff to GRUB_CMDLINE_LINUX_DEFAULT in /etc/default/grub, run sudo update-grub, and reboot).*
-
-### 2. Run the Autonomous Linux Tuner
-```
-bash
-git clone https://github.com/SpawnItems/rx9070xt-sweetspot-tuner.git
-cd rx9070xt-sweetspot-tuner
-
-# Run with default Rock-Solid Gaming preset:
-sudo python3 autotuner_linux.py --preset rock_solid
-
-# Or run with Balanced Sweet-Spot preset:
-sudo python3 autotuner_linux.py --preset balanced
-```
-
-### What happens after completion on Linux?
-* Automatically writes the verified voltage offset (vo) and VRAM clock (m 1) to pp_od_clk_voltage.
-* Creates and enables a persistent **systemd service** (/etc/systemd/system/rdna4-sweetspot.service) so your Sweet-Spot survives reboots automatically.
-* Saves full telemetry to RDNA4_Linux_SweetSpot_Summary.txt and tuner_debug_linux.log.
-
----
-
-## 📊 Real-World Telemetry Example (AMD Radeon RX 9070 XT)
+## Windows
 
 ```
-text
-========================================================================
- SUCCESS! Progressive-Funnel & Hot-VRAM Verified Sweet-Spot applied:
-   * Safety Preset  : Balanced Sweet-Spot
-   * Voltage Offset : -97 mV (1mV Funnel + Cross-Load Verified)
-   * VRAM Clock     : 2770 MHz (5MHz Funnel + Hot-Burn-In ECC Verified)
-   * Real Telemetry : VRAM BW: 599.01 -> 652.29 GB/s (Hot-ECC-Free)
-                      Compute: 8251.8 -> 8504.8 GFLOPS
-                      Clock  : 3286 -> 3378 MHz Sustained (3431 MHz Peak)
-                      Power  : 267 -> 268 W
-========================================================================
+Start_Tuner.bat          run from source with administrator rights (needs Python 3.10+)
+Build_Windows.bat        build rdna4_adlx_bridge.exe (needs MSVC + ADLX SDK in .\ADLX) and RX9070XT_SweetSpot_Tuner.exe
 ```
 
----
+Keep `RX9070XT_SweetSpot_Tuner.exe`, `rdna4_adlx_bridge.exe` and `ai_stress.py` in one folder and run the exe as
+administrator. Close games and other AI programs first.
 
-## 🛠️ Building from Source (Optional)
+**No dependencies:** the exe and the bridge are all you need. The optional AI soak needs `ai_stress.py` next to the exe and a Python with ROCm PyTorch. The tuner looks at `..\06_ComfyUI_Studio\venv_rocm\Scripts\python.exe`
+and at the `RDNA4_AI_PYTHON` environment variable, e.g.
 
-If you want to modify the Python/C++ sources and recompile the standalone binaries on Windows:
 ```
-powershell
-# 1. Compile the native C++ ADLX hardware bridge
-g++ -O2 -static -static-libgcc -static-libstdc++ -I ".\ADLX" rdna4_adlx_bridge.cpp ".\ADLX\SDK\ADLXHelper\Windows\Cpp\ADLXHelper.cpp" ".\ADLX\SDK\Platform\Windows\WinAPIs.cpp" -o rdna4_adlx_bridge.exe
-
-# 2. Package the standalone Windows GUI executable
-pyinstaller --onefile --noconsole --name "RX9070XT_SweetSpot_Tuner" app_ui.py
+set RDNA4_AI_PYTHON=C:\ComfyUI\venv\Scripts\python.exe
 ```
 
----
+This is optional. Without it the tuner runs the built-in soak for the same duration; the log states which of the
+two verified the result.
 
-## 🤝 Contributing & Feedback
-Found an edge case on your specific RX 9070 XT / 9070 / 9060 XT board model? Open an Issue or share your tuner_debug.log telemetry!
+## Linux
+
+Requires kernel 6.12+ with amdgpu OverDrive enabled (`amdgpu.ppfeaturemask=0xffffffff`).
+
+```bash
+sudo python3 autotuner_linux.py --preset rock_solid \
+     --ai-python ~/ComfyUI/venv/bin/python   # Python with ROCm PyTorch for the AI soak
+     # optional: --power-limit -5  --log-fan  --no-persist
+```
+
+Values are written to `pp_od_clk_voltage` (and `power1_cap` for the power limit) and persisted with the systemd
+service `rdna4-sweetspot.service` unless `--no-persist` is given. `linux_sysfs_bridge.py` can also be used on its
+own: `--status`, `--set-uv`, `--set-vram`, `--set-power`, `--reset`.
+
+**Status:** the Linux path was rewritten for v2 (the previous release imported a bridge class that did not exist)
+and has not been run on hardware yet. Please report results.
+
+## Fixes in v2
+
+* **False "Thermal cutoff (94 °C) reached" at start** – a single bogus sensor sample aborted the run. The limit
+  now has to be exceeded on four consecutive samples.
+* **Results not stable in games / AI** – larger reserves, AI hardening phase, partial-load test.
+* **Fast timing instability** – default timing unless enabled.
+* **Stale auto-apply task** – both task names (`RDNA4_SweetSpot_AutoApply`, `RX9070XT_SweetSpot_AutoApply`) are
+  removed before tuning and by *Reset to factory*, so a crash-reboot during tuning boots with factory values.
+* **Linux** – working sysfs bridge class, fan and power-cap support.
+
+## Example (RX 9070 XT, Balanced, v2 pre-release reserves)
+
+```
+Phase 3 pre-check (stock settings, 25 s AI load): PASS – 14 cycles | 11.2 GB VRAM held | 14.3 GB re-verified
+Phase 3 round 1: -97 mV | 2815 MHz -> 30s cross-load burn-in + 180s AI soak
+[OK] Round 1 passed (137 cycles | 11.2 GB VRAM held | 137.6 GB re-verified | 181.2 s)
+VRAM BW: 609.17 -> 674.48 GB/s | Compute: 8260.3 -> 8415.4 GFLOPS | Efficiency: 31.05 -> 36.27 GF/W (+16.8%) | Power: 266 -> 232 W
+```
+
+## Safety
+
+Undervolting and memory overclocking can crash the driver or the system and are done at your own risk. The search
+deliberately walks until something fails; a black screen for a moment is expected. *Reset to factory* (or
+`--reset`) restores driver defaults. Files written: `tuner_debug.log`, `tuner_state.json`, `telemetry_log.csv`,
+`RDNA4_SweetSpot_Adrenalin.xml`, `Adrenalin_Manuelle_Werte.txt`, `apply_sweetspot.bat`.
+
+## License
+
+MIT

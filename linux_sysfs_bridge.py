@@ -1,10 +1,15 @@
 #!/usr/bin/env python3
+"""RDNA 4 Linux bridge: amdgpu OverDrive (pp_od_clk_voltage) + hwmon telemetry.
+
+Used as a module by autotuner_linux.py (class RDNA4LinuxSysfsBridge) and as a CLI by the systemd service:
+    linux_sysfs_bridge.py --status | --set-uv <mV> | --set-vram <MHz> <flag> | --set-power <percent> | --reset"""
+import argparse
+import glob
+import json
 import os
 import re
 import sys
-import glob
-import json
-import argparse
+
 
 def find_amd_gpu():
     for card in sorted(glob.glob("/sys/class/drm/card[0-9]*/device")):
@@ -16,9 +21,11 @@ def find_amd_gpu():
                         return card
     return None
 
+
 def get_hwmon_path(device_path):
     hwmons = glob.glob(os.path.join(device_path, "hwmon", "hwmon*"))
     return hwmons[0] if hwmons else None
+
 
 def read_int(path, scale=1):
     try:
@@ -26,6 +33,7 @@ def read_int(path, scale=1):
             return int(f.read().strip()) // scale
     except Exception:
         return 0
+
 
 def get_od_ranges(device_path):
     od_file = os.path.join(device_path, "pp_od_clk_voltage")
@@ -45,86 +53,146 @@ def get_od_ranges(device_path):
         pass
     return ranges
 
-def get_status(device_path):
-    hwmon = get_hwmon_path(device_path)
-    if not hwmon:
-        print(json.dumps({"error": "No hwmon interface found"}))
-        sys.exit(1)
 
-    hotspot = read_int(os.path.join(hwmon, "temp2_input"), 1000)
-    if hotspot == 0:
-        hotspot = read_int(os.path.join(hwmon, "temp1_input"), 1000)
+class RDNA4LinuxSysfsBridge:
+    """All methods return a dict; failures are reported as {"error": "..."} instead of raising."""
 
-    gpu_mhz = read_int(os.path.join(hwmon, "freq1_input"), 1000000)
-    vram_mhz = read_int(os.path.join(hwmon, "freq2_input"), 1000000)
-    power_w = read_int(os.path.join(hwmon, "power1_average"), 1000000)
-    if power_w == 0:
-        power_w = read_int(os.path.join(hwmon, "power1_input"), 1000000)
+    def __init__(self):
+        self.device = find_amd_gpu()
+        self.hwmon = get_hwmon_path(self.device) if self.device else None
 
-    ranges = get_od_ranges(device_path)
+    def _check(self, need_root=False):
+        if not self.device:
+            return {"error": "No AMD GPU with enabled OverDrive found. Set amdgpu.ppfeaturemask=0xffffffff and reboot."}
+        if need_root and os.geteuid() != 0:
+            return {"error": "Root privileges (sudo) required to write to sysfs"}
+        return None
 
-    print(json.dumps({
-        "status": "ok",
-        "hotspot_c": hotspot,
-        "gpu_mhz": gpu_mhz,
-        "vram_mhz": vram_mhz,
-        "power_w": power_w,
-        "limits": ranges
-    }))
+    def gpu_name(self):
+        try:
+            out = os.popen("lspci -d 1002: 2>/dev/null | grep -iE 'vga|display' | head -1").read().strip()
+            m = re.search(r"\[(Radeon[^\]]+)\]", out)
+            return ("AMD " + m.group(1)) if m else "AMD Radeon RDNA 4 GPU"
+        except Exception:
+            return "AMD Radeon RDNA 4 GPU"
 
-def write_od(device_path, commands):
-    od_file = os.path.join(device_path, "pp_od_clk_voltage")
-    if os.geteuid() != 0:
-        print(json.dumps({"error": "Root privileges (sudo) required to write to sysfs pp_od_clk_voltage"}))
-        sys.exit(1)
-    try:
-        with open(od_file, "w") as f:
-            for cmd in commands:
-                f.write(f"{cmd}\n")
+    def get_telemetry(self):
+        err = self._check()
+        if err:
+            return err
+        if not self.hwmon:
+            return {"error": "No hwmon interface found"}
+        h = self.hwmon
+        hotspot = read_int(os.path.join(h, "temp2_input"), 1000) or read_int(os.path.join(h, "temp1_input"), 1000)
+        gpu_mhz = read_int(os.path.join(h, "freq1_input"), 1000000)
+        power_w = read_int(os.path.join(h, "power1_average"), 1000000) or read_int(os.path.join(h, "power1_input"), 1000000)
+        return {"status": "ok", "gpu_name": self.gpu_name(), "hotspot_c": hotspot, "gpu_mhz": gpu_mhz, "gfx_mhz": gpu_mhz,
+                "vram_mhz": read_int(os.path.join(h, "freq2_input"), 1000000), "power_w": power_w,
+                "fan_rpm": read_int(os.path.join(h, "fan1_input")), "limits": get_od_ranges(self.device)}
+
+    def _write_od(self, commands):
+        err = self._check(need_root=True)
+        if err:
+            return err
+        try:
+            with open(os.path.join(self.device, "pp_od_clk_voltage"), "w") as f:
+                for cmd in commands:
+                    f.write(f"{cmd}\n")
+                    f.flush()
+                f.write("c\n")
                 f.flush()
-            f.write("c\n")
-            f.flush()
-        return True
-    except Exception as e:
-        print(json.dumps({"error": f"Failed to write to pp_od_clk_voltage. Ensure amdgpu.ppfeaturemask=0xffffffff is set. Details: {str(e)}"}))
-        sys.exit(1)
+            return {"status": "ok"}
+        except Exception as e:
+            return {"error": f"Failed to write pp_od_clk_voltage ({e}). Is amdgpu.ppfeaturemask=0xffffffff set?"}
+
+    def set_uv(self, uv_mv):
+        r = get_od_ranges(self.device) if self.device else {}
+        if r and uv_mv < r["vo_min"]:
+            return {"error": f"Voltage offset below driver minimum ({r['vo_min']} mV)"}
+        return self._write_od([f"vo {int(uv_mv)}"])
+
+    def set_vram(self, vram_mhz):
+        r = get_od_ranges(self.device) if self.device else {}
+        if r and vram_mhz > r["vram_max"]:
+            return {"error": f"VRAM clock exceeds driver maximum ({r['vram_max']} MHz)"}
+        return self._write_od([f"m 1 {int(vram_mhz)}"])
+
+    def apply_tuning(self, uv_mv, vram_mhz):
+        res = self.set_uv(uv_mv)
+        return res if "error" in res else self.set_vram(vram_mhz)
+
+    def set_power_limit(self, percent):
+        """Power cap relative to the board default (hwmon power1_cap), e.g. -5 or +10."""
+        err = self._check(need_root=True)
+        if err:
+            return err
+        if not self.hwmon:
+            return {"error": "No hwmon interface found"}
+        default = read_int(os.path.join(self.hwmon, "power1_cap_default"))
+        cap_max = read_int(os.path.join(self.hwmon, "power1_cap_max"))
+        cap_min = read_int(os.path.join(self.hwmon, "power1_cap_min"))
+        if default <= 0:
+            return {"error": "power1_cap_default not available"}
+        target = int(default * (100 + int(percent)) / 100)
+        if cap_max:
+            target = min(target, cap_max)
+        if cap_min:
+            target = max(target, cap_min)
+        try:
+            with open(os.path.join(self.hwmon, "power1_cap"), "w") as f:
+                f.write(str(target))
+            return {"status": "ok", "power_cap_w": target // 1000000}
+        except Exception as e:
+            return {"error": f"Failed to write power1_cap ({e})"}
+
+    def reset(self):
+        err = self._check(need_root=True)
+        if err:
+            return err
+        try:
+            with open(os.path.join(self.device, "pp_od_clk_voltage"), "w") as f:
+                f.write("r\n")
+                f.flush()
+                f.write("c\n")
+                f.flush()
+            if self.hwmon:
+                default = read_int(os.path.join(self.hwmon, "power1_cap_default"))
+                if default > 0:
+                    try:
+                        with open(os.path.join(self.hwmon, "power1_cap"), "w") as f:
+                            f.write(str(default))
+                    except Exception:
+                        pass
+            return {"status": "ok", "action": "reset_to_factory"}
+        except Exception as e:
+            return {"error": str(e)}
+
 
 def main():
     parser = argparse.ArgumentParser(description="Universal RDNA 4 Linux sysfs bridge")
     parser.add_argument("--status", action="store_true")
     parser.add_argument("--set-uv", type=int, help="Voltage offset in mV (e.g. -30)")
-    parser.add_argument("--set-vram", nargs=2, type=int, metavar=('FREQ_MHZ', 'FAST_TIMING'), help="VRAM clock MHz and timing flag")
+    parser.add_argument("--set-vram", nargs="+", type=int, metavar="FREQ_MHZ", help="VRAM clock in MHz (a second value is accepted and ignored)")
+    parser.add_argument("--set-power", type=int, help="Power limit in percent relative to default (e.g. -5)")
     parser.add_argument("--reset", action="store_true")
     args = parser.parse_args()
-
-    device = find_amd_gpu()
-    if not device:
-        print(json.dumps({"error": "No compatible AMD GPU with enabled OverDrive (pp_od_clk_voltage) found."}))
-        sys.exit(1)
-
+    b = RDNA4LinuxSysfsBridge()
     if args.status:
-        get_status(device)
+        res = b.get_telemetry()
     elif args.set_uv is not None:
-        write_od(device, [f"vo {args.set_uv}"])
-        print(json.dumps({"status": "ok", "applied_uv_mv": args.set_uv}))
+        res = b.set_uv(args.set_uv)
     elif args.set_vram is not None:
-        freq_mhz = args.set_vram[0]
-        write_od(device, [f"m 1 {freq_mhz}"])
-        print(json.dumps({"status": "ok", "vram_mhz": freq_mhz, "fast_timing": args.set_vram[1]}))
+        res = b.set_vram(args.set_vram[0])
+    elif args.set_power is not None:
+        res = b.set_power_limit(args.set_power)
     elif args.reset:
-        od_file = os.path.join(device, "pp_od_clk_voltage")
-        try:
-            with open(od_file, "w") as f:
-                f.write("r\n")
-                f.flush()
-                f.write("c\n")
-                f.flush()
-            print(json.dumps({"status": "ok", "action": "reset_to_factory"}))
-        except Exception as e:
-            print(json.dumps({"error": str(e)}))
-            sys.exit(1)
+        res = b.reset()
     else:
         parser.print_help()
+        return
+    print(json.dumps(res))
+    sys.exit(1 if "error" in res else 0)
+
 
 if __name__ == "__main__":
     main()

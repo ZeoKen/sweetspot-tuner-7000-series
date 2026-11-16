@@ -23,31 +23,46 @@ SYSTEMD_SERVICE_PATH = "/etc/systemd/system/rdna4-sweetspot.service"
 
 MAX_HOTSPOT_TEMP_C = 94.0
 VRAM_MAX_OFFSET_MHZ = 350
+AI_STRESS_SCRIPT = os.path.join(WORK_DIR, "ai_stress.py")
+AI_STRESS_RESULT = os.path.join(WORK_DIR, "ai_stress_result_linux.json")
+TELEMETRY_CSV = os.path.join(WORK_DIR, "telemetry_log_linux.csv")
+AI_HARDEN_STEP_MV = 6
+AI_HARDEN_MAX_ROUNDS = 8
+THERMAL_CONFIRM_SAMPLES = 4    # a single bogus sensor sample must not abort the run
 
 SAFETY_PROFILES = {
     "rock_solid": {
-        "label": "Rock-Solid Gaming (99.9% Stability)",
-        "uv_guard_mv": 12,
+        "label": "Rock-Solid (Games + AI)",
+        "uv_guard_mv": 24,
         "vram_guard_mhz": 25,
         "min_slope_per_25mhz": 3.2,
         "max_warm_spread_gbps": 3.2,
-        "max_uv_floor_mv": -105
+        "max_uv_floor_mv": -90,
+        "ai_soak_sec": 300,
+        "burnin_sec": 45,
+        "ai_margin_mv": 4
     },
     "balanced": {
-        "label": "Balanced Sweet-Spot",
-        "uv_guard_mv": 8,
+        "label": "Balanced Sweet-Spot (AI-verified)",
+        "uv_guard_mv": 14,
         "vram_guard_mhz": 15,
         "min_slope_per_25mhz": 2.8,
         "max_warm_spread_gbps": 3.8,
-        "max_uv_floor_mv": -108
+        "max_uv_floor_mv": -100,
+        "ai_soak_sec": 180,
+        "burnin_sec": 30,
+        "ai_margin_mv": 3
     },
     "aggressive": {
-        "label": "Max Bench / Silicon Limit",
-        "uv_guard_mv": 4,
+        "label": "Max Silicon Limit (Benchmark)",
+        "uv_guard_mv": 6,
         "vram_guard_mhz": 10,
         "min_slope_per_25mhz": 2.0,
         "max_warm_spread_gbps": 6.5,
-        "max_uv_floor_mv": -115
+        "max_uv_floor_mv": -112,
+        "ai_soak_sec": 90,
+        "burnin_sec": 20,
+        "ai_margin_mv": 0
     }
 }
 
@@ -119,8 +134,14 @@ void main() {
 
 
 class RDNA4LinuxAutoTuner:
-    def __init__(self, safety_mode="rock_solid"):
+    def __init__(self, safety_mode="rock_solid", power_limit=0, log_fan=False, ai_python=None, persist=True):
         self.bridge = RDNA4LinuxSysfsBridge()
+        self.power_limit = int(power_limit)
+        self.log_fan = bool(log_fan)
+        self.ai_python_arg = ai_python
+        self.persist = bool(persist)
+        self.last_fan = 0
+        self._fan_csv_t = 0.0
         self.safety_mode = safety_mode if safety_mode in SAFETY_PROFILES else "rock_solid"
         self.profile_cfg = SAFETY_PROFILES[self.safety_mode]
         self.state = self.load_state()
@@ -155,6 +176,8 @@ class RDNA4LinuxAutoTuner:
             pass
 
     def log(self, msg):
+        if self.log_fan and self.last_fan and any(k in msg for k in ("[OK]", "Verified", "Passed", "passed", "SUCCESS")):
+            msg = f"{msg} | Fan: {self.last_fan} RPM"
         ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         line = f"[{ts}] {msg}"
         print(line)
@@ -165,6 +188,165 @@ class RDNA4LinuxAutoTuner:
             pass
         self.state["history"].append(line)
         self.save_state()
+
+    def note_telemetry(self, tele):
+        fan = int(tele.get("fan_rpm", 0) or 0)
+        if fan > 0:
+            self.last_fan = fan
+        if not self.log_fan or time.time() - self._fan_csv_t < 1.0:
+            return
+        self._fan_csv_t = time.time()
+        try:
+            new = not os.path.exists(TELEMETRY_CSV)
+            with open(TELEMETRY_CSV, "a", encoding="utf-8") as f:
+                if new:
+                    f.write("time,phase,uv_mv,vram_mhz,gfx_mhz,hotspot_c,power_w,fan_rpm\n")
+                f.write(f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')},{self.state.get('phase','')},{self.state.get('current_uv_mv',0)},"
+                        f"{tele.get('vram_mhz',0)},{tele.get('gfx_mhz',0)},{tele.get('hotspot_c',0)},{tele.get('power_w',0)},{fan}\n")
+        except Exception:
+            pass
+
+    def ai_python(self):
+        """A Python interpreter that can import a GPU-enabled PyTorch (ROCm). --ai-python or RDNA4_AI_PYTHON override."""
+        for py in (self.ai_python_arg, os.environ.get("RDNA4_AI_PYTHON"), sys.executable, "python3"):
+            if not py:
+                continue
+            try:
+                r = subprocess.run([py, "-c", "import torch,sys; sys.exit(0 if torch.cuda.is_available() else 1)"],
+                                   capture_output=True, timeout=60)
+                if r.returncode == 0:
+                    return py
+            except Exception:
+                pass
+        return None
+
+    def run_ai_stress(self, py, seconds):
+        """Real AI workload (ROCm PyTorch). Returns ('pass'|'fail'|'skip'|'thermal', text)."""
+        try:
+            if os.path.exists(AI_STRESS_RESULT):
+                os.remove(AI_STRESS_RESULT)
+            proc = subprocess.Popen([py, AI_STRESS_SCRIPT, "--seconds", str(int(seconds)), "--out", AI_STRESS_RESULT],
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except Exception as e:
+            return "skip", f"could not start: {e}"
+        t0 = last_note = time.time()
+        hot_hits = 0
+        while proc.poll() is None:
+            time.sleep(1.5)
+            tele = self.bridge.get_telemetry()
+            if "error" not in tele:
+                self.note_telemetry(tele)
+                hs = tele.get("hotspot_c", 0)
+                hot_hits = hot_hits + 1 if (MAX_HOTSPOT_TEMP_C <= hs < 130) else 0
+                if hot_hits >= THERMAL_CONFIRM_SAMPLES:
+                    proc.kill()
+                    return "thermal", f"hotspot limit {MAX_HOTSPOT_TEMP_C} C reached"
+            if time.time() - last_note > 30:
+                last_note = time.time()
+                self.log(f"    ... AI soak running ({int(time.time() - t0)}/{int(seconds)} s)")
+            if time.time() - t0 > seconds + 240:
+                proc.kill()
+                return "fail", "AI stress test hung (timeout)"
+        info = {}
+        try:
+            with open(AI_STRESS_RESULT, "r", encoding="utf-8") as f:
+                info = json.load(f)
+        except Exception:
+            pass
+        detail = (f"{info.get('cycles', 0)} cycles | {info.get('vram_gb', 0)} GB VRAM held | "
+                  f"{info.get('checked_gb', 0)} GB re-verified | {info.get('seconds', 0)} s")
+        if proc.returncode == 0 and info.get("ok"):
+            return "pass", detail
+        if proc.returncode == 3:
+            return "skip", info.get("reason", "test not runnable")
+        return "fail", info.get("reason") or f"AI process crashed (exit code {proc.returncode})"
+
+    def run_builtin_soak(self, seconds):
+        """Dependency-free long soak for systems without a ROCm PyTorch: alternates the combined core+VRAM burn-in
+        with the transient pass (sustained load, load chopping, partial-load boost) for the full soak time."""
+        t0 = time.time()
+        i = 0
+        while time.time() - t0 < seconds:
+            mode = "combined_burnin" if i % 2 == 0 else "core_uv"
+            dur = int(max(8, min(30, seconds - (time.time() - t0))))
+            self.thermal_tripped = False
+            ok, _, _, _ = self.run_egl_validation_pass(dur, mode=mode)
+            if getattr(self, "thermal_tripped", False):
+                return "thermal", f"hotspot limit {MAX_HOTSPOT_TEMP_C} C reached"
+            if not ok:
+                return "fail", f"built-in soak failed in pass {i + 1} ({mode})"
+            if self.check_dmesg_amdgpu_errors():
+                return "fail", "driver reset / hardware error logged during built-in soak"
+            i += 1
+            if i % 3 == 0:
+                self.log(f"    ... built-in soak running ({int(time.time() - t0)}/{int(seconds)} s)")
+        return "pass", f"built-in soak: {i} passes | {int(time.time() - t0)} s"
+
+    def ai_hardening(self, uv, vram):
+        """Phase 3: the candidate must survive a long real AI workload; on failure voltage (and later VRAM clock)
+        is given back until one complete soak passes, then the preset reserve is added."""
+        soak, burn, margin = self.profile_cfg["ai_soak_sec"], self.profile_cfg["burnin_sec"], self.profile_cfg["ai_margin_mv"]
+        base_vram = self.state["base_vram_mhz"]
+        py = self.ai_python() if os.path.exists(AI_STRESS_SCRIPT) else None
+        if py:
+            self.bridge.reset()
+            self._apply_power_limit()
+            time.sleep(1.5)
+            verdict, text = self.run_ai_stress(py, 25)
+            self.log(f"Phase 3 pre-check (stock settings, 25 s AI load): {verdict.upper()} - {text}")
+            if verdict != "pass":
+                py = None
+        if not py:
+            self.log("[!] AI stress test unavailable (no Python with GPU-enabled PyTorch; use --ai-python /path/to/venv/bin/python). "
+                     "Using the built-in soak for the same duration instead.")
+        self.state["ai_verified"] = False
+        for rnd in range(1, AI_HARDEN_MAX_ROUNDS + 1):
+            self.state["current_uv_mv"], self.state["current_vram_mhz"] = uv, vram
+            self.state["phase"] = "ai_hardening"
+            self.save_state()
+            self.bridge.apply_tuning(uv, vram)
+            time.sleep(1.0)
+            self.log(f"Phase 3 round {rnd}: {uv} mV | {vram} MHz -> {burn}s cross-load burn-in" + (f" + {soak}s AI soak..." if py else f" + {soak}s built-in soak..."))
+            ok_burn, _, _, _ = self.run_egl_validation_pass(burn, mode="combined_burnin")
+            verdict, text = ("pass", "EGL only") if ok_burn else ("fail", "cross-load burn-in failed")
+            if ok_burn:
+                verdict, text = self.run_ai_stress(py, soak) if py else self.run_builtin_soak(soak)
+            kernel_err = self.check_dmesg_amdgpu_errors()
+            if verdict == "thermal":
+                self.log(f"[!] {text}. Aborting hardening - improve cooling, then re-run.")
+                break
+            if verdict == "skip":
+                self.log(f"[!] AI soak skipped: {text}")
+                py = None
+                verdict, text = self.run_builtin_soak(soak)
+                if verdict == "thermal":
+                    self.log(f"[!] {text}. Aborting hardening - improve cooling, then re-run.")
+                    break
+            if verdict == "pass" and not kernel_err:
+                self.state["ai_verified"] = bool(py)
+                final_uv = min(0, uv + margin)
+                self.log(f"[OK] Round {rnd} passed ({text}). Adding +{margin} mV preset reserve -> {final_uv} mV | {vram} MHz")
+                return final_uv, vram
+            reason = "amdgpu error in kernel log" if (kernel_err and verdict == "pass") else text
+            self.log(f" [!] Round {rnd} FAILED: {reason}")
+            self.bridge.reset()
+            self._apply_power_limit()
+            time.sleep(4.0)
+            uv = min(0, uv + AI_HARDEN_STEP_MV)
+            if rnd >= 2 or any(k in reason for k in ("Speicherfehler", "Übertragungsfehler")):
+                vram = max(base_vram, vram - 15)
+            self.log(f" -> Backing off to {uv} mV | {vram} MHz")
+            if uv == 0 and vram == base_vram:
+                break
+        self.log("[!] No AI-stable point found within the back-off budget -> keeping factory voltage and VRAM clock.")
+        return 0, base_vram
+
+    def _apply_power_limit(self):
+        if self.power_limit != 0:
+            res = self.bridge.set_power_limit(self.power_limit)
+            if "error" in res:
+                self.log(f"[!] Power limit {self.power_limit:+d}% could not be set: {res['error']}")
+                self.power_limit = 0
 
     def check_dmesg_amdgpu_errors(self):
         try:
@@ -283,6 +465,7 @@ class RDNA4LinuxAutoTuner:
         stop_tele = threading.Event()
         in_chopper_phase = threading.Event()
         thermal_abort = threading.Event()
+        hot_hits = [0]
 
         def _async_telemetry_poller():
             while not stop_tele.is_set():
@@ -300,7 +483,9 @@ class RDNA4LinuxAutoTuner:
                         if pwr > 90 and not in_chopper_phase.is_set():
                             sustained_powers.append(pwr)
                             self.last_valid_pwr = int(pwr)
-                    if hs >= MAX_HOTSPOT_TEMP_C:
+                    self.note_telemetry(t_data)
+                    hot_hits[0] = hot_hits[0] + 1 if (MAX_HOTSPOT_TEMP_C <= hs < 130) else 0
+                    if hot_hits[0] >= THERMAL_CONFIRM_SAMPLES:
                         thermal_abort.set()
                 time.sleep(0.22)
 
@@ -421,6 +606,7 @@ class RDNA4LinuxAutoTuner:
                 while time.time() - start < duration_sec:
                     if thermal_abort.is_set():
                         self.log(f"[!] Thermal cutoff ({MAX_HOTSPOT_TEMP_C}°C) reached!")
+                        self.thermal_tripped = True
                         return False, 0, 0, 0.0
 
                     elapsed_so_far = time.time() - start
@@ -531,6 +717,10 @@ class RDNA4LinuxAutoTuner:
         self.bridge.apply_tuning(uv_mv, vram_mhz)
         gpu_name = self.state.get("gpu_name", "AMD Radeon RDNA 4 GPU")
         bridge_script = os.path.join(WORK_DIR, "linux_sysfs_bridge.py")
+        power_line = f'ExecStart=/usr/bin/python3 "{bridge_script}" --set-power {self.power_limit}\n' if self.power_limit != 0 else ""
+        if not self.persist:
+            self.log("Persistence disabled (--no-persist): values are active until the next reboot.")
+            return
 
         service_content = f"""[Unit]
 Description=AMD RDNA 4 Sweet-Spot GPU Undervolt & VRAM Profile ({gpu_name})
@@ -538,7 +728,7 @@ After=multi-user.target
 
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/python3 "{bridge_script}" --set-uv {uv_mv}
+{power_line}ExecStart=/usr/bin/python3 "{bridge_script}" --set-uv {uv_mv}
 ExecStart=/usr/bin/python3 "{bridge_script}" --set-vram {vram_mhz} 1
 RemainAfterExit=yes
 
@@ -589,6 +779,9 @@ WantedBy=multi-user.target
             self.log(f"[ERROR] {res['error']}")
             return False
 
+        self._apply_power_limit()
+        if self.power_limit != 0:
+            self.log(f"Power limit set to {self.power_limit:+d}% - all tests run (and are only valid) at this limit.")
         time.sleep(0.8)
         tele = self.bridge.get_telemetry()
         if "error" in tele:
@@ -742,13 +935,13 @@ WantedBy=multi-user.target
 
         final_uv = self.state["best_stable_uv_mv"]
         final_vram = self.state["best_stable_vram_mhz"]
-        self.log("Phase 3a: Running 10s Combined Cross-Load Torture Burn-In...")
+        self.log("Phase 3a: AI hardening - candidate values must survive a long real AI workload...")
+        final_uv, final_vram = self.ai_hardening(final_uv, final_vram)
+        self.state["phase"] = "completed"
+        self.state["best_stable_uv_mv"] = final_uv
+        self.state["best_stable_vram_mhz"] = final_vram
         self.bridge.apply_tuning(final_uv, final_vram)
-        ok_burn, _, _, _ = self.run_egl_validation_pass(10, mode="combined_burnin")
-        if not ok_burn or self.check_dmesg_amdgpu_errors():
-            final_uv = min(0, final_uv + 4)
-            final_vram = max(self.state["base_vram_mhz"], final_vram - 10)
-            self.bridge.apply_tuning(final_uv, final_vram)
+        self.save_state()
 
         self.log("Phase 3b: Measuring final Hot-GPU 1:1 Compute & Differential GDDR6 ECC Verification...")
         _, final_clk, final_pwr, final_gflops = self.run_egl_validation_pass(6, mode="core_uv")
@@ -790,6 +983,7 @@ WantedBy=multi-user.target
         self.install_systemd_persistence(final_uv, final_vram, summary)
         self.log("=" * 72)
         self.log(f" SUCCESS! Applied {final_uv} mV | {final_vram} MHz | {summary}")
+        self.log(f" AI verified: {'YES - survived the full AI soak' if self.state.get('ai_verified') else 'no ROCm PyTorch found - verified with the built-in soak instead'}")
         self.log("=" * 72)
         return True
 
@@ -797,5 +991,10 @@ WantedBy=multi-user.target
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="AMD RDNA 4 Autonomous Sweet-Spot Studio (Linux)")
     parser.add_argument("--preset", choices=["rock_solid", "balanced", "aggressive"], default="rock_solid", help="Stability preset")
+    parser.add_argument("--power-limit", type=int, default=0, help="Power limit in percent relative to default, e.g. -5 (applied before tuning)")
+    parser.add_argument("--log-fan", action="store_true", help="Append fan speed to result lines and write telemetry_log_linux.csv")
+    parser.add_argument("--ai-python", default=None, help="Python interpreter with ROCm PyTorch for the AI soak (e.g. ~/ComfyUI/venv/bin/python)")
+    parser.add_argument("--no-persist", action="store_true", help="Do not install the systemd service")
     args = parser.parse_args()
-    RDNA4LinuxAutoTuner(safety_mode=args.preset).run()
+    RDNA4LinuxAutoTuner(safety_mode=args.preset, power_limit=args.power_limit, log_fan=args.log_fan,
+                        ai_python=args.ai_python, persist=not args.no_persist).run()

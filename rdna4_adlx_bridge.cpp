@@ -1,12 +1,15 @@
 #include <iostream>
 #include <string>
 #include <vector>
+#include <utility>
 #include <windows.h>
 
 #include "SDK/ADLXHelper/Windows/Cpp/ADLXHelper.h"
 #include "SDK/Include/IGPUTuning.h"
 #include "SDK/Include/IGPUManualGFXTuning.h"
 #include "SDK/Include/IGPUManualVRAMTuning.h"
+#include "SDK/Include/IGPUManualPowerTuning.h"
+#include "SDK/Include/IGPUManualFanTuning.h"
 #include "SDK/Include/IPerformanceMonitoring.h"
 
 using namespace adlx;
@@ -18,6 +21,9 @@ void PrintUsage() {
               << "  rdna4_adlx_bridge.exe --status\n"
               << "  rdna4_adlx_bridge.exe --set-uv <offset_mv>\n"
               << "  rdna4_adlx_bridge.exe --set-vram <freq_mhz> <fast_timing_0_or_1>\n"
+              << "  rdna4_adlx_bridge.exe --set-power <limit_percent>\n"
+              << "  rdna4_adlx_bridge.exe --get-fan\n"
+              << "  rdna4_adlx_bridge.exe --set-fan <zero_rpm_0_or_1> <temp:speed,temp:speed,...>\n"
               << "  rdna4_adlx_bridge.exe --reset\n";
 }
 
@@ -97,6 +103,7 @@ int main(int argc, char* argv[]) {
                             adlx_double tbpW = 0.0;
                             adlx_int vramClock = 0;
                             adlx_int gpuClock = 0;
+                            adlx_int fanRpm = 0;
 
                             metrics->GPUHotspotTemperature(&hotspot);
                             metrics->GPUTemperature(&edgeTemp);
@@ -104,6 +111,7 @@ int main(int argc, char* argv[]) {
                             metrics->GPUTotalBoardPower(&tbpW);
                             metrics->GPUVRAMClockSpeed(&vramClock);
                             metrics->GPUClockSpeed(&gpuClock);
+                            metrics->GPUFanSpeed(&fanRpm);
 
                             double finalPower = (tbpW > powerW) ? tbpW : powerW;
                             double finalHotspot = (hotspot > 5.0) ? hotspot : edgeTemp;
@@ -114,7 +122,8 @@ int main(int argc, char* argv[]) {
                                       << ", \"power_w\": " << finalPower
                                       << ", \"gpu_mhz\": " << gpuClock
                                       << ", \"gfx_mhz\": " << gpuClock
-                                      << ", \"vram_mhz\": " << vramClock << "}" << std::endl;
+                                      << ", \"vram_mhz\": " << vramClock
+                                      << ", \"fan_rpm\": " << fanRpm << "}" << std::endl;
                         } else {
                             std::cout << "{\"error\": \"GetCurrentGPUMetrics failed on " << gpuName << "\"}" << std::endl;
                             exitCode = 1;
@@ -183,6 +192,108 @@ int main(int argc, char* argv[]) {
                         }
                     } else {
                         std::cout << "{\"error\": \"GetManualVRAMTuning failed on " << gpuName << "\"}" << std::endl;
+                        exitCode = 1;
+                    }
+                }
+                else if (cmd == "--set-power" && argc == 3) {
+                    int powerPct = std::stoi(argv[2]);
+                    IADLXInterfacePtr manualPowerIfc;
+                    if (ADLX_SUCCEEDED(tuningService->GetManualPowerTuning(gpu, &manualPowerIfc)) && manualPowerIfc != nullptr) {
+                        IADLXManualPowerTuningPtr manualPower(manualPowerIfc);
+                        if (manualPower != nullptr) {
+                            ADLX_IntRange plRange = {0, 0, 0};
+                            manualPower->GetPowerLimitRange(&plRange);
+                            if ((plRange.minValue != 0 || plRange.maxValue != 0) && (powerPct < plRange.minValue || powerPct > plRange.maxValue)) {
+                                std::cout << "{\"error\": \"Power limit outside driver range\", \"min_pct\": " << plRange.minValue
+                                          << ", \"max_pct\": " << plRange.maxValue << "}" << std::endl;
+                                exitCode = 1;
+                            } else {
+                                res = manualPower->SetPowerLimit(powerPct);
+                                if (ADLX_SUCCEEDED(res)) {
+                                    std::cout << "{\"status\": \"ok\", \"power_limit_pct\": " << powerPct << "}" << std::endl;
+                                } else {
+                                    std::cout << "{\"error\": \"SetPowerLimit rejected by driver\", \"code\": " << res << "}" << std::endl;
+                                    exitCode = 1;
+                                }
+                            }
+                        } else {
+                            std::cout << "{\"error\": \"IADLXManualPowerTuning interface not supported on " << gpuName << "\"}" << std::endl;
+                            exitCode = 1;
+                        }
+                    } else {
+                        std::cout << "{\"error\": \"GetManualPowerTuning failed on " << gpuName << "\"}" << std::endl;
+                        exitCode = 1;
+                    }
+                }
+                else if (cmd == "--get-fan" || (cmd == "--set-fan" && argc == 4)) {
+                    IADLXInterfacePtr manualFanIfc;
+                    if (ADLX_SUCCEEDED(tuningService->GetManualFanTuning(gpu, &manualFanIfc)) && manualFanIfc != nullptr) {
+                        IADLXManualFanTuningPtr manualFan(manualFanIfc);
+                        IADLXManualFanTuningStateListPtr states;
+                        if (manualFan != nullptr && ADLX_SUCCEEDED(manualFan->GetFanTuningStates(&states)) && states != nullptr) {
+                            adlx_bool zeroSupported = false;
+                            adlx_bool zeroOn = false;
+                            manualFan->IsSupportedZeroRPM(&zeroSupported);
+                            if (zeroSupported) manualFan->GetZeroRPMState(&zeroOn);
+                            if (cmd == "--get-fan") {
+                                std::cout << "{\"status\": \"ok\", \"zero_rpm\": " << (zeroOn ? 1 : 0) << ", \"curve\": [";
+                                for (adlx_uint i = states->Begin(); i != states->End(); ++i) {
+                                    IADLXManualFanTuningStatePtr st;
+                                    adlx_int t = 0, sp = 0;
+                                    if (ADLX_SUCCEEDED(states->At(i, &st)) && st != nullptr) {
+                                        st->GetTemperature(&t);
+                                        st->GetFanSpeed(&sp);
+                                    }
+                                    if (i != states->Begin()) std::cout << ", ";
+                                    std::cout << "[" << t << ", " << sp << "]";
+                                }
+                                std::cout << "]}" << std::endl;
+                            } else {
+                                // Parse "temp:speed,temp:speed,..." and write it into the driver's fan states in order.
+                                std::vector<std::pair<int, int>> pts;
+                                std::string spec = argv[3];
+                                size_t pos = 0;
+                                while (pos < spec.size()) {
+                                    size_t comma = spec.find(',', pos);
+                                    std::string item = spec.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
+                                    size_t colon = item.find(':');
+                                    if (colon != std::string::npos) {
+                                        pts.push_back(std::make_pair(std::stoi(item.substr(0, colon)), std::stoi(item.substr(colon + 1))));
+                                    }
+                                    if (comma == std::string::npos) break;
+                                    pos = comma + 1;
+                                }
+                                adlx_uint count = states->Size();
+                                if (pts.size() != count) {
+                                    std::cout << "{\"error\": \"Fan curve needs exactly " << count << " points\"}" << std::endl;
+                                    exitCode = 1;
+                                } else {
+                                    for (adlx_uint i = 0; i < count; ++i) {
+                                        IADLXManualFanTuningStatePtr st;
+                                        if (ADLX_SUCCEEDED(states->At(states->Begin() + i, &st)) && st != nullptr) {
+                                            st->SetTemperature(pts[i].first);
+                                            st->SetFanSpeed(pts[i].second);
+                                        }
+                                    }
+                                    adlx_int errorIndex = -1;
+                                    res = manualFan->IsValidFanTuningStates(states, &errorIndex);
+                                    if (ADLX_SUCCEEDED(res)) res = manualFan->SetFanTuningStates(states);
+                                    if (ADLX_SUCCEEDED(res)) {
+                                        if (zeroSupported) manualFan->SetZeroRPMState(std::stoi(argv[2]) == 1);
+                                        std::cout << "{\"status\": \"ok\", \"fan_points\": " << count << "}" << std::endl;
+                                    } else {
+                                        std::cout << "{\"error\": \"Fan curve rejected by driver\", \"code\": " << res
+                                                  << ", \"bad_point\": " << errorIndex << "}" << std::endl;
+                                        exitCode = 1;
+                                    }
+                                }
+                            }
+                        } else {
+                            std::cout << "{\"error\": \"Manual fan tuning not available on " << gpuName << "\"}" << std::endl;
+                            exitCode = 1;
+                        }
+                    } else {
+                        std::cout << "{\"error\": \"GetManualFanTuning failed on " << gpuName << "\"}" << std::endl;
                         exitCode = 1;
                     }
                 }

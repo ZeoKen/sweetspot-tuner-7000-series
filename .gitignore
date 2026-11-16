@@ -1,0 +1,15 @@
+__pycache__/
+build/
+dist/
+*.spec
+*.bak_vor_ki
+tuner_state*.json
+tuner_debug*.log
+telemetry_log*.csv
+ai_stress_result*.json
+boot_canary.lock
+apply_sweetspot.bat
+RDNA4_SweetSpot_Adrenalin.xml
+Adrenalin_Manuelle_Werte.txt
+rdna4_adlx_bridge_old.exe
+*.obj
