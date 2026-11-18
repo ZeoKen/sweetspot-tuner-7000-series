@@ -50,6 +50,7 @@ SAFETY_PROFILES = {
         "min_slope_per_25mhz": 3.2,
         "max_warm_spread_gbps": 3.2,
         "max_uv_floor_mv": -90,
+        "vram_max_offset_mhz": 250,
         "ai_soak_sec": 300,
         "burnin_sec": 45,
         "ai_margin_mv": 4
@@ -61,6 +62,7 @@ SAFETY_PROFILES = {
         "min_slope_per_25mhz": 2.8,
         "max_warm_spread_gbps": 3.8,
         "max_uv_floor_mv": -100,
+        "vram_max_offset_mhz": 300,
         "ai_soak_sec": 180,
         "burnin_sec": 30,
         "ai_margin_mv": 3
@@ -72,6 +74,7 @@ SAFETY_PROFILES = {
         "min_slope_per_25mhz": 2.0,
         "max_warm_spread_gbps": 6.5,
         "max_uv_floor_mv": -112,
+        "vram_max_offset_mhz": VRAM_MAX_OFFSET_MHZ,
         "ai_soak_sec": 90,
         "burnin_sec": 20,
         "ai_margin_mv": 0
@@ -1246,7 +1249,7 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
                 self.emit_telemetry(phase="vram_skipped", vram_mhz=self.state["base_vram_mhz"])
                 self.state["phase"] = "completed"
             if self.state["phase"] == "vram":
-                self.call_bridge(["--set-vram", self.state["base_vram_mhz"], 1])
+                self.call_bridge(["--set-vram", self.state["base_vram_mhz"], self.ft])   # never force fast timing
                 time.sleep(1.5)
                 ok_ft, _, _, ft_bw = self.run_gpu_validation_pass(4, mode="vram_ecc")
                 if ok_ft and ft_bw > 0:
@@ -1255,7 +1258,7 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
                     self.state["peak_bw_gbps"] = base_bw_gbps
 
             self.vram_bw_map[self.state["base_vram_mhz"]] = self.state["peak_bw_gbps"]
-            max_target_vram = self.state["base_vram_mhz"] + VRAM_MAX_OFFSET_MHZ
+            max_target_vram = self.state["base_vram_mhz"] + self.profile_cfg.get("vram_max_offset_mhz", VRAM_MAX_OFFSET_MHZ)
             fine_vram_steps = [10, 5]
             fine_vram_idx = -1
             consecutive_stalls = 0
@@ -1350,7 +1353,7 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
                     if fine_vram_idx < len(fine_vram_steps) and not tdr_error:
                         next_fine_mhz = fine_vram_steps[fine_vram_idx]
                         self.log(f" -> Narrowing GDDR6 Funnel to +{next_fine_mhz} MHz precision from {self.state['best_stable_vram_mhz']} MHz ({self.state['peak_bw_gbps']} GB/s)...")
-                        self.call_bridge(["--set-vram", self.state["best_stable_vram_mhz"], 1])
+                        self.call_bridge(["--set-vram", self.state["best_stable_vram_mhz"], self.ft])
                         time.sleep(0.4)
                         continue
                     else:

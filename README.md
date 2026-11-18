@@ -16,10 +16,10 @@ Cooler, quieter and more efficient – found automatically and proven stable und
 
 ## Quick start (Windows)
 
-1. **Download** – click the green button above, then on the release page click **`SweetSpot-Tuner-v3.0-windows.zip`**.
+1. **Download** – click the green button above, then on the release page click the **`SweetSpot-Tuner-…-windows.zip`** file.
 2. **Unzip** – right-click the ZIP → *Extract All…* into its own folder (e.g. `C:\Tools\SweetSpot-Tuner`).
 3. **Run** – right-click `RX9070XT_SweetSpot_Tuner.exe` → *Run as administrator*. Close games and other AI apps,
-   keep the defaults and press **Start tuning**. A full run takes about 15–25 minutes; the screen may flicker
+   keep the defaults and press **Start tuning**. A full run usually takes 15–30 minutes (Rock-Solid takes longest); the screen may flicker
    once, that is expected.
 
 That's it – the result is applied and re-applied at every Windows sign-in. *Reset to factory* undoes everything.
@@ -34,6 +34,9 @@ That's it – the result is applied and re-applied at every Windows sign-in. *Re
 * **Power limit: Off / Manual / Auto** – *Auto* finds the lowest limit that costs at most 2 % performance.
 * **New light interface** with status lights for GPU, admin rights, driver bridge and AI soak.
 * Fix: a manual power limit is re-applied after a driver reset during the search.
+* **Important fix:** two steps of the VRAM search switched *Fast Timing* on even when it was disabled. Together with a
+  high memory clock this could hard-crash the PC. The search now always uses the timing you selected.
+* VRAM ceiling per preset: Rock-Solid +250 MHz, Balanced +300 MHz, Max Silicon Limit +350 MHz above stock.
 
 **Linux:** clone this repository and see [Linux](#linux). For building the exe yourself see [Windows](#windows).
 
