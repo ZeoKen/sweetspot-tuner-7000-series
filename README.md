@@ -1,26 +1,41 @@
-# RDNA 4 Sweet-Spot Tuner (RX 9070 XT / RX 9070 / RX 9060 XT)
+<div align="center">
 
-Finds an undervolt and a GDDR6 clock for AMD RDNA 4 cards automatically, then proves the result against a real AI
-workload before applying it. Windows (ADLX) and Linux (amdgpu sysfs).
+# RDNA 4 Sweet-Spot Tuner
 
-> **v3 – what's new.** VRAM overclock can be switched off (voltage-only tuning), power limit with three modes
-> including an automatic efficiency search, a new light interface with status lights, and a fix that re-applies a
-> manual power limit after a driver reset during the search. v2 added the long hardening soak (see below).
+**Automatic undervolt, VRAM and power-limit tuning for AMD Radeon RX 9070 XT · RX 9070 · RX 9060 XT**
 
-## Download
+Cooler, quieter and more efficient – found automatically and proven stable under a real AI workload.
 
-**Windows:** open [Releases](https://gitlab.com/spawnitems-group/sweetspot-tuner/-/releases), download
-`SweetSpot-Tuner-<version>-windows.zip`, unzip it into its own folder and run `RX9070XT_SweetSpot_Tuner.exe` as
-administrator. Each release lists SHA-256 checksums; compare them before running:
+[![Download for Windows](https://img.shields.io/badge/Download-Windows%20(ZIP)-0A7570?style=for-the-badge&logo=windows&logoColor=white)](https://gitlab.com/spawnitems-group/sweetspot-tuner/-/releases/permalink/latest)
+&nbsp;
+[![Website](https://img.shields.io/badge/Website-spawnitems--group.gitlab.io-15181C?style=for-the-badge)](https://spawnitems-group.gitlab.io)
 
-```powershell
-Get-FileHash .\RX9070XT_SweetSpot_Tuner.exe -Algorithm SHA256
-```
+![Screenshot of the tuner](docs/screenshot.png)
 
-The executables are built from exactly the sources in this repository with `Build_Windows.bat` (PyInstaller for the
-UI, MSVC for the ADLX bridge). If you prefer, build them yourself or run `Start_Tuner.bat` from source.
+</div>
 
-**Linux:** clone the repository and see [Linux](#linux).
+## Quick start (Windows)
+
+1. **Download** – click the green button above, then on the release page click **`SweetSpot-Tuner-v3.0-windows.zip`**.
+2. **Unzip** – right-click the ZIP → *Extract All…* into its own folder (e.g. `C:\Tools\SweetSpot-Tuner`).
+3. **Run** – right-click `RX9070XT_SweetSpot_Tuner.exe` → *Run as administrator*. Close games and other AI apps,
+   keep the defaults and press **Start tuning**. A full run takes about 15–25 minutes; the screen may flicker
+   once, that is expected.
+
+That's it – the result is applied and re-applied at every Windows sign-in. *Reset to factory* undoes everything.
+
+> Windows SmartScreen may say "Windows protected your PC" because the tool is new and unsigned. Click
+> *More info → Run anyway*, or first compare the SHA-256 checksum listed on the release page:
+> `Get-FileHash .\RX9070XT_SweetSpot_Tuner.exe` in PowerShell.
+
+## What's new in v3
+
+* **VRAM overclock is optional** – switch it off to tune the voltage only.
+* **Power limit: Off / Manual / Auto** – *Auto* finds the lowest limit that costs at most 2 % performance.
+* **New light interface** with status lights for GPU, admin rights, driver bridge and AI soak.
+* Fix: a manual power limit is re-applied after a driver reset during the search.
+
+**Linux:** clone this repository and see [Linux](#linux). For building the exe yourself see [Windows](#windows).
 
 ## What it does
 
