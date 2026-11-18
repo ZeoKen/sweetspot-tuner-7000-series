@@ -13,3 +13,7 @@ RDNA4_SweetSpot_Adrenalin.xml
 Adrenalin_Manuelle_Werte.txt
 rdna4_adlx_bridge_old.exe
 *.obj
+
+# binaries are published as release downloads, not in the repository
+*.exe
+release/

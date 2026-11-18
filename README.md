@@ -3,9 +3,24 @@
 Finds an undervolt and a GDDR6 clock for AMD RDNA 4 cards automatically, then proves the result against a real AI
 workload before applying it. Windows (ADLX) and Linux (amdgpu sysfs).
 
-> **v2 – what changed.** Earlier versions validated each step with a few seconds of synthetic load. Community
-> testing showed those results could crash in games and under AI load. v2 keeps the fast search but adds a long
-> AI hardening phase, larger preset reserves, default VRAM timing and several fixes listed below.
+> **v3 – what's new.** VRAM overclock can be switched off (voltage-only tuning), power limit with three modes
+> including an automatic efficiency search, a new light interface with status lights, and a fix that re-applies a
+> manual power limit after a driver reset during the search. v2 added the long hardening soak (see below).
+
+## Download
+
+**Windows:** open [Releases](https://gitlab.com/spawnitems-group/sweetspot-tuner/-/releases), download
+`SweetSpot-Tuner-<version>-windows.zip`, unzip it into its own folder and run `RX9070XT_SweetSpot_Tuner.exe` as
+administrator. Each release lists SHA-256 checksums; compare them before running:
+
+```powershell
+Get-FileHash .\RX9070XT_SweetSpot_Tuner.exe -Algorithm SHA256
+```
+
+The executables are built from exactly the sources in this repository with `Build_Windows.bat` (PyInstaller for the
+UI, MSVC for the ADLX bridge). If you prefer, build them yourself or run `Start_Tuner.bat` from source.
+
+**Linux:** clone the repository and see [Linux](#linux).
 
 ## What it does
 
@@ -102,6 +117,9 @@ Values are written to `pp_od_clk_voltage` (and `power1_cap` for the power limit)
 service `rdna4-sweetspot.service` unless `--no-persist` is given. `linux_sysfs_bridge.py` can also be used on its
 own: `--status`, `--set-uv`, `--set-vram`, `--set-power`, `--reset`.
 
+The Linux command line does not have the v3 options yet (VRAM overclock off, automatic power limit); it uses a
+manual `--power-limit`.
+
 **Status:** the Linux path was rewritten for v2 (the previous release imported a bridge class that did not exist)
 and has not been run on hardware yet. Please report results.
 
@@ -124,6 +142,21 @@ Phase 3 round 1: -97 mV | 2815 MHz -> 30s cross-load burn-in + 180s AI soak
 VRAM BW: 609.17 -> 674.48 GB/s | Compute: 8260.3 -> 8415.4 GFLOPS | Efficiency: 31.05 -> 36.27 GF/W (+16.8%) | Power: 266 -> 232 W
 ```
 
+## Transparency – what this tool does to your system
+
+* **Why administrator rights:** AMD's ADLX interface only accepts tuning changes from an elevated process.
+* **What it changes:** GPU voltage offset, maximum VRAM clock and timing, power limit and – if you keep it – your
+  own fan curve. All through AMD's official ADLX SDK (`rdna4_adlx_bridge.cpp`, source included). No driver files,
+  no registry tweaks, no BIOS flashing.
+* **What it installs:** with *Apply at Windows logon* on, one scheduled task (`RDNA4_SweetSpot_AutoApply`) that runs
+  `apply_sweetspot.bat` at sign-in. *Reset to factory* removes it and restores driver defaults.
+* **Network:** no internet access. The tuner does not download anything, has no telemetry and sends no data
+  anywhere. The only connection is a local check on your own PC (127.0.0.1, ports 8188 and 11435) to see whether
+  an AI application such as ComfyUI is running, because that would distort the AI soak.
+* **Antivirus warnings:** PyInstaller executables that request administrator rights are sometimes flagged by
+  heuristics. Compare the SHA-256 checksum from the release page or build the exe yourself from source.
+* **How it was made:** developed with the help of AI coding assistants and tested by the author on an RX 9070 XT.
+
 ## Safety
 
 Undervolting and memory overclocking can crash the driver or the system and are done at your own risk. The search
@@ -133,4 +166,4 @@ deliberately walks until something fails; a black screen for a moment is expecte
 
 ## License
 
-MIT
+MIT – see `LICENSE`.
