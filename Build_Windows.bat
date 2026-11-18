@@ -36,6 +36,10 @@ if errorlevel 1 (
 ) else (
   copy /y dist\RX9070XT_SweetSpot_Tuner.exe . >nul
   echo Built RX9070XT_SweetSpot_Tuner.exe
+  rem tidy up build leftovers
+  rmdir /s /q build 2>nul
+  rmdir /s /q dist 2>nul
+  del /q *.spec *.obj rdna4_adlx_bridge_old.exe 2>nul
 )
 echo.
 pause

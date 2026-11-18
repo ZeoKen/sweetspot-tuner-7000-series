@@ -39,6 +39,8 @@ AUTOSTART_TASKS = ["RDNA4_SweetSpot_AutoApply", "RX9070XT_SweetSpot_AutoApply"]
 
 MAX_HOTSPOT_TEMP_C = 94.0
 VRAM_MAX_OFFSET_MHZ = 350
+AUTO_PL_MAX_LOSS = 0.02        # Auto power limit (efficiency): lowest limit that costs at most 2 % compute
+AUTO_PL_FLOOR_PCT = -30        # RDNA 4 driver range is usually -30 % ... +10 %
 
 SAFETY_PROFILES = {
     "rock_solid": {
@@ -196,10 +198,16 @@ void main() {
 
 class RDNA4AutoTuner:
     def __init__(self, log_callback=None, telemetry_callback=None, safety_mode="rock_solid",
-                 fast_timing=False, power_limit=0, log_fan=False, autostart=True, keep_fan=True):
+                 fast_timing=False, power_limit=0, log_fan=False, autostart=True, keep_fan=True,
+                 vram_oc=True, power_mode=None):
+        # vram_oc: search a higher GDDR6 clock (default). Off = only the voltage is tuned, VRAM stays at factory clock.
+        # power_mode: "off" (driver default), "manual" (power_limit %), "auto" (efficiency search, see auto_power_limit).
+        self.vram_oc = bool(vram_oc)
         # fast_timing: Adrenalin "Fast Timing" for GDDR6. Off by default - several cards crash in games with it.
-        self.ft = 1 if fast_timing else 0
-        self.power_limit = int(power_limit)
+        self.ft = 1 if (fast_timing and self.vram_oc) else 0
+        self.power_mode = power_mode or ("manual" if int(power_limit) else "off")
+        self.power_limit = int(power_limit) if self.power_mode == "manual" else 0
+        self.pl_result = None
         self.log_fan = bool(log_fan)
         self.autostart = bool(autostart)
         self.keep_fan = bool(keep_fan)     # carry the user's own Adrenalin fan curve into the result / logon task
@@ -795,6 +803,89 @@ class RDNA4AutoTuner:
                 self.log(f"    ... built-in soak running ({int(time.time() - t0)}/{int(seconds)} s)")
         return "pass", f"built-in soak: {i} passes | {int(time.time() - t0)} s"
 
+    def reapply_power(self):
+        """A driver reset also resets the power limit - put the chosen limit back."""
+        if self.power_limit != 0:
+            self.call_bridge(["--set-power", self.power_limit], quiet=True)
+
+    def auto_power_limit(self):
+        """Efficiency search: lowest power limit whose compute throughput stays within AUTO_PL_MAX_LOSS of 0 %.
+
+        Runs with the tuned voltage/VRAM already applied. 5 % steps down to the driver floor, then 1 % steps between
+        the last passing and the first failing limit, then a confirmation run. Any instability ends the search."""
+        self.log("Phase 2b: Auto power limit (efficiency) - lowest limit that keeps at least "
+                 f"{100 - AUTO_PL_MAX_LOSS * 100:.0f} % of the compute throughput...")
+        self.power_limit = 0
+        self.call_bridge(["--set-power", 0], quiet=True)
+        time.sleep(1.0)
+        refs = []
+        for _ in range(2):
+            ok, _clk, pwr, gf = self.run_gpu_validation_pass(6, mode="core_uv")
+            if ok and gf > 0:
+                refs.append((gf, pwr))
+        if not refs:
+            self.log("[!] Reference measurement failed - power limit stays at the driver default.")
+            return 0
+        ref_gf = max(r[0] for r in refs)
+        ref_pwr = int(sum(r[1] for r in refs) / len(refs))
+        need = ref_gf * (1 - AUTO_PL_MAX_LOSS)
+        self.log(f"    -> Reference at 0 %: {ref_gf} GFLOPS at {ref_pwr} W (minimum allowed: {round(need, 1)} GFLOPS)")
+
+        def probe(pct):
+            res = self.call_bridge(["--set-power", pct], quiet=True)
+            if "error" in res:
+                return None, str(res.get("error"))
+            time.sleep(1.0)
+            ok, _clk, pwr, gf = self.run_gpu_validation_pass(6, mode="core_uv")
+            if not ok or self.check_windows_tdr_or_whea_errors(12):
+                self.call_bridge(["--reset"])
+                time.sleep(1.0)
+                self.call_bridge(["--set-uv", self.state["best_stable_uv_mv"]])
+                if self.vram_oc:
+                    self.call_bridge(["--set-vram", self.state["best_stable_vram_mhz"], self.ft])
+                return False, "unstable"
+            loss = round((gf / ref_gf - 1) * 100, 1)
+            self.log(f"    -> {pct:+d} %: {gf} GFLOPS at {pwr} W (compute {loss:+.1f} %) "
+                     + ("[OK]" if gf >= need else "- too slow"))
+            self.emit_telemetry(power_w=pwr, gflops=gf)
+            return gf >= need, (gf, pwr)
+
+        best, best_val, fail_at = 0, (ref_gf, ref_pwr), None
+        for pct in range(-5, AUTO_PL_FLOOR_PCT - 1, -5):
+            passed, val = probe(pct)
+            if passed is None:
+                self.log(f"    -> {pct:+d} % is outside the driver range ({val[:80]}).")
+                fail_at = pct
+                break
+            if not passed:
+                fail_at = pct
+                break
+            best, best_val = pct, val
+        if fail_at is not None:
+            for pct in range(best - 1, fail_at, -1):
+                passed, val = probe(pct)
+                if not passed:
+                    break
+                best, best_val = pct, val
+        if best != 0:
+            passed, val = probe(best)          # confirmation run
+            if not passed and best + 1 <= 0:
+                best = min(0, best + 2)
+                self.log(f"    -> Confirmation run missed the target - stepping back to {best:+d} %.")
+                passed, val = probe(best) if best else (True, (ref_gf, ref_pwr))
+            if passed:
+                best_val = val
+        self.power_limit = best
+        self.call_bridge(["--set-power", best], quiet=True)
+        gf, pwr = best_val
+        self.pl_result = {"pct": best, "pwr0": ref_pwr, "pwr": pwr, "loss": round((gf / ref_gf - 1) * 100, 1)}
+        if best == 0:
+            self.log("[OK] Auto power limit: every lower limit costs more than 2 % compute - staying at 0 %.")
+        else:
+            self.log(f"[OK] Auto power limit: {best:+d} % -> {ref_pwr} W -> {pwr} W "
+                     f"({round((pwr / max(1, ref_pwr) - 1) * 100):+d} % power) for {self.pl_result['loss']:+.1f} % compute.")
+        return best
+
     def ai_hardening(self, uv, vram):
         """Phase 3: Die im Schnelltest gefundenen Werte müssen einen langen KI-Lauf bestehen.
 
@@ -879,7 +970,9 @@ class RDNA4AutoTuner:
             fres = self.call_bridge(["--set-fan"] + fa, quiet=True)
             self.log("Your fan curve was restored." if "error" not in fres else f"[!] Fan curve could not be restored: {str(fres['error'])[:120]}")
         self.call_bridge(["--set-uv", uv_mv])
-        self.call_bridge(["--set-vram", vram_mhz, self.ft])
+        if self.vram_oc:
+            self.call_bridge(["--set-vram", vram_mhz, self.ft])
+        self.reapply_power()
 
         gpu_name = self.state.get("gpu_name", "AMD Radeon RDNA 4 GPU")
         safe_tag = re.sub(r'[^A-Za-z0-9]', '', gpu_name) or "RDNA4"
@@ -923,7 +1016,7 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
      - Voltage Offset (mV)    : {uv_mv} mV (1mV Funnel + Vdroop Verified)
   2. VRAM Tuning              : Enabled
      - Memory Timing          : {"Fast Timing" if self.ft else "Default"}
-     - Max Frequency (MHz)    : {vram_mhz} MHz (5MHz Funnel + Hot-Burn-In ECC Verified)
+     - Max Frequency (MHz)    : {vram_mhz} MHz {"(5MHz Funnel + Hot-Burn-In ECC Verified)" if self.vram_oc else "(factory - not tuned)"}
   3. Power Tuning             : Enabled
      - Power Limit (%)        : {self.power_limit} %
 ====================================================================
@@ -944,7 +1037,7 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
                 f'echo 1 > "{canary_file}"\r\n'
                 + (f'"{BRIDGE_EXE}" --set-power {self.power_limit}\r\n' if self.power_limit != 0 else '')
                 + f'"{BRIDGE_EXE}" --set-uv {uv_mv}\r\n'
-                f'"{BRIDGE_EXE}" --set-vram {vram_mhz} {self.ft}\r\n'
+                + (f'"{BRIDGE_EXE}" --set-vram {vram_mhz} {self.ft}\r\n' if self.vram_oc else '')
                 + (f'"{BRIDGE_EXE}" --set-fan {fa[0]} {fa[1]}\r\n' if fa else '')
                 + f'timeout /t 15 /nobreak >nul\r\n'
                 f'del /f /q "{canary_file}"\r\n'
@@ -1027,7 +1120,8 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
                     self.power_limit = 0
                 else:
                     self.log(f"Power limit set to {self.power_limit:+d}% - all tests run (and are only valid) at this limit.")
-            self.log(f"Options: VRAM timing = {'FAST' if self.ft else 'DEFAULT'} | Power limit = {self.power_limit:+d}% | "
+            pl_text = {"off": "driver default", "manual": f"{self.power_limit:+d}%", "auto": "auto (efficiency, searched after VRAM)"}[self.power_mode]
+            self.log(f"Options: VRAM overclock = {'on' if self.vram_oc else 'OFF (voltage only)'} | VRAM timing = {'FAST' if self.ft else 'DEFAULT'} | Power limit = {pl_text} | "
                      f"Fan logging = {'on (telemetry_log.csv)' if self.log_fan else 'off'} | Keep fan curve = {'on' if self.keep_fan else 'off'} | Auto-apply at logon = {'on' if self.autostart else 'off'}")
             tele = self.call_bridge(["--status"])
             if "error" in tele:
@@ -1120,6 +1214,7 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
                         self.log(f" [!] Instability boundary hit at {next_uv} mV.")
                         self.call_bridge(["--reset"])
                         time.sleep(0.5)
+                        self.reapply_power()
 
                     fine_uv_idx += 1
                     if fine_uv_idx < len(fine_uv_steps):
@@ -1146,13 +1241,18 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
             # ==================================================================
             # PHASE 2: PROGRESSIVE FUNNEL GDDR6 TUNING (50MHz -> 25MHz -> 10MHz -> 5MHz)
             # ==================================================================
-            self.call_bridge(["--set-vram", self.state["base_vram_mhz"], 1])
-            time.sleep(1.5)
-            ok_ft, _, _, ft_bw = self.run_gpu_validation_pass(4, mode="vram_ecc")
-            if ok_ft and ft_bw > 0:
-                self.state["peak_bw_gbps"] = min(ft_bw, round(base_bw_gbps + 1.5, 2))
-            else:
-                self.state["peak_bw_gbps"] = base_bw_gbps
+            if not self.vram_oc and self.state["phase"] == "vram":
+                self.log(f"Phase 2 skipped: VRAM overclock is off - memory stays at the factory clock ({self.state['base_vram_mhz']} MHz).")
+                self.emit_telemetry(phase="vram_skipped", vram_mhz=self.state["base_vram_mhz"])
+                self.state["phase"] = "completed"
+            if self.state["phase"] == "vram":
+                self.call_bridge(["--set-vram", self.state["base_vram_mhz"], 1])
+                time.sleep(1.5)
+                ok_ft, _, _, ft_bw = self.run_gpu_validation_pass(4, mode="vram_ecc")
+                if ok_ft and ft_bw > 0:
+                    self.state["peak_bw_gbps"] = min(ft_bw, round(base_bw_gbps + 1.5, 2))
+                else:
+                    self.state["peak_bw_gbps"] = base_bw_gbps
 
             self.vram_bw_map[self.state["base_vram_mhz"]] = self.state["peak_bw_gbps"]
             max_target_vram = self.state["base_vram_mhz"] + VRAM_MAX_OFFSET_MHZ
@@ -1275,7 +1375,12 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
             if self.state["phase"] == "completed":
                 final_uv = self.state["best_stable_uv_mv"]
                 final_vram = self.state["best_stable_vram_mhz"]
+                if self.power_mode == "auto":
+                    self.state["phase"] = "power"
+                    self.emit_telemetry(phase="power")
+                    self.auto_power_limit()
                 self.state["phase"] = "ai_hardening"
+                self.emit_telemetry(phase="ai_hardening")
                 self.log("Phase 3a: AI hardening – candidate values must survive a long real AI workload...")
                 final_uv, final_vram = self.ai_hardening(final_uv, final_vram)
                 self.state["phase"] = "completed"
@@ -1347,7 +1452,12 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
                 self.log(f"   * Safety Preset  : {self.profile_cfg['label']}")
                 self.log(f"   * AI Verified    : {'YES – survived the full AI soak' if self.state.get('ai_verified') else 'no ROCm PyTorch found – verified with the built-in soak instead'}")
                 self.log(f"   * Voltage Offset : {final_uv} mV (1mV Funnel + Cross-Load Verified)")
-                self.log(f"   * VRAM Clock     : {final_vram} MHz (5MHz Funnel + Hot-Burn-In ECC Verified)")
+                self.log(f"   * VRAM Clock     : {final_vram} MHz " + ("(5MHz Funnel + Hot-Burn-In ECC Verified)" if self.vram_oc else "(factory - VRAM overclock off)"))
+                pl_line = {"off": "driver default", "manual": f"{self.power_limit:+d} % (manual)"}.get(self.power_mode)
+                if self.power_mode == "auto":
+                    r = self.pl_result or {}
+                    pl_line = (f"{self.power_limit:+d} % (auto, efficiency)" + (f" - {r['pwr0']} W -> {r['pwr']} W, compute {r['loss']:+.1f} %" if r.get("pwr") else ""))
+                self.log(f"   * Power Limit    : {pl_line}")
                 self.log(f"   * Real Telemetry : {summary}")
                 self.log("=" * 72)
                 subprocess.Popen(["notepad.exe", CHEATSHEET_PATH])

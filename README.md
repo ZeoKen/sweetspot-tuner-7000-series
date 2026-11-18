@@ -40,17 +40,33 @@ add 10–15 mV by hand.
 
 ## Options
 
-* **Fast VRAM timing** (toggle, default off) – Adrenalin's "Fast Timing". It is a real driver setting, but several
-  cards crash in games with it even at stock clocks, so the tuner now uses default timing unless you switch it on.
-* **Power limit** (−10 … +10 %) – applied *before* tuning, so every test runs at that limit. Do not change it
-  afterwards while a game is running. Requires the v2 bridge (`rdna4_adlx_bridge.exe` rebuilt from this repo).
-* **Log fan speed** (toggle) – appends fan RPM to result lines in the log window and `tuner_debug.log`, and writes
-  one row per second to `telemetry_log.csv`. Requires the v2 bridge.
-* **Keep my fan curve** (toggle, default on) – the tuner resets the card to factory values while it works, which
-  also wipes a custom fan curve. With this on, your Adrenalin fan curve and Zero-RPM setting are read first,
-  restored at the end and re-applied by the logon task. Requires the v2 bridge.
-* **Apply at Windows logon** (toggle, default on) – scheduled task with crash-reboot protection: if the previous
-  boot did not survive 15 s with the profile, the task resets to factory values instead.
+**What to tune**
+
+* **Core voltage (undervolt)** – always on.
+* **VRAM overclock** (toggle, default on) – the GDDR6 search in step 3. Switch it off to tune the voltage only:
+  phase 2 is skipped, the memory stays at the factory clock and the logon task does not touch it.
+* **Fast VRAM timing** (toggle, default off, only with VRAM overclock) – Adrenalin's "Fast Timing". Several cards
+  crash in games with it even at stock clocks, so the tuner uses default timing unless you switch it on.
+* **Power limit** – three modes:
+  * **Off** – driver default, not changed.
+  * **Manual** (−30 … +10 %, the driver may allow less) – applied *before* tuning, so every test runs at that limit.
+  * **Auto** (default) – efficiency search after the undervolt and VRAM phases: the tuner measures compute at 0 %,
+    then lowers the limit in 5 % and 1 % steps and keeps the **lowest limit that costs at most 2 % compute**,
+    confirmed by a second run. The hardening soak then runs at that limit. Adds about 1–2 minutes.
+
+  Power limit modes need the v2 bridge (`rdna4_adlx_bridge.exe` rebuilt from this repo).
+
+**After tuning**
+
+* **Keep my fan curve** (default on) – the tuner resets the card to factory values while it works, which also
+  wipes a custom fan curve. Your Adrenalin fan curve and Zero-RPM setting are read first, restored at the end and
+  re-applied by the logon task.
+* **Apply at Windows logon** (default on) – scheduled task with crash-reboot protection: if the previous boot did
+  not survive 15 s with the profile, the task resets to factory values instead.
+* **Log fan speed** – appends fan RPM to the log and writes one row per second to `telemetry_log.csv`.
+
+The status lights in the header show whether the GPU was found, administrator rights are present, the ADLX bridge
+exists and whether the real AI soak (ROCm PyTorch) or the built-in soak will be used.
 
 ## Windows
 
