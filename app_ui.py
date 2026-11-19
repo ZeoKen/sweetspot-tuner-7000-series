@@ -1,4 +1,4 @@
-"""RDNA 4 Sweet-Spot Tuner – desktop UI (tkinter only, no extra dependencies). Light design, status LEDs."""
+"""RDNA 4 Sweet-Spot Tuner v3.3 – desktop UI (tkinter only, no extra dependencies)."""
 import ctypes
 import os
 import subprocess
@@ -6,10 +6,17 @@ import threading
 import tkinter as tk
 from tkinter import messagebox
 
-from autotuner import (AI_PYTHON_CANDIDATES, AUTO_PL_MAX_LOSS, BRIDGE_EXE, LOG_FILE, RDNA4AutoTuner,
+from autotuner import (AI_PYTHON_CANDIDATES, BRIDGE_EXE, LOG_FILE, RDNA4AutoTuner,
                        detect_radeon_gpu_name, is_admin)
 
-# ---------------------------------------------------------------- design tokens (same family as AI Studio)
+CREATE_NO_WINDOW = 0x08000000
+
+APP_NAME = "RDNA 4 Sweet-Spot Tuner"
+APP_VERSION = "v3.3"
+APP_AUTHOR = "Patrik Mozejko (SpawnItems)"
+APP_COPYRIGHT = "© 2026 Patrik Mozejko · MIT License"
+
+# ---------------------------------------------------------------- design tokens
 CANVAS = "#EEF0F3"
 SURFACE = "#FFFFFF"
 RAISED = "#F5F6F8"
@@ -35,13 +42,19 @@ F_SMALL = ("Segoe UI", 9)
 F_VALUE = ("Bahnschrift", 16, "bold")
 F_MONO = ("Cascadia Mono", 9)
 
+GOALS = [
+    ("gamer", "Gamer", "Max FPS & benchmarks. Auto-PL tests 0 % to +10 %."),
+    ("balanced", "Balanced", "Full performance, less waste. Auto-PL down to -10 % (max 1 % loss)."),
+    ("efficiency", "Efficiency", "Cool & quiet. Auto-PL down to -20 % (max 2 % loss)."),
+]
 PRESETS = [
-    ("rock_solid", "Rock-Solid", "Games + AI. Largest reserve, 5 min AI soak."),
-    ("balanced", "Balanced", "AI-verified sweet spot, 3 min AI soak."),
-    ("aggressive", "Max Silicon Limit", "Benchmarks. Minimal reserve, 90 s soak."),
+    ("rock_solid", "Safe", "Rock-solid for games + AI. Largest voltage reserve, 5 min soak."),
+    ("balanced", "Standard", "Recommended daily sweet spot, 3 min soak."),
+    ("aggressive", "Push", "Near silicon limit for benchmarks. Minimal reserve, 90 s soak."),
 ]
 PHASES = [("baseline", "Baseline"), ("undervolt", "Undervolt"), ("vram", "VRAM"), ("power", "Power limit"),
           ("ai_hardening", "Hardening"), ("completed", "Applied")]
+PHASE_PROGRESS = {"baseline": 0.08, "undervolt": 0.28, "vram": 0.50, "power": 0.68, "ai_hardening": 0.85, "completed": 1.0}
 TILES = [("uv_mv", "Voltage offset"), ("vram_mhz", "VRAM clock"), ("gfx_mhz", "Core clock"), ("hotspot_c", "Hotspot"),
          ("power_w", "Board power"), ("fan_rpm", "Fan"), ("gflops", "Compute"), ("eff", "Efficiency")]
 PL_MIN, PL_MAX = -30, 10
@@ -55,6 +68,54 @@ def light_titlebar(root):
         ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(val), ctypes.sizeof(val))
     except Exception:
         pass
+
+
+class AppleProgressBar(tk.Canvas):
+    """Smooth, rounded Apple-style pill progress bar."""
+
+    def __init__(self, parent, height=12, bg=SURFACE, track=SUNKEN, fill=ACCENT):
+        super().__init__(parent, height=height, bg=bg, highlightthickness=0)
+        self.bar_h = height
+        self.track_color = track
+        self.fill_color = fill
+        self.current = 0.0
+        self.target = 0.0
+        self._animating = False
+        self.bind("<Configure>", lambda _e: self._draw())
+
+    def set(self, fraction):
+        self.target = max(0.0, min(1.0, float(fraction)))
+        if not self._animating:
+            self._animating = True
+            self._animate()
+
+    def _animate(self):
+        diff = self.target - self.current
+        if abs(diff) < 0.003:
+            self.current = self.target
+            self._draw()
+            self._animating = False
+            return
+        self.current += diff * 0.18
+        self._draw()
+        self.after(16, self._animate)
+
+    def _pill(self, x1, y1, x2, y2, color):
+        r = (y2 - y1) / 2
+        if x2 - x1 < y2 - y1:
+            x2 = x1 + (y2 - y1)
+        self.create_oval(x1, y1, x1 + 2 * r, y2, fill=color, outline=color)
+        self.create_oval(x2 - 2 * r, y1, x2, y2, fill=color, outline=color)
+        self.create_rectangle(x1 + r, y1, x2 - r, y2, fill=color, outline=color)
+
+    def _draw(self):
+        self.delete("all")
+        w = max(self.winfo_width(), 20)
+        h = self.bar_h
+        self._pill(1, 1, w - 1, h - 1, self.track_color)
+        if self.current > 0.005:
+            fw = max(h, int((w - 2) * self.current))
+            self._pill(1, 1, fw, h - 1, self.fill_color)
 
 
 class Toggle(tk.Canvas):
@@ -108,21 +169,98 @@ class Led(tk.Canvas):
         self.create_oval(s * .2, s * .2, s * .8, s * .8, fill=color, outline="")
 
 
+class SpawnItemsLogo(tk.Canvas):
+    """Vector isometric cube logo matching spawnitems-group.gitlab.io."""
+
+    def __init__(self, parent, size=26, bg=SURFACE):
+        super().__init__(parent, width=size, height=size, bg=bg, highlightthickness=0)
+        s = size
+        cx, cy = s * 0.5, s * 0.5
+        r = s * 0.44
+        dx, dy = r * 0.866, r * 0.5
+        # Top face (teal)
+        self.create_polygon(cx, cy - r, cx + dx, cy - dy, cx, cy, cx - dx, cy - dy, fill="#0D8A83", outline="")
+        # Left face (dark charcoal)
+        self.create_polygon(cx - dx, cy - dy, cx, cy, cx, cy + r, cx - dx, cy + dy, fill="#15181C", outline="")
+        # Right face (deep teal)
+        self.create_polygon(cx + dx, cy - dy, cx + dx, cy + dy, cx, cy + r, cx, cy, fill="#074F4B", outline="")
+        # Subtle inner accent core
+        ir = r * 0.34
+        idx, idy = ir * 0.866, ir * 0.5
+        self.create_polygon(cx, cy - ir, cx + idx, cy - idy, cx, cy, cx - idx, cy - idy, fill="#E2F2F0", outline="")
+        self.create_polygon(cx - idx, cy - idy, cx, cy, cx, cy + ir, cx - idx, cy + idy, fill="#D94A38", outline="")
+
+
+def show_startup_banner(root, on_done):
+    """Frameless startup banner styled after spawnitems-group.gitlab.io."""
+    splash = tk.Toplevel(root)
+    splash.overrideredirect(True)
+    splash.attributes("-topmost", True)
+    splash.configure(bg=LINE)
+    w, h = 480, 210
+    sw, sh = splash.winfo_screenwidth(), splash.winfo_screenheight()
+    splash.geometry(f"{w}x{h}+{(sw - w) // 2}+{(sh - h) // 2}")
+
+    inner = tk.Frame(splash, bg=SURFACE)
+    inner.pack(fill="both", expand=True, padx=1, pady=1)
+
+    # Top brand row: Logo + SpawnItems left, pill badge right
+    top = tk.Frame(inner, bg=SURFACE)
+    top.pack(fill="x", padx=22, pady=(16, 10))
+    SpawnItemsLogo(top, size=24, bg=SURFACE).pack(side="left")
+    tk.Label(top, text="SpawnItems", font=("Bahnschrift SemiBold Condensed", 15, "bold"),
+             fg=TEXT, bg=SURFACE).pack(side="left", padx=(7, 0))
+    tk.Label(top, text=f"  {APP_VERSION} · free & open source  ", font=("Segoe UI Semibold", 8),
+             fg=ACCENT, bg=ACCENT_SOFT, pady=3).pack(side="right")
+
+    tk.Frame(inner, bg=LINE, height=1).pack(fill="x", padx=22)
+
+    # Hero title & subtitle
+    tk.Label(inner, text=APP_NAME, font=("Bahnschrift SemiBold Condensed", 24, "bold"),
+             fg=TEXT, bg=SURFACE, anchor="w").pack(fill="x", padx=22, pady=(14, 0))
+    tk.Label(inner, text="for AMD Radeon RX 9070 XT · RX 9070 · RX 9060 XT",
+             font=("Bahnschrift SemiBold Condensed", 11), fg=MUTED, bg=SURFACE, anchor="w").pack(fill="x", padx=22, pady=(2, 0))
+
+    # Apple-style rounded progress bar
+    bar = AppleProgressBar(inner, height=7, bg=SURFACE)
+    bar.pack(fill="x", padx=22, pady=(16, 0))
+    splash.after(60, lambda: bar.set(1.0))
+
+    # Very subtle bottom line with author & license
+    foot = tk.Frame(inner, bg=SURFACE)
+    foot.pack(fill="x", padx=22, pady=(12, 12))
+    tk.Label(foot, text=APP_COPYRIGHT, font=("Segoe UI", 7), fg=FAINT, bg=SURFACE).pack(side="left")
+    tk.Label(foot, text="spawnitems-group.gitlab.io", font=("Segoe UI", 7), fg=FAINT, bg=SURFACE).pack(side="right")
+
+    def finish():
+        splash.destroy()
+        on_done()
+
+    splash.after(1900, finish)
+
+
 class SweetSpotApp:
     def __init__(self, root):
         self.root = root
-        root.title("RDNA 4 Sweet-Spot Tuner")
-        root.geometry("1200x880")
-        root.minsize(1080, 840)
+        root.withdraw()
+        root.title(f"{APP_NAME} {APP_VERSION}")
+        root.geometry("1200x870")
+        root.minsize(1080, 790)
         root.configure(bg=CANVAS)
-        light_titlebar(root)
         self.is_running = False
         self.tuner = None
-        self.preset = "rock_solid"
+        self.goal = "balanced"
+        self.preset = "balanced"
         self.power_mode = "auto"
-        self.power_limit = -10
+        self.power_limit = 0
+        self.adv_open = False
         self.skipped = set()
         self.build()
+        show_startup_banner(root, self._reveal_main)
+
+    def _reveal_main(self):
+        self.root.deiconify()
+        light_titlebar(self.root)
         self.refresh_status()
 
     # ------------------------------------------------------------------ building blocks
@@ -143,28 +281,28 @@ class SweetSpotApp:
         title_lbl = tk.Label(row, text=title, font=F_BODY_B, fg=TEXT, bg=SURFACE, anchor="w")
         title_lbl.pack(fill="x")
         hint_lbl = tk.Label(row, text=hint, font=F_SMALL, fg=MUTED, bg=SURFACE, anchor="w", justify="left",
-                            wraplength=300 - indent)
+                            wraplength=295 - indent)
         hint_lbl.pack(fill="x")
         t.labels = (title_lbl, hint_lbl)
         return t
 
     def button(self, parent, text, cmd, primary=False):
-        b = tk.Button(parent, text=text, command=cmd, relief="flat", bd=0, cursor="hand2",
-                      font=("Bahnschrift", 13, "bold") if primary else F_BODY,
-                      fg="#FFFFFF" if primary else TEXT, bg=ACCENT if primary else SURFACE,
-                      activebackground=ACCENT_HI if primary else RAISED, activeforeground="#FFFFFF" if primary else TEXT,
-                      highlightthickness=0 if primary else 1, highlightbackground=LINE, pady=9)
-        return b
+        return tk.Button(parent, text=text, command=cmd, relief="flat", bd=0, cursor="hand2",
+                         font=("Bahnschrift", 13, "bold") if primary else F_BODY,
+                         fg="#FFFFFF" if primary else TEXT, bg=ACCENT if primary else SURFACE,
+                         activebackground=ACCENT_HI if primary else RAISED, activeforeground="#FFFFFF" if primary else TEXT,
+                         highlightthickness=0 if primary else 1, highlightbackground=LINE, pady=9)
 
     # ------------------------------------------------------------------ layout
     def build(self):
         head = tk.Frame(self.root, bg=CANVAS)
         head.pack(fill="x", padx=22, pady=(16, 10))
-        tk.Label(head, text="RDNA 4 Sweet-Spot Tuner", font=F_TITLE, fg=TEXT, bg=CANVAS).pack(side="left")
+        SpawnItemsLogo(head, size=26, bg=CANVAS).pack(side="left", padx=(0, 8))
+        tk.Label(head, text=f"{APP_NAME} {APP_VERSION}", font=("Bahnschrift SemiBold Condensed", 20, "bold"), fg=TEXT, bg=CANVAS).pack(side="left")
         self.status_box = tk.Frame(head, bg=CANVAS)
         self.status_box.pack(side="right")
         self.leds = {}
-        for key, label in (("gpu", detect_radeon_gpu_name()), ("admin", "Administrator"), ("bridge", "ADLX bridge"),
+        for key, label in (("gpu", "Detecting GPU…"), ("admin", "Administrator"), ("bridge", "ADLX bridge"),
                            ("soak", "AI soak")):
             f = tk.Frame(self.status_box, bg=CANVAS)
             f.pack(side="left", padx=(14, 0))
@@ -175,60 +313,72 @@ class SweetSpotApp:
             self.leds[key] = (led, lbl)
 
         body = tk.Frame(self.root, bg=CANVAS)
-        body.pack(fill="both", expand=True, padx=22, pady=(0, 18))
+        body.pack(fill="both", expand=True, padx=22, pady=(0, 8))
         left = tk.Frame(body, bg=CANVAS, width=390)
         left.pack(side="left", fill="y")
         left.pack_propagate(False)
         right = tk.Frame(body, bg=CANVAS)
         right.pack(side="left", fill="both", expand=True, padx=(16, 0))
 
-        # --- 1. preset
-        pc = self.card(left, "Stability", fill="x")
-        seg = tk.Frame(pc, bg=SUNKEN)
-        seg.pack(fill="x", padx=16, pady=(10, 4))
+        # --- 1. Goal (Gamer / Balanced / Efficiency)
+        gc = self.card(left, "Goal", fill="x")
+        seg_g = tk.Frame(gc, bg=SUNKEN)
+        seg_g.pack(fill="x", padx=16, pady=(10, 4))
+        self.goal_btns = {}
+        for key, name, _hint in GOALS:
+            b = tk.Label(seg_g, text=name, font=F_BODY, fg=MUTED, bg=SUNKEN, pady=7, cursor="hand2")
+            b.pack(side="left", fill="x", expand=True, padx=2, pady=2)
+            b.bind("<Button-1>", lambda _e, k=key: self.select_goal(k))
+            self.goal_btns[key] = b
+        self.goal_hint = tk.Label(gc, font=F_SMALL, fg=MUTED, bg=SURFACE, anchor="w", justify="left", wraplength=350)
+        self.goal_hint.pack(fill="x", padx=16, pady=(0, 10))
+
+        # --- 2. Stability (Safe / Standard / Push)
+        pc = self.card(left, "Stability", fill="x", pady=(8, 0))
+        seg_p = tk.Frame(pc, bg=SUNKEN)
+        seg_p.pack(fill="x", padx=16, pady=(10, 4))
         self.preset_btns = {}
         for key, name, _hint in PRESETS:
-            b = tk.Label(seg, text=name, font=F_BODY, fg=MUTED, bg=SUNKEN, pady=6, cursor="hand2")
+            b = tk.Label(seg_p, text=name, font=F_BODY, fg=MUTED, bg=SUNKEN, pady=7, cursor="hand2")
             b.pack(side="left", fill="x", expand=True, padx=2, pady=2)
             b.bind("<Button-1>", lambda _e, k=key: self.select_preset(k))
             self.preset_btns[key] = b
-        self.preset_hint = tk.Label(pc, font=F_SMALL, fg=MUTED, bg=SURFACE, anchor="w")
+        self.preset_hint = tk.Label(pc, font=F_SMALL, fg=MUTED, bg=SURFACE, anchor="w", justify="left", wraplength=350)
         self.preset_hint.pack(fill="x", padx=16, pady=(0, 10))
 
-        # --- 2. what to tune
-        tc = self.card(left, "What to tune", fill="x", pady=(8, 0))
-        uv = tk.Frame(tc, bg=SURFACE)
-        uv.pack(fill="x", padx=16, pady=(8, 5))
-        tk.Label(uv, text="always", font=F_SMALL, fg=ACCENT, bg=ACCENT_SOFT, padx=6).pack(side="right")
-        tk.Label(uv, text="Core voltage (undervolt)", font=F_BODY_B, fg=TEXT, bg=SURFACE, anchor="w").pack(fill="x")
-        tk.Label(uv, text="Lowest stable voltage offset, 1 mV precision.", font=F_SMALL, fg=MUTED, bg=SURFACE,
-                 anchor="w").pack(fill="x")
-        self.t_vram = self.option(tc, "VRAM overclock", "Higher GDDR6 clock while bandwidth still scales. "
-                                  "Off = voltage only.", True, self.on_vram_toggle)
-        self.t_fast = self.option(tc, "Fast VRAM timing", "Some cards crash in games with it.", False, indent=14)
+        # --- 3. Collapsible Advanced settings
+        self.adv_card = self.card(left, fill="x", pady=(8, 0))
+        self.adv_hdr = tk.Frame(self.adv_card, bg=SURFACE, cursor="hand2")
+        self.adv_hdr.pack(fill="x", padx=16, pady=10)
+        self.adv_lbl = tk.Label(self.adv_hdr, text="▸  Advanced settings", font=F_HEAD, fg=MUTED, bg=SURFACE, anchor="w")
+        self.adv_lbl.pack(side="left")
+        self.adv_summary = tk.Label(self.adv_hdr, text="VRAM OC · Auto-PL · Autostart", font=F_SMALL, fg=FAINT, bg=SURFACE)
+        self.adv_summary.pack(side="right")
+        for w in (self.adv_hdr, self.adv_lbl, self.adv_summary):
+            w.bind("<Button-1>", lambda _e: self.toggle_advanced())
 
-        # power limit
-        pl = tk.Frame(tc, bg=SURFACE)
-        pl.pack(fill="x", padx=16, pady=(8, 2))
-        tk.Label(pl, text="Power limit", font=F_BODY_B, fg=TEXT, bg=SURFACE, anchor="w").pack(fill="x")
+        self.adv_body = tk.Frame(self.adv_card, bg=SURFACE)
+        self.t_vram = self.option(self.adv_body, "VRAM overclock", "Higher GDDR6 clock while bandwidth scales.", True, self.on_vram_toggle)
+        self.t_fast = self.option(self.adv_body, "Fast VRAM timing", "Some cards crash in games with it.", False, indent=14)
+
+        pl = tk.Frame(self.adv_body, bg=SURFACE)
+        pl.pack(fill="x", padx=16, pady=(6, 2))
+        tk.Label(pl, text="Power limit override", font=F_BODY_B, fg=TEXT, bg=SURFACE, anchor="w").pack(fill="x")
         seg2 = tk.Frame(pl, bg=SUNKEN)
-        seg2.pack(fill="x", pady=(5, 0))
+        seg2.pack(fill="x", pady=(4, 0))
         self.pl_btns = {}
-        for key, name in (("off", "Off"), ("manual", "Manual"), ("auto", "Auto")):
-            b = tk.Label(seg2, text=name, font=F_BODY, fg=MUTED, bg=SUNKEN, pady=5, cursor="hand2")
+        for key, name in (("auto", "Auto (Goal)"), ("off", "Off (0 %)"), ("manual", "Manual")):
+            b = tk.Label(seg2, text=name, font=F_SMALL, fg=MUTED, bg=SUNKEN, pady=5, cursor="hand2")
             b.pack(side="left", fill="x", expand=True, padx=2, pady=2)
             b.bind("<Button-1>", lambda _e, k=key: self.select_power(k))
             self.pl_btns[key] = b
-        self.pl_detail = tk.Frame(tc, bg=SURFACE)
-        self.pl_detail.pack(fill="x", padx=16, pady=(5, 10))
-        self.select_power(self.power_mode)
+        self.pl_detail = tk.Frame(self.adv_body, bg=SURFACE)
+        self.pl_detail.pack(fill="x", padx=16, pady=(4, 6))
 
-        # --- 3. after tuning
-        ac = self.card(left, "After tuning", fill="x", pady=(8, 0))
-        self.t_keepfan = self.option(ac, "Keep my fan curve", "Your Adrenalin fan curve is restored afterwards.", True)
-        self.t_auto = self.option(ac, "Apply at Windows logon", "With crash-reboot protection.", True)
-        self.t_fan = self.option(ac, "Log fan speed", "Writes telemetry_log.csv.", False)
-        tk.Frame(ac, bg=SURFACE, height=4).pack()
+        self.t_keepfan = self.option(self.adv_body, "Keep my fan curve", "Restore your Adrenalin fan curve afterwards.", True)
+        self.t_auto = self.option(self.adv_body, "Apply at Windows logon", "With crash-reboot Canary protection.", True)
+        self.t_fan = self.option(self.adv_body, "Log fan speed", "Writes telemetry_log.csv.", False)
+        tk.Frame(self.adv_body, bg=SURFACE, height=6).pack()
 
         # --- actions
         self.start_btn = self.button(left, "Start tuning", self.start_tuning, primary=True)
@@ -251,19 +401,28 @@ class SweetSpotApp:
             tk.Label(cell, textvariable=var, font=F_VALUE, fg=TEXT, bg=SURFACE, anchor="w").pack(fill="x", padx=12, pady=(0, 10))
             self.metric[key] = var
 
-        # --- phase stepper
-        ph = tk.Frame(right, bg=SURFACE, highlightbackground=LINE, highlightthickness=1)
-        ph.pack(fill="x", pady=(2, 10))
+        # --- phase stepper + Apple-style rounded progress bar
+        ph_card = tk.Frame(right, bg=SURFACE, highlightbackground=LINE, highlightthickness=1)
+        ph_card.pack(fill="x", pady=(2, 10))
+        ph = tk.Frame(ph_card, bg=SURFACE)
+        ph.pack(fill="x")
         self.phase_w = {}
         for i, (key, label) in enumerate(PHASES):
             f = tk.Frame(ph, bg=SURFACE)
-            f.grid(row=0, column=i, sticky="ew", padx=4, pady=9)
+            f.grid(row=0, column=i, sticky="ew", padx=4, pady=(9, 4))
             ph.columnconfigure(i, weight=1, uniform="p")
             led = Led(f, bg=SURFACE, size=14)
             led.pack(side="left", padx=(8, 4))
             lbl = tk.Label(f, text=label, font=F_SMALL, fg=FAINT, bg=SURFACE)
             lbl.pack(side="left")
             self.phase_w[key] = (led, lbl, label)
+
+        pb_row = tk.Frame(ph_card, bg=SURFACE)
+        pb_row.pack(fill="x", padx=12, pady=(2, 10))
+        self.progress = AppleProgressBar(pb_row, height=10, bg=SURFACE)
+        self.progress.pack(side="left", fill="x", expand=True)
+        self.progress_pct = tk.Label(pb_row, text="0 %", font=("Segoe UI Semibold", 9), fg=MUTED, bg=SURFACE, width=5, anchor="e")
+        self.progress_pct.pack(side="right", padx=(8, 0))
 
         # --- log
         lc = tk.Frame(right, bg=LOG_BG, highlightbackground=LINE, highlightthickness=1)
@@ -277,9 +436,16 @@ class SweetSpotApp:
         sb.config(command=self.log_text.yview)
         for tag, color in (("ok", "#11804A"), ("err", "#B42318"), ("warn", "#8A5A00"), ("tele", "#2F5FA8"), ("hdr", TEXT)):
             self.log_text.tag_config(tag, foreground=color)
-        self.write_log("Close games and other AI programs (including AI Studio), choose what to tune and press Start tuning.")
+
+        # --- footer
+        tk.Label(self.root, text=f"SpawnItems  ·  {APP_NAME} {APP_VERSION}  ·  {APP_COPYRIGHT}",
+                 font=("Segoe UI", 8), fg=FAINT, bg=CANVAS).pack(pady=(0, 8))
+
+        self.write_log("Pick your Goal (Gamer / Balanced / Efficiency) and Stability, then press Start tuning.")
         self.write_log("The screen may go black for a moment while the tuner looks for the limit - that is expected.")
+        self.select_goal(self.goal)
         self.select_preset(self.preset)
+        self.select_power(self.power_mode)
         self.set_phase(None)
 
     # ------------------------------------------------------------------ status LEDs
@@ -303,6 +469,24 @@ class SweetSpotApp:
             lbl.config(text=text, fg=TEXT if color == LED_BAD else MUTED)
 
     # ------------------------------------------------------------------ interaction
+    def toggle_advanced(self):
+        self.adv_open = not self.adv_open
+        if self.adv_open:
+            self.adv_lbl.config(text="▾  Advanced settings", fg=TEXT)
+            self.adv_body.pack(fill="x")
+        else:
+            self.adv_lbl.config(text="▸  Advanced settings", fg=MUTED)
+            self.adv_body.pack_forget()
+
+    def select_goal(self, key):
+        if self.is_running:
+            return
+        self.goal = key
+        for k, b in self.goal_btns.items():
+            on = k == key
+            b.config(bg=SURFACE if on else SUNKEN, fg=ACCENT if on else MUTED, font=F_BODY_B if on else F_BODY)
+        self.goal_hint.config(text=next(h for k, _n, h in GOALS if k == key))
+
     def select_preset(self, key):
         if self.is_running:
             return
@@ -323,16 +507,15 @@ class SweetSpotApp:
         self.power_mode = mode
         for k, b in self.pl_btns.items():
             on = k == mode
-            b.config(bg=SURFACE if on else SUNKEN, fg=ACCENT if on else MUTED, font=F_BODY_B if on else F_BODY)
+            b.config(bg=SURFACE if on else SUNKEN, fg=ACCENT if on else MUTED, font=("Segoe UI Semibold", 9) if on else F_SMALL)
         for w in self.pl_detail.winfo_children():
             w.destroy()
         if mode == "off":
             tk.Label(self.pl_detail, text="Driver default (0 %) - not changed.", font=F_SMALL, fg=MUTED, bg=SURFACE,
                      anchor="w").pack(fill="x")
         elif mode == "auto":
-            tk.Label(self.pl_detail, text=f"Finds the lowest limit that keeps at least {100 - AUTO_PL_MAX_LOSS * 100:.0f} % "
-                     "of the compute speed - cooler, quieter, less power. Adds about 1-2 min.",
-                     font=F_SMALL, fg=MUTED, bg=SURFACE, anchor="w", justify="left", wraplength=340).pack(fill="x")
+            tk.Label(self.pl_detail, text="Controlled automatically by your selected Goal above.",
+                     font=F_SMALL, fg=MUTED, bg=SURFACE, anchor="w").pack(fill="x")
         else:
             row = tk.Frame(self.pl_detail, bg=SURFACE)
             row.pack(fill="x")
@@ -344,8 +527,6 @@ class SweetSpotApp:
                     self.pl_label = tk.Label(row, font=("Bahnschrift", 13, "bold"), fg=TEXT, bg=SURFACE)
                     self.pl_label.pack(side="left", expand=True)
             self.bump_power(0)
-            tk.Label(self.pl_detail, text=f"Range {PL_MIN} % to +{PL_MAX} % (the driver may allow less).",
-                     font=F_SMALL, fg=MUTED, bg=SURFACE, anchor="w").pack(fill="x", pady=(4, 0))
 
     def bump_power(self, step):
         if self.is_running:
@@ -373,6 +554,9 @@ class SweetSpotApp:
             else:
                 led.set(LED_OFF)
                 lbl.config(text=name, fg=FAINT, font=F_SMALL)
+        pct = PHASE_PROGRESS.get(active, 0.0)
+        self.progress.set(pct)
+        self.progress_pct.config(text=f"{int(pct * 100)} %")
 
     def on_telemetry(self, data):
         def _update():
@@ -436,8 +620,9 @@ class SweetSpotApp:
         self.log_text.config(state="normal")
         self.log_text.delete("1.0", "end")
         self.log_text.config(state="disabled")
-        opts = dict(safety_mode=self.preset, fast_timing=self.t_fast.get(), vram_oc=self.t_vram.get(),
-                    power_mode=self.power_mode, power_limit=self.power_limit if self.power_mode == "manual" else 0,
+        opts = dict(goal_mode=self.goal, safety_mode=self.preset, fast_timing=self.t_fast.get(),
+                    vram_oc=self.t_vram.get(), power_mode=self.power_mode,
+                    power_limit=self.power_limit if self.power_mode == "manual" else 0,
                     log_fan=self.t_fan.get(), autostart=self.t_auto.get(), keep_fan=self.t_keepfan.get())
 
         def worker():
@@ -459,9 +644,10 @@ class SweetSpotApp:
         if self.is_running:
             return
         try:
-            subprocess.run([BRIDGE_EXE, "--reset"], capture_output=True, timeout=8)
+            subprocess.run([BRIDGE_EXE, "--reset"], capture_output=True, timeout=8, creationflags=CREATE_NO_WINDOW)
             for task in ("RDNA4_SweetSpot_AutoApply", "RX9070XT_SweetSpot_AutoApply"):
-                subprocess.run(f'schtasks /Delete /TN "{task}" /F', shell=True, capture_output=True)
+                subprocess.run(f'schtasks /Delete /TN "{task}" /F', shell=True, capture_output=True, creationflags=CREATE_NO_WINDOW)
+            self.set_phase(None)
             self.write_log("[OK] GPU reset to factory values. Logon tasks removed.")
         except Exception as e:
             self.write_log(f"[ERROR] Reset failed: {e}")

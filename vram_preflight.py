@@ -1,3 +1,4 @@
+CREATE_NO_WINDOW = 0x08000000
 """Zero-Dependency Pre-Flight VRAM Check & Cleanup fuer RDNA 4 SweetSpot Tuner v2."""
 import gc
 import subprocess
@@ -10,7 +11,7 @@ def get_vram_usage_mb():
         "if ($c) { [math]::Round(($c.CounterSamples | Measure-Object CookedValue -Sum).Sum / 1MB) } else { -1 }"
     )
     try:
-        res = subprocess.run(["powershell", "-NoProfile", "-Command", cmd], capture_output=True, text=True, timeout=6)
+        res = subprocess.run(["powershell", "-NoProfile", "-Command", cmd], capture_output=True, text=True, timeout=6, creationflags=CREATE_NO_WINDOW)
         val = res.stdout.strip()
         return int(val) if val.lstrip("-").isdigit() else -1
     except Exception:
@@ -22,7 +23,7 @@ def find_gpu_heavy_processes():
     watch = ("ollama", "comfyui", "lmstudio", "koboldcpp", "blender", "furmark", "3dmark")
     found = []
     try:
-        res = subprocess.run(["tasklist", "/FO", "CSV", "/NH"], capture_output=True, text=True, timeout=5)
+        res = subprocess.run(["tasklist", "/FO", "CSV", "/NH"], capture_output=True, text=True, timeout=5, creationflags=CREATE_NO_WINDOW)
         for line in res.stdout.splitlines():
             parts = [p.strip('"') for p in line.split('","')]
             if not parts:

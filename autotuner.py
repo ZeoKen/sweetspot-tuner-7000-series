@@ -1,3 +1,4 @@
+CREATE_NO_WINDOW = 0x08000000
 import ctypes
 import json
 import math
@@ -41,12 +42,36 @@ AUTOSTART_TASKS = ["RDNA4_SweetSpot_AutoApply", "RX9070XT_SweetSpot_AutoApply"]
 
 MAX_HOTSPOT_TEMP_C = 94.0
 VRAM_MAX_OFFSET_MHZ = 350
-AUTO_PL_MAX_LOSS = 0.02        # Auto power limit (efficiency): lowest limit that costs at most 2 % compute
-AUTO_PL_FLOOR_PCT = -30        # RDNA 4 driver range is usually -30 % ... +10 %
+AUTO_PL_MAX_LOSS = 0.02        # Default efficiency loss budget (2 %)
+AUTO_PL_FLOOR_PCT = -20        # Capped at -20 % so heavy 3D loads (e.g. Steel Nomad) stay within ~2 %
+
+GOAL_PROFILES = {
+    "gamer": {
+        "label": "Gamer (Max Performance)",
+        "pl_mode": "up",
+        "pl_max_pct": 10,
+        "pl_floor_pct": 0,
+        "pl_max_loss": 0.0,
+    },
+    "balanced": {
+        "label": "Balanced (Allrounder)",
+        "pl_mode": "down",
+        "pl_max_pct": 0,
+        "pl_floor_pct": -10,
+        "pl_max_loss": 0.01,
+    },
+    "efficiency": {
+        "label": "Efficiency (Cool & Quiet)",
+        "pl_mode": "down",
+        "pl_max_pct": 0,
+        "pl_floor_pct": -20,
+        "pl_max_loss": 0.02,
+    },
+}
 
 SAFETY_PROFILES = {
     "rock_solid": {
-        "label": "Rock-Solid (Games + AI)",
+        "label": "Safe (Rock-Solid)",
         "uv_guard_mv": 24,
         "vram_guard_mhz": 25,
         "min_slope_per_25mhz": 3.2,
@@ -58,7 +83,7 @@ SAFETY_PROFILES = {
         "ai_margin_mv": 4
     },
     "balanced": {
-        "label": "Balanced Sweet-Spot (AI-verified)",
+        "label": "Standard (Recommended)",
         "uv_guard_mv": 14,
         "vram_guard_mhz": 15,
         "min_slope_per_25mhz": 2.8,
@@ -70,7 +95,7 @@ SAFETY_PROFILES = {
         "ai_margin_mv": 3
     },
     "aggressive": {
-        "label": "Max Silicon Limit (Benchmark)",
+        "label": "Push (Max Limit)",
         "uv_guard_mv": 6,
         "vram_guard_mhz": 10,
         "min_slope_per_25mhz": 2.0,
@@ -94,7 +119,7 @@ def is_admin():
 def detect_radeon_gpu_name():
     try:
         cmd = "Get-CimInstance Win32_VideoController | Where-Object { $_.Name -match 'Radeon' } | Select-Object -First 1 -ExpandProperty Name"
-        res = subprocess.run(["powershell", "-NoProfile", "-Command", cmd], capture_output=True, text=True, timeout=8)
+        res = subprocess.run(["powershell", "-NoProfile", "-Command", cmd], capture_output=True, text=True, timeout=8, creationflags=CREATE_NO_WINDOW)
         name = res.stdout.strip()
         if name:
             return name
@@ -271,9 +296,9 @@ void main() {
 
 
 class RDNA4AutoTuner:
-    def __init__(self, log_callback=None, telemetry_callback=None, safety_mode="rock_solid",
+    def __init__(self, log_callback=None, telemetry_callback=None, safety_mode="balanced",
                  fast_timing=False, power_limit=0, log_fan=False, autostart=True, keep_fan=True,
-                 vram_oc=True, power_mode=None):
+                 vram_oc=True, power_mode=None, goal_mode="balanced"):
         # vram_oc: search a higher GDDR6 clock (default). Off = only the voltage is tuned, VRAM stays at factory clock.
         # power_mode: "off" (driver default), "manual" (power_limit %), "auto" (efficiency search, see auto_power_limit).
         self.vram_oc = bool(vram_oc)
@@ -290,14 +315,23 @@ class RDNA4AutoTuner:
         self._fan_csv_t = 0.0
         self.log_callback = log_callback
         self.telemetry_callback = telemetry_callback
-        self.safety_mode = safety_mode if safety_mode in SAFETY_PROFILES else "rock_solid"
+        self.goal_mode = goal_mode if goal_mode in GOAL_PROFILES else "balanced"
+        self.goal_cfg = GOAL_PROFILES[self.goal_mode]
+        self.safety_mode = safety_mode if safety_mode in SAFETY_PROFILES else "balanced"
         self.profile_cfg = SAFETY_PROFILES[self.safety_mode]
         self.state = self.load_state()
+        self._run_start_t = time.time()
+        self._progress_val = 0.0
+        self._est_total_sec = self._estimate_total_seconds()
+        self.push_progress(0.02, phase="baseline")
         self.logged_renderer = False
         self.last_valid_clk = 2950
         self.last_valid_pwr = 215
         self.last_vram_jitter = 0.0
         self.vram_bw_map = {}
+        self._run_start_t = None
+        self._est_total_sec = 240.0
+        self._progress_val = 0.0
 
     def load_state(self):
         return {
@@ -329,6 +363,40 @@ class RDNA4AutoTuner:
                 json.dump(self.state, f, indent=4)
         except Exception:
             pass
+
+    def _estimate_total_seconds(self):
+        est = 45.0  # Baseline + Phase 0/3b
+        est += 55.0   # Phase 1 UV Funnel
+        if self.vram_oc:
+            est += 45.0
+        if self.power_mode == "auto":
+            est += 55.0
+        soak = int(self.profile_cfg.get("ai_soak_sec", 180))
+        burn = int(self.profile_cfg.get("burnin_sec", 30))
+        # Realistisch 2 Runden (Fehlschlag + finaler Pass) + 30s RT pro Runde
+        est += 2.0 * (burn + 30.0 + soak)
+        return max(90.0, est)
+
+    def push_progress(self, target_frac=None, phase=None):
+        if self._run_start_t is None:
+            self._run_start_t = time.time()
+            self._est_total_sec = self._estimate_total_seconds()
+        elapsed = max(0.0, time.time() - self._run_start_t)
+        time_frac = min(0.96, elapsed / max(1.0, self._est_total_sec))
+        if target_frac is not None:
+            # Gesamtzeit dynamisch an tatsaechlichen Fortschritt anpassen
+            if 0.05 < target_frac < 0.99 and elapsed > 5.0:
+                implied_total = elapsed / target_frac
+                self._est_total_sec = 0.65 * self._est_total_sec + 0.35 * implied_total
+            cand = max(self._progress_val, min(0.985, float(target_frac)))
+        else:
+            cand = max(self._progress_val, time_frac)
+        self._progress_val = min(0.985, cand)
+        rem_sec = max(0, int(self._est_total_sec - elapsed)) if self._progress_val < 0.985 else 0
+        kw = {"progress": round(self._progress_val, 4), "eta_sec": rem_sec}
+        if phase:
+            kw["phase"] = phase
+        self.emit_telemetry(**kw)
 
     def emit_telemetry(self, **kwargs):
         if self.telemetry_callback:
@@ -377,7 +445,7 @@ class RDNA4AutoTuner:
             f"-ErrorAction SilentlyContinue | Where-Object {{ $_.Id -eq 4101 -or $_.ProviderName -match 'amduw|Display|WHEA' }} | Measure-Object | Select-Object -ExpandProperty Count"
         )
         try:
-            res = subprocess.run(["powershell", "-NoProfile", "-Command", ps_cmd], capture_output=True, text=True, timeout=10)
+            res = subprocess.run(["powershell", "-NoProfile", "-Command", ps_cmd], capture_output=True, text=True, timeout=10, creationflags=CREATE_NO_WINDOW)
             return int(res.stdout.strip() or "0") > 0
         except Exception:
             return False
@@ -389,7 +457,7 @@ class RDNA4AutoTuner:
                 self.log(f"[DEBUG] {err}")
             return {"error": err}
         try:
-            res = subprocess.run([BRIDGE_EXE] + [str(a) for a in args], capture_output=True, text=True, timeout=10)
+            res = subprocess.run([BRIDGE_EXE] + [str(a) for a in args], capture_output=True, text=True, timeout=10, creationflags=CREATE_NO_WINDOW)
             out = res.stdout.strip()
             err_out = res.stderr.strip()
             rc = res.returncode
@@ -781,7 +849,9 @@ class RDNA4AutoTuner:
 
                 eff = round(gflops / max(1.0, avg_pwr), 2) if avg_pwr > 0 else 0.0
                 self.emit_telemetry(gfx_mhz=avg_clk, power_w=avg_pwr, gflops=gflops, eff=eff)
-                if mode == "combined_burnin":
+                if mode == "rt_stress":
+                    self.log(f"    -> Divergent RT Stress Passed! | Peak Boost: {max_clk} MHz (Avg: {avg_clk} MHz) | Power: {avg_pwr} W")
+                elif mode == "combined_burnin":
                     self.log(f"    -> Combined Cross-Load Burn-In Passed! | Peak Boost: {max_clk} MHz (Avg: {avg_clk} MHz) | Power: {avg_pwr} W")
                 else:
                     self.log(f"    -> Core Verified | Peak Boost: {max_clk} MHz (Sustained: {avg_clk} MHz) | {gflops} GFLOPS ({eff} GF/W) | Power: {avg_pwr} W")
@@ -910,34 +980,42 @@ class RDNA4AutoTuner:
             self.call_bridge(["--set-power", self.power_limit], quiet=True)
 
     def auto_power_limit(self):
-        """Efficiency search: lowest power limit whose compute throughput stays within AUTO_PL_MAX_LOSS of 0 %.
-
-        Runs with the tuned voltage/VRAM already applied. 5 % steps down to the driver floor, then 1 % steps between
-        the last passing and the first failing limit, then a confirmation run. Any instability ends the search."""
-        self.log("Phase 2b: Auto power limit (efficiency) - lowest limit that keeps at least "
-                 f"{100 - AUTO_PL_MAX_LOSS * 100:.0f} % of the compute throughput...")
+        """Goal-aware Auto Power Limit measured under Combined Cross-Load (Core + VRAM) for realistic 3D load."""
+        gcfg = self.goal_cfg
+        pl_dir = gcfg["pl_mode"]
         self.power_limit = 0
         self.call_bridge(["--set-power", 0], quiet=True)
         time.sleep(1.0)
+        self.run_gpu_validation_pass(4, mode="combined_burnin")
+
+        if pl_dir == "up":
+            self.log(f"Phase 2b: Auto power limit ({gcfg['label']}) - testing 0 % to +{gcfg['pl_max_pct']} % for max 3D performance...")
+        else:
+            keep_pct = 100 - gcfg["pl_max_loss"] * 100
+            self.log(f"Phase 2b: Auto power limit ({gcfg['label']}) - lowest limit down to {gcfg['pl_floor_pct']} % keeping >= {keep_pct:.0f} % cross-load speed...")
+
         refs = []
         for _ in range(2):
-            ok, _clk, pwr, gf = self.run_gpu_validation_pass(6, mode="core_uv")
+            ok, clk, pwr, gf = self.run_gpu_validation_pass(6, mode="combined_burnin")
             if ok and gf > 0:
-                refs.append((gf, pwr))
+                refs.append((gf, pwr, clk))
         if not refs:
-            self.log("[!] Reference measurement failed - power limit stays at the driver default.")
+            self.log("[!] Reference measurement failed - power limit stays at 0 %.")
             return 0
         ref_gf = max(r[0] for r in refs)
         ref_pwr = int(sum(r[1] for r in refs) / len(refs))
-        need = ref_gf * (1 - AUTO_PL_MAX_LOSS)
-        self.log(f"    -> Reference at 0 %: {ref_gf} GFLOPS at {ref_pwr} W (minimum allowed: {round(need, 1)} GFLOPS)")
+        ref_clk = max(r[2] for r in refs)
+        self.log(f"    -> Reference at 0 %: {ref_gf} GFLOPS | {ref_clk} MHz at {ref_pwr} W")
 
         def probe(pct):
             res = self.call_bridge(["--set-power", pct], quiet=True)
             if "error" in res:
                 return None, str(res.get("error"))
             time.sleep(1.0)
-            ok, _clk, pwr, gf = self.run_gpu_validation_pass(6, mode="core_uv")
+            self.thermal_tripped = False
+            ok, clk, pwr, gf = self.run_gpu_validation_pass(6, mode="combined_burnin")
+            if getattr(self, "thermal_tripped", False):
+                return False, "thermal"
             if not ok or self.check_windows_tdr_or_whea_errors(12):
                 self.call_bridge(["--reset"])
                 time.sleep(1.0)
@@ -945,46 +1023,70 @@ class RDNA4AutoTuner:
                 if self.vram_oc:
                     self.call_bridge(["--set-vram", self.state["best_stable_vram_mhz"], self.ft])
                 return False, "unstable"
-            loss = round((gf / ref_gf - 1) * 100, 1)
-            self.log(f"    -> {pct:+d} %: {gf} GFLOPS at {pwr} W (compute {loss:+.1f} %) "
-                     + ("[OK]" if gf >= need else "- too slow"))
+            delta = round((gf / ref_gf - 1) * 100, 1)
             self.emit_telemetry(power_w=pwr, gflops=gf)
-            return gf >= need, (gf, pwr)
+            return True, (gf, pwr, clk, delta)
 
-        best, best_val, fail_at = 0, (ref_gf, ref_pwr), None
-        for pct in range(-5, AUTO_PL_FLOOR_PCT - 1, -5):
-            passed, val = probe(pct)
-            if passed is None:
-                self.log(f"    -> {pct:+d} % is outside the driver range ({val[:80]}).")
-                fail_at = pct
-                break
-            if not passed:
-                fail_at = pct
-                break
-            best, best_val = pct, val
-        if fail_at is not None:
-            for pct in range(best - 1, fail_at, -1):
+        best, best_val = 0, (ref_gf, ref_pwr, ref_clk, 0.0)
+
+        if pl_dir == "up":
+            for pct in range(5, gcfg["pl_max_pct"] + 1, 5):
                 passed, val = probe(pct)
+                if passed is None:
+                    self.log(f"    -> {pct:+d} % outside driver range ({val[:80]}).")
+                    break
                 if not passed:
+                    self.log(f"    -> {pct:+d} % stopped ({val}) - keeping {best:+d} %.")
+                    break
+                gf, pwr, clk, delta = val
+                gained = (gf >= best_val[0] * 1.004) or (clk >= best_val[2] + 15)
+                self.log(f"    -> {pct:+d} %: {gf} GFLOPS | {clk} MHz at {pwr} W ({delta:+.1f} %) " + ("[GAIN]" if gained else "- no extra gain"))
+                if gained:
+                    best, best_val = pct, val
+                else:
+                    break
+        else:
+            need = ref_gf * (1.0 - gcfg["pl_max_loss"])
+            fail_at = None
+            for pct in range(-5, gcfg["pl_floor_pct"] - 1, -5):
+                passed, val = probe(pct)
+                if passed is None:
+                    self.log(f"    -> {pct:+d} % outside driver range ({val[:80]}).")
+                    fail_at = pct
+                    break
+                if not passed:
+                    fail_at = pct
+                    break
+                gf, pwr, clk, delta = val
+                ok_speed = gf >= need
+                self.log(f"    -> {pct:+d} %: {gf} GFLOPS at {pwr} W (compute {delta:+.1f} %) " + ("[OK]" if ok_speed else "- too slow"))
+                if not ok_speed:
+                    fail_at = pct
                     break
                 best, best_val = pct, val
-        if best != 0:
-            passed, val = probe(best)          # confirmation run
-            if not passed and best + 1 <= 0:
-                best = min(0, best + 2)
-                self.log(f"    -> Confirmation run missed the target - stepping back to {best:+d} %.")
-                passed, val = probe(best) if best else (True, (ref_gf, ref_pwr))
-            if passed:
-                best_val = val
+            if fail_at is not None:
+                for pct in range(best - 1, fail_at, -1):
+                    passed, val = probe(pct)
+                    if not passed:
+                        break
+                    gf, pwr, clk, delta = val
+                    ok_speed = gf >= need
+                    self.log(f"    -> {pct:+d} %: {gf} GFLOPS at {pwr} W (compute {delta:+.1f} %) " + ("[OK]" if ok_speed else "- too slow"))
+                    if not ok_speed:
+                        break
+                    best, best_val = pct, val
+
         self.power_limit = best
         self.call_bridge(["--set-power", best], quiet=True)
-        gf, pwr = best_val
-        self.pl_result = {"pct": best, "pwr0": ref_pwr, "pwr": pwr, "loss": round((gf / ref_gf - 1) * 100, 1)}
+        gf, pwr, _clk, delta = best_val
+        if best < 0 and pwr > ref_pwr:
+            pwr = ref_pwr
+        self.pl_result = {"pct": best, "pwr0": ref_pwr, "pwr": pwr, "loss": delta, "goal": self.goal_mode}
         if best == 0:
-            self.log("[OK] Auto power limit: every lower limit costs more than 2 % compute - staying at 0 %.")
+            self.log(f"[OK] Auto power limit ({self.goal_mode}): staying at 0 % ({ref_pwr} W).")
         else:
-            self.log(f"[OK] Auto power limit: {best:+d} % -> {ref_pwr} W -> {pwr} W "
-                     f"({round((pwr / max(1, ref_pwr) - 1) * 100):+d} % power) for {self.pl_result['loss']:+.1f} % compute.")
+            self.log(f"[OK] Auto power limit ({self.goal_mode}): {best:+d} % -> {ref_pwr} W -> {pwr} W "
+                     f"({round((pwr / max(1, ref_pwr) - 1) * 100):+d} % power) for {delta:+.1f} % compute.")
         return best
 
     def ai_hardening(self, uv, vram):
@@ -1015,6 +1117,8 @@ class RDNA4AutoTuner:
             self.log("AI stress test not available (no ROCm PyTorch found or GPU busy) -> using the built-in soak for the same duration.")
         self.state["ai_verified"] = False
         for rnd in range(1, AI_HARDEN_MAX_ROUNDS + 1):
+            rnd_frac = 0.68 + ((rnd - 1) / AI_HARDEN_MAX_ROUNDS) * 0.24
+            self.push_progress(rnd_frac, phase="ai_hardening")
             self.state["current_uv_mv"], self.state["current_vram_mhz"] = uv, vram
             self.save_state()
             self.call_bridge(["--set-uv", uv])
@@ -1048,6 +1152,11 @@ class RDNA4AutoTuner:
                 self.state["ai_verified"] = bool(ai_available)
                 extra = AI_FAIL_EXTRA_MV if rnd > 1 else 0
                 final_uv = min(0, uv + margin + extra)
+                if rnd >= 3 and self.power_mode == "auto" and self.power_limit < 0:
+                    relaxed = min(0, self.power_limit + 5)
+                    self.log(f" -> Relaxing auto power limit {self.power_limit:+d} % -> {relaxed:+d} % after UV back-off.")
+                    self.power_limit = relaxed
+                    self.call_bridge(["--set-power", relaxed], quiet=True)
                 self.log(f"[OK] Round {rnd} passed ({text}). Adding +{margin} mV preset reserve"
                          + (f" +{extra} mV because earlier rounds failed (close to the edge)" if extra else "")
                          + f" -> {final_uv} mV | {vram} MHz")
@@ -1162,7 +1271,7 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
                 f'/TR "\\"{apply_bat}\\"" '
                 f'/SC ONLOGON /RL HIGHEST'
             )
-            subprocess.run(task_cmd, shell=True, capture_output=True)
+            subprocess.run(task_cmd, shell=True, capture_output=True, creationflags=CREATE_NO_WINDOW)
 
     def open_log_on_failure(self):
         self.log(f"[INFO] Full diagnostic log saved to: {LOG_FILE}")
@@ -1192,7 +1301,7 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
 
         self.log("=" * 72)
         self.log(" AMD RDNA 4 SWEET-SPOT STUDIO (1mV/5MHz FUNNEL + HOT-VRAM ECC GUARD)")
-        self.log(f" Safety Preset : {self.profile_cfg['label']}")
+        self.log(f" Goal / Mode   : {self.goal_cfg['label']} | Stability: {self.profile_cfg['label']}")
         self.log(f" Funnel Steps  : UV (15 -> 5 -> 2 -> 1 mV) | VRAM (50 -> 25 -> 10 -> 5 MHz)")
         self.log(f" Safety Guards : +{uv_guard} mV Core | -{vram_guard} MHz VRAM | Max Spread: {max_warm_spread} GB/s")
         self.log(f" AI Hardening  : {self.profile_cfg['burnin_sec']}s burn-in + {self.profile_cfg['ai_soak_sec']}s AI soak per round | +{AI_HARDEN_STEP_MV} mV back-off | +{self.profile_cfg['ai_margin_mv']} mV reserve")
@@ -1205,7 +1314,7 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
 
         try:
             for task in AUTOSTART_TASKS:
-                subprocess.run(f'schtasks /Delete /TN "{task}" /F', shell=True, capture_output=True)
+                subprocess.run(f'schtasks /Delete /TN "{task}" /F', shell=True, capture_output=True, creationflags=CREATE_NO_WINDOW)
             self.log("Removed previous auto-apply logon tasks (a crash-reboot during tuning now always boots with factory values).")
             self.log("Phase 0: Detecting RDNA 4 hardware & measuring stock compute + VRAM bandwidth...")
             run_vram_preflight(log_fn=self.log)
@@ -1234,7 +1343,7 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
                     self.power_limit = 0
                 else:
                     self.log(f"Power limit set to {self.power_limit:+d}% - all tests run (and are only valid) at this limit.")
-            pl_text = {"off": "driver default", "manual": f"{self.power_limit:+d}%", "auto": "auto (efficiency, searched after VRAM)"}[self.power_mode]
+            pl_text = {"off": "driver default", "manual": f"{self.power_limit:+d}%", "auto": f"auto ({self.goal_mode}, searched after VRAM)"}[self.power_mode]
             self.log(f"Options: VRAM overclock = {'on' if self.vram_oc else 'OFF (voltage only)'} | VRAM timing = {'FAST' if self.ft else 'DEFAULT'} | Power limit = {pl_text} | "
                      f"Fan logging = {'on (telemetry_log.csv)' if self.log_fan else 'off'} | Keep fan curve = {'on' if self.keep_fan else 'off'} | Auto-apply at logon = {'on' if self.autostart else 'off'}")
             tele = self.call_bridge(["--status"])
@@ -1271,6 +1380,7 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
             self.state["peak_bw_gbps"] = base_bw_gbps
             self.state["baseline_eff"] = base_eff
             self.state["phase"] = "undervolt"
+            self.push_progress(0.14, phase="undervolt")
 
             prev_sustained_clk = base_clk
             prev_gflops = base_gflops
@@ -1355,6 +1465,8 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
             # ==================================================================
             # PHASE 2: PROGRESSIVE FUNNEL GDDR6 TUNING (50MHz -> 25MHz -> 10MHz -> 5MHz)
             # ==================================================================
+            if self.state["phase"] == "vram":
+                self.push_progress(0.38, phase="vram")
             if not self.vram_oc and self.state["phase"] == "vram":
                 self.log(f"Phase 2 skipped: VRAM overclock is off - memory stays at the factory clock ({self.state['base_vram_mhz']} MHz).")
                 self.emit_telemetry(phase="vram_skipped", vram_mhz=self.state["base_vram_mhz"])
@@ -1491,11 +1603,11 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
                 final_vram = self.state["best_stable_vram_mhz"]
                 if self.power_mode == "auto":
                     self.state["phase"] = "power"
-                    self.emit_telemetry(phase="power")
+                    self.push_progress(0.56, phase="power")
                     self.cooldown_gate(target_c=62.0, max_wait_sec=15)
                     self.auto_power_limit()
                 self.state["phase"] = "ai_hardening"
-                self.emit_telemetry(phase="ai_hardening")
+                self.push_progress(0.68, phase="ai_hardening")
                 self.log("Phase 3a: AI hardening – candidate values must survive a long real AI workload...")
                 final_uv, final_vram = self.ai_hardening(final_uv, final_vram)
                 self.state["phase"] = "completed"
@@ -1568,7 +1680,8 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
                     f"Clock: {base_clk} -> {final_clk} MHz | "
                     f"Power: {base_pwr} -> {final_pwr} W"
                 )
-                self.emit_telemetry(phase="completed", uv_mv=final_uv, vram_mhz=final_vram, gflops=final_gflops, eff=final_eff)
+                self._progress_val = 1.0
+                self.emit_telemetry(phase="completed", progress=1.0, eta_sec=0, uv_mv=final_uv, vram_mhz=final_vram, gflops=final_gflops, eff=final_eff)
                 self.export_adrenalin_profile_and_autostart(final_uv, final_vram, summary)
                 self.log("=" * 72)
                 self.log(f" SUCCESS! Progressive-Funnel & Hot-VRAM Verified Sweet-Spot applied:")
@@ -1579,7 +1692,7 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
                 pl_line = {"off": "driver default", "manual": f"{self.power_limit:+d} % (manual)"}.get(self.power_mode)
                 if self.power_mode == "auto":
                     r = self.pl_result or {}
-                    pl_line = (f"{self.power_limit:+d} % (auto, efficiency)" + (f" - {r['pwr0']} W -> {r['pwr']} W, compute {r['loss']:+.1f} %" if r.get("pwr") else ""))
+                    pl_line = (f"{self.power_limit:+d} % (auto, {self.goal_mode})" + (f" - {r['pwr0']} W -> {r['pwr']} W, compute {r['loss']:+.1f} %" if r.get("pwr") else ""))
                 self.log(f"   * Power Limit    : {pl_line}")
                 self.log(f"   * Real Telemetry : {summary}")
                 self.log("=" * 72)
