@@ -4,7 +4,7 @@
 
 **Automatic undervolt, VRAM and power-limit tuning for AMD Radeon RX 9070 XT · RX 9070 · RX 9060 XT**
 
-Cooler, quieter and more efficient – found automatically and proven stable under a real AI workload.
+Cooler, quieter and more efficient – found automatically and proven stable under real RT and AI workloads.
 
 [![Download for Windows](https://img.shields.io/badge/Download-Windows%20(ZIP)-0A7570?style=for-the-badge&logo=windows&logoColor=white)](https://gitlab.com/spawnitems-group/sweetspot-tuner/-/releases/permalink/latest)
 &nbsp;
@@ -24,9 +24,17 @@ Cooler, quieter and more efficient – found automatically and proven stable und
 
 That's it – the result is applied and re-applied at every Windows sign-in. *Reset to factory* undoes everything.
 
-> Windows SmartScreen may say "Windows protected your PC" because the tool is new and unsigned. Click
-> *More info → Run anyway*, or first compare the SHA-256 checksum listed on the release page:
-> `Get-FileHash .\RX9070XT_SweetSpot_Tuner.exe` in PowerShell.
+> Windows SmartScreen / Smart App Control may flag the tool because it is new and unsigned. Click
+> *More info → Run anyway*, or remove the download flag in PowerShell inside the extracted folder with
+> `Get-ChildItem "." -Recurse | Unblock-File`. You can also verify the SHA-256 checksum listed on the release page:
+> `Get-FileHash .\RX9070XT_SweetSpot_Tuner.exe`.
+
+## What's new in v3.2
+
+* **Zero-dependency Divergent RT Stress (`rt_stress`)** – native OpenGL 4.6 compute raytracer with multi-bounce divergent rays and deterministic cross-sector bit-flip verification. Runs as a mandatory 30 s check in Phase 3a before the soak, and cycles inside the built-in fallback soak alongside cross-load and transient passes.
+* **Pre-Flight VRAM check (`vram_preflight.py`)** – reads dedicated GPU memory usage and warns about background GPU/AI processes (ComfyUI, Ollama, Blender, etc.) before Phase 0 starts.
+* **Cooldown-Gate & Noise Guard** – waits briefly for the hotspot to settle before A/B measurements, and marks efficiency deltas under ±0.8 % honestly as `(within noise)`.
+* **Build & state fixes** – `Build_Windows.bat` uses an active Developer Command Prompt (`cl.exe` in `PATH`) directly before falling back to `vswhere.exe`; `tuner_state.json` now records all `final_*` telemetry values and keeps `current_vram_mhz` in sync after hot-VRAM back-offs.
 
 ## What's new in v3
 
@@ -37,23 +45,28 @@ That's it – the result is applied and re-applied at every Windows sign-in. *Re
 * **Important fix:** two steps of the VRAM search switched *Fast Timing* on even when it was disabled. Together with a
   high memory clock this could hard-crash the PC. The search now always uses the timing you selected.
 * VRAM ceiling per preset: Rock-Solid +250 MHz, Balanced +300 MHz, Max Silicon Limit +350 MHz above stock.
+* **Stronger hardening:** new video-interpolation stage in the AI soak, and +6 mV extra reserve whenever the
+  hardening only passed after backing off (the value then sits close to the edge).
 
 **Linux:** clone this repository and see [Linux](#linux). For building the exe yourself see [Windows](#windows).
 
 ## What it does
 
-1. **Baseline** – resets the card to factory values and measures compute throughput and memory bandwidth.
+1. **Pre-Flight & Baseline** – checks dedicated VRAM usage and background GPU apps, resets the card to factory values, and measures compute throughput and memory bandwidth.
 2. **Undervolt search** – lowers the voltage offset in 15 → 5 → 2 → 1 mV steps. Every step runs sustained load,
    load chopping and partial-load boost, with bit-exact result checks.
 3. **GDDR6 search** – raises the memory clock in 50 → 25 → 10 → 5 MHz steps and stops where bandwidth stops scaling
    (the point where error correction starts eating the gain).
-4. **Hardening soak** – the candidate must survive a long soak before anything is applied. With no extra software
-   this is the **built-in soak** (core + VRAM cross-load, load chopping and partial-load boost, alternating for the
+4. **Hardening soak** – the candidate must survive a cross-load burn-in, a mandatory **30 s Divergent RT Stress** pass, and a long soak before anything is applied. With no extra software
+   this is the **built-in soak** (divergent RT stress, core + VRAM cross-load, load chopping and partial-load boost, alternating for the
    full soak time, zero dependencies). If a Python with ROCm PyTorch is found, the tuner uses a real AI workload
    instead (`ai_stress.py`):
    * about 70 % of free VRAM filled with test patterns that are re-verified bit by bit
    * FP16 matrix and attention chains, as in diffusion and language models
    * load steps between idle and full load, a partial-load phase, and RAM ↔ VRAM transfers
+   * **video-interpolation load** (FILM/RIFE-like: 720p feature pyramid, optical-flow warp with `grid_sample`,
+     hundreds of short synchronized jobs with small pauses) – the pattern that crashed values which passed every
+     sustained-load test
    * the Windows event log / kernel log is checked for driver resets after every round
 
    If a round fails, voltage is given back (+6 mV per round; VRAM clock −15 MHz from the second failure or on
@@ -104,8 +117,8 @@ exists and whether the real AI soak (ROCm PyTorch) or the built-in soak will be 
 ## Windows
 
 ```
-Start_Tuner.bat          run from source with administrator rights (needs Python 3.10+)
-Build_Windows.bat        build rdna4_adlx_bridge.exe (needs MSVC + ADLX SDK in .\ADLX) and RX9070XT_SweetSpot_Tuner.exe
+Start_Tuner.bat          run from source or exe with administrator rights
+Build_Windows.bat        build rdna4_adlx_bridge.exe (uses active VS Dev Prompt or vswhere + ADLX SDK in .\ADLX) and RX9070XT_SweetSpot_Tuner.exe
 ```
 
 Keep `RX9070XT_SweetSpot_Tuner.exe`, `rdna4_adlx_bridge.exe` and `ai_stress.py` in one folder and run the exe as

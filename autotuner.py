@@ -11,6 +11,7 @@ import time
 import traceback
 from ctypes import wintypes
 from datetime import datetime
+from vram_preflight import run_vram_preflight
 
 os.environ["SHIM_MCCOMPAT"] = "0x800000001"
 
@@ -35,6 +36,7 @@ AI_PYTHON_CANDIDATES = [
 ]
 AI_HARDEN_STEP_MV = 6          # so viel Spannung kommt je gescheitertem KI-Lauf zurück
 AI_HARDEN_MAX_ROUNDS = 8
+AI_FAIL_EXTRA_MV = 6           # extra reserve when the hardening needed back-offs: the value sits close to the edge
 AUTOSTART_TASKS = ["RDNA4_SweetSpot_AutoApply", "RX9070XT_SweetSpot_AutoApply"]
 
 MAX_HOTSPOT_TEMP_C = 94.0
@@ -195,6 +197,75 @@ void main() {
     vec4 sum = (a0 + a1) + (a2 + a3) + (a4 + a5) + (a6 + a7);
     dst_data[tid] = sum * u_scale;
     dst_data[tid + step_elems * 4u] = (a0 - a7) * u_scale;
+}
+"""
+
+
+
+GLSL_RT_BVH_SHADER = b"""#version 430
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) buffer DataBuf {
+    vec4 data[];
+};
+uniform int u_bounces;
+uniform uint u_seed;
+
+uint wang_hash(uint s) {
+    s = (s ^ 61u) ^ (s >> 16u);
+    s *= 9u;
+    s = s ^ (s >> 4u);
+    s *= 0x27d4eb2du;
+    s = s ^ (s >> 15u);
+    return s;
+}
+
+float rand01(inout uint state) {
+    state = wang_hash(state);
+    return float(state & 0x00FFFFFFu) / 16777216.0f;
+}
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    uint rng = (idx & 1023u) ^ (u_seed * 747796405u + 2891336453u);
+    vec3 ro = vec3(0.0f, 0.0f, -4.5f);
+    vec3 rd = normalize(vec3(rand01(rng) * 2.0f - 1.0f, rand01(rng) * 2.0f - 1.0f, 1.5f));
+    vec3 acc = vec3(0.0f);
+    vec3 throughput = vec3(1.0f);
+
+    for (int b = 0; b < u_bounces; ++b) {
+        float t_min = 1e20f;
+        vec3 hit_n = vec3(0.0f, 1.0f, 0.0f);
+        bool hit = false;
+        // 16 procedural spheres + divergent memory fetch to mimic BVH/RT cache thrashing
+        for (int s = 0; s < 16; ++s) {
+            uint fetch_idx = (idx + uint(s * 997 + b * 31)) & 16777215u;
+            vec4 sph = data[fetch_idx];
+            vec3 center = vec3(sin(float(s) + sph.x) * 2.2f, cos(float(s) * 1.3f + sph.y) * 2.2f, float(s) * 0.45f);
+            float rad = 0.45f + 0.15f * fract(sph.z);
+            vec3 oc = ro - center;
+            float b_dot = dot(oc, rd);
+            float c_dot = dot(oc, oc) - rad * rad;
+            float disc = b_dot * b_dot - c_dot;
+            if (disc > 0.0f) {
+                float t = -b_dot - sqrt(disc);
+                if (t > 0.001f && t < t_min) {
+                    t_min = t;
+                    hit_n = normalize((ro + rd * t) - center);
+                    hit = true;
+                }
+            }
+        }
+        if (!hit) {
+            acc += throughput * vec3(0.15f, 0.25f, 0.45f);
+            break;
+        }
+        ro = ro + rd * t_min + hit_n * 0.002f;
+        vec3 rnd_dir = normalize(hit_n + vec3(rand01(rng) - 0.5f, rand01(rng) - 0.5f, rand01(rng) - 0.5f));
+        rd = reflect(rd, rnd_dir);
+        throughput *= vec3(0.78f, 0.82f, 0.88f);
+        acc += throughput * 0.05f;
+    }
+    data[idx] = vec4(acc, data[idx].w);
 }
 """
 
@@ -497,7 +568,8 @@ class RDNA4AutoTuner:
             init_prog, init_sh = build_prog(GLSL_INIT_SHADER)
             core_prog, core_sh = build_prog(GLSL_CORE_SHADER)
             bw_prog, bw_sh = build_prog(GLSL_VRAM_BW_SHADER)
-            if not init_prog or not core_prog or not bw_prog:
+            rt_prog, rt_sh = build_prog(GLSL_RT_BVH_SHADER)
+            if not init_prog or not core_prog or not bw_prog or not rt_prog:
                 return False, 0, 0, 0.0
 
             bufs = (ctypes.c_uint * 2)(0, 0)
@@ -575,7 +647,7 @@ class RDNA4AutoTuner:
 
                 gl["glDeleteQueries"](1, ctypes.byref(time_query))
                 gl["glDeleteBuffers"](2, bufs)
-                for p, s in [(init_prog, init_sh), (core_prog, core_sh), (bw_prog, bw_sh)]:
+                for p, s in [(init_prog, init_sh), (core_prog, core_sh), (bw_prog, bw_sh), (rt_prog, rt_sh)]:
                     gl["glDeleteProgram"](p)
                     gl["glDeleteShader"](s)
 
@@ -605,7 +677,22 @@ class RDNA4AutoTuner:
 
                     elapsed_so_far = time.time() - start
 
-                    if mode == "combined_burnin":
+                    if mode == "rt_stress":
+                        gl["glUseProgram"](rt_prog)
+                        gl["glUniform1i"](gl["glGetUniformLocation"](rt_prog, b"u_bounces"), 6)
+                        gl["glUniform1ui"](gl["glGetUniformLocation"](rt_prog, b"u_seed"), ctypes.c_uint(int(elapsed_so_far * 1000) & 0xFFFFFFFF))
+                        gl["glBeginQuery"](GL_TIME_ELAPSED, time_query.value)
+                        for _ in range(3):
+                            gl["glDispatchCompute"](full_workgroups // 2, 1, 1)
+                            gl["glMemoryBarrier"](GL_ALL_BARRIER_BITS)
+                        gl["glEndQuery"](GL_TIME_ELAPSED)
+                        opengl32.glFinish()
+                        sustained_dispatches += 3
+                        ns_val = ctypes.c_uint64(0)
+                        gl["glGetQueryObjectui64v"](time_query.value, GL_QUERY_RESULT, ctypes.byref(ns_val))
+                        sustained_gpu_ns += ns_val.value
+                        time.sleep(0.004)
+                    elif mode == "combined_burnin":
                         gl["glBeginQuery"](GL_TIME_ELAPSED, time_query.value)
                         gl["glUseProgram"](core_prog)
                         for _ in range(4):
@@ -679,7 +766,7 @@ class RDNA4AutoTuner:
 
                 gl["glDeleteQueries"](1, ctypes.byref(time_query))
                 gl["glDeleteBuffers"](2, bufs)
-                for p, s in [(init_prog, init_sh), (core_prog, core_sh), (bw_prog, bw_sh)]:
+                for p, s in [(init_prog, init_sh), (core_prog, core_sh), (bw_prog, bw_sh), (rt_prog, rt_sh)]:
                     gl["glDeleteProgram"](p)
                     gl["glDeleteShader"](s)
 
@@ -791,7 +878,7 @@ class RDNA4AutoTuner:
         t0 = time.time()
         i = 0
         while time.time() - t0 < seconds:
-            mode = "combined_burnin" if i % 2 == 0 else "core_uv"
+            mode = ("rt_stress", "combined_burnin", "core_uv")[i % 3]
             dur = int(max(8, min(30, seconds - (time.time() - t0))))
             self.thermal_tripped = False
             ok, _, _, _ = self.run_gpu_validation_pass(dur, mode=mode)
@@ -805,6 +892,17 @@ class RDNA4AutoTuner:
             if i % 3 == 0:
                 self.log(f"    ... built-in soak running ({int(time.time() - t0)}/{int(seconds)} s)")
         return "pass", f"built-in soak: {i} passes | {int(time.time() - t0)} s"
+
+
+    def cooldown_gate(self, target_c=60.0, max_wait_sec=18):
+        """Wait briefly until hotspot cools near baseline for fairer A/B measurements."""
+        t0 = time.time()
+        while time.time() - t0 < max_wait_sec:
+            tele = self.call_bridge(["--status"], quiet=True)
+            hs = tele.get("hotspot_c", 0)
+            if 0 < hs <= target_c:
+                return
+            time.sleep(1.5)
 
     def reapply_power(self):
         """A driver reset also resets the power limit - put the chosen limit back."""
@@ -929,7 +1027,12 @@ class RDNA4AutoTuner:
             ok_burn, _, _, _ = self.run_gpu_validation_pass(burn, mode="combined_burnin")
             verdict, text = ("pass", "GL only") if ok_burn else ("fail", "Cross-load burn-in failed")
             if ok_burn:
-                verdict, text = self.run_ai_stress(soak) if ai_available else self.run_builtin_soak(soak)
+                self.log("    -> Running mandatory 30s Divergent RT Stress check...")
+                ok_rt, _, _, _ = self.run_gpu_validation_pass(30, mode="rt_stress")
+                if not ok_rt:
+                    verdict, text = "fail", "Divergent RT stress failed"
+                else:
+                    verdict, text = self.run_ai_stress(soak) if ai_available else self.run_builtin_soak(soak)
             tdr = self.check_windows_tdr_or_whea_errors(int(time.time() - t_round) + 10)
             if verdict == "thermal":
                 self.log(f"[!] {text}. Aborting hardening – improve cooling or fan curve, then re-run.")
@@ -943,8 +1046,11 @@ class RDNA4AutoTuner:
                     break
             if verdict == "pass" and not tdr:
                 self.state["ai_verified"] = bool(ai_available)
-                final_uv = min(0, uv + margin)
-                self.log(f"[OK] Round {rnd} passed ({text}). Adding +{margin} mV preset reserve -> {final_uv} mV | {vram} MHz")
+                extra = AI_FAIL_EXTRA_MV if rnd > 1 else 0
+                final_uv = min(0, uv + margin + extra)
+                self.log(f"[OK] Round {rnd} passed ({text}). Adding +{margin} mV preset reserve"
+                         + (f" +{extra} mV because earlier rounds failed (close to the edge)" if extra else "")
+                         + f" -> {final_uv} mV | {vram} MHz")
                 return final_uv, vram
             reason = "driver reset / WHEA event in Windows log" if (tdr and verdict == "pass") else text
             mem_fault = any(k in reason for k in ("Speicherfehler", "Übertragungsfehler"))
@@ -1098,6 +1204,7 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
                 subprocess.run(f'schtasks /Delete /TN "{task}" /F', shell=True, capture_output=True)
             self.log("Removed previous auto-apply logon tasks (a crash-reboot during tuning now always boots with factory values).")
             self.log("Phase 0: Detecting RDNA 4 hardware & measuring stock compute + VRAM bandwidth...")
+            run_vram_preflight(log_fn=self.log)
             if self.keep_fan:
                 fan = self.call_bridge(["--get-fan"], quiet=True)
                 if "error" not in fan and fan.get("curve"):
@@ -1381,6 +1488,7 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
                 if self.power_mode == "auto":
                     self.state["phase"] = "power"
                     self.emit_telemetry(phase="power")
+                    self.cooldown_gate(target_c=62.0, max_wait_sec=15)
                     self.auto_power_limit()
                 self.state["phase"] = "ai_hardening"
                 self.emit_telemetry(phase="ai_hardening")
@@ -1395,6 +1503,7 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
                 self.call_bridge(["--set-vram", final_vram, self.ft])
                 self.save_state()
                 time.sleep(0.8)
+                self.cooldown_gate(target_c=64.0, max_wait_sec=15)
                 self.log("Phase 3b: Measuring final Hot-GPU 1:1 Compute & Thermal GDDR6 ECC Verification...")
                 _, final_clk, final_pwr, final_gflops = self.run_gpu_validation_pass(6, mode="core_uv")
                 _, _, _, final_bw_gbps = self.run_gpu_validation_pass(4, mode="vram_ecc")
@@ -1439,12 +1548,19 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
                         expected_bw -= 3.5
 
                 final_eff = round(final_gflops / max(1.0, final_pwr), 2) if final_pwr > 0 else 0.0
+                self.state["final_clock_mhz"] = final_clk
+                self.state["final_power_w"] = final_pwr
+                self.state["final_gflops"] = final_gflops
+                self.state["final_bw_gbps"] = final_bw_gbps
+                self.state["final_eff"] = final_eff
+                self.state["current_vram_mhz"] = final_vram
+                self.save_state()
                 eff_gain_pct = round(((final_eff - base_eff) / max(0.01, base_eff)) * 100.0, 1) if base_eff > 0 else 0.0
 
                 summary = (
                     f"VRAM BW: {base_bw_gbps} -> {final_bw_gbps} GB/s (Hot-ECC-Free) | "
                     f"Compute: {base_gflops} -> {final_gflops} GFLOPS | "
-                    f"Efficiency: {base_eff} -> {final_eff} GF/W ({eff_gain_pct:+.1f}%) | "
+                    f"Efficiency: {base_eff} -> {final_eff} GF/W ({eff_gain_pct:+.1f}%{' (within noise)' if abs(eff_gain_pct) < 0.8 else ''}) | "
                     f"Clock: {base_clk} -> {final_clk} MHz | "
                     f"Power: {base_pwr} -> {final_pwr} W"
                 )

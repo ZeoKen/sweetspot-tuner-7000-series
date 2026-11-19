@@ -1,12 +1,7 @@
 @echo off
-rem Startet den Sweet-Spot-Tuner aus dem Quellcode mit Administratorrechten (noetig fuer ADLX).
 cd /d "%~dp0"
-net session >nul 2>&1
-if errorlevel 1 (
-  powershell -NoProfile -Command "Start-Process -FilePath '%~f0' -Verb RunAs"
-  exit /b
+if exist "RX9070XT_SweetSpot_Tuner.exe" (
+  powershell -NoProfile -Command "Start-Process '%~dp0RX9070XT_SweetSpot_Tuner.exe' -Verb RunAs"
+) else (
+  powershell -NoProfile -Command "Start-Process python -ArgumentList '\"%~dp0app_ui.py\"' -Verb RunAs"
 )
-set "PY=C:\Program Files\Python\python.exe"
-if not exist "%PY%" set "PY=python"
-"%PY%" app_ui.py
-if errorlevel 1 pause

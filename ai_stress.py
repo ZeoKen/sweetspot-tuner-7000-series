@@ -1,8 +1,9 @@
 """KI-Stresstest für den RDNA-4-Sweet-Spot-Tuner.
 
 Erzeugt die Last, an der zu knappe Werte in der Praxis scheitern: fast voller VRAM, FP16-Matrixrechnung wie in
-Diffusions- und Sprachmodellen, Lastsprünge zwischen Leerlauf und Volllast und Transfers zwischen Arbeitsspeicher
-und Grafikspeicher. Jeder Schritt wird bitgenau geprüft.
+Diffusions- und Sprachmodellen, Lastsprünge zwischen Leerlauf und Volllast, Video-Interpolation (FILM/RIFE-artig:
+große Bilder, Bildverzerrung, viele kurze Aufträge mit Pausen) und Transfers zwischen Arbeitsspeicher und
+Grafikspeicher. Jeder Schritt wird bitgenau geprüft.
 
 Läuft mit dem ROCm-PyTorch aus der ComfyUI-Umgebung:
     venv_rocm\\Scripts\\python.exe ai_stress.py --seconds 180 --out ergebnis.json
@@ -81,6 +82,35 @@ def main():
 
             S = torch.randn(768, 768, generator=g).to(dev, torch.float16) * 0.05
             ref_s = torch.tanh(S @ S)
+
+            # Video-Interpolation wie FILM/RIFE: Merkmalspyramide, Bewegungsfeld, Bildverzerrung (grid_sample).
+            # Viele kurze Aufträge in 720p mit Synchronisierung dazwischen – genau diese Teillast-Spitzen mit
+            # fast vollem VRAM ließen zu knappe Werte beim Rendern abstürzen, obwohl Dauerlast-Tests bestanden.
+            F = torch.nn.functional
+            torch.backends.cudnn.benchmark = False
+            torch.backends.cudnn.deterministic = True
+            H, W = 720, 1280
+            fa = torch.rand(1, 3, H, W, generator=g).to(dev, torch.float16)
+            fb = torch.rand(1, 3, H, W, generator=g).to(dev, torch.float16)
+            w1 = (torch.randn(32, 3, 3, 3, generator=g) * 0.2).to(dev, torch.float16)
+            w2 = (torch.randn(64, 32, 3, 3, generator=g) * 0.06).to(dev, torch.float16)
+            w3 = (torch.randn(96, 64, 3, 3, generator=g) * 0.04).to(dev, torch.float16)
+            wf = (torch.randn(2, 96, 3, 3, generator=g) * 0.02).to(dev, torch.float16)
+            gy, gx = torch.meshgrid(torch.linspace(-1, 1, H, device=dev), torch.linspace(-1, 1, W, device=dev), indexing="ij")
+            base_grid = torch.stack((gx, gy), -1).unsqueeze(0).to(torch.float16)
+
+            def vfi(a_, b_):
+                x = torch.cat([a_, b_], 0)
+                f1 = F.leaky_relu(F.conv2d(x, w1, padding=1), 0.1)
+                f2 = F.leaky_relu(F.conv2d(F.avg_pool2d(f1, 2), w2, padding=1), 0.1)
+                f3 = F.leaky_relu(F.conv2d(F.avg_pool2d(f2, 2), w3, padding=1), 0.1)
+                flow = torch.tanh(F.conv2d(f3[0:1] - f3[1:2], wf, padding=1))
+                flow = F.interpolate(flow, size=(H, W), mode="bilinear", align_corners=False)
+                grid = base_grid + flow.permute(0, 2, 3, 1) * 0.05
+                warped = F.grid_sample(a_, grid, mode="bilinear", padding_mode="border", align_corners=False)
+                return 0.5 * (warped + b_)
+
+            ref_v = vfi(fa, fb)
             ref_y, ref_att = compute()
             torch.cuda.synchronize()
 
@@ -110,6 +140,16 @@ def main():
                         res["reason"] = f"Rechenfehler unter Teillast in Zyklus {c}"
                         finish(2)
                     time.sleep(0.002)
+                # 2c) Video-Interpolation: Bildpaar für Bildpaar, synchronisiert, mit wechselnden kurzen Pausen
+                t_vfi, k = time.time(), 0
+                while time.time() - t_vfi < 2.5:
+                    v = vfi(fa, fb)
+                    torch.cuda.synchronize()
+                    if not torch.equal(v, ref_v):
+                        res["reason"] = f"Rechenfehler bei Video-Interpolation (Teillast mit Pausen) in Zyklus {c}"
+                        finish(2)
+                    time.sleep((0.0, 0.003, 0.012, 0.0, 0.03, 0.001)[k % 6])
+                    k += 1
                 # 3) RAM <-> VRAM: der Weg, auf dem Modelle geladen und ausgelagert werden
                 d = host.to(dev)
                 if int(d.sum(dtype=torch.int64)) != host_sum or not torch.equal(d.cpu(), host):
