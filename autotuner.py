@@ -679,11 +679,11 @@ class RDNA4AutoTuner:
 
                     if mode == "rt_stress":
                         gl["glUseProgram"](rt_prog)
-                        gl["glUniform1i"](gl["glGetUniformLocation"](rt_prog, b"u_bounces"), 6)
+                        gl["glUniform1i"](gl["glGetUniformLocation"](rt_prog, b"u_bounces"), 4)
                         gl["glUniform1ui"](gl["glGetUniformLocation"](rt_prog, b"u_seed"), ctypes.c_uint(int(elapsed_so_far * 1000) & 0xFFFFFFFF))
                         gl["glBeginQuery"](GL_TIME_ELAPSED, time_query.value)
                         for _ in range(3):
-                            gl["glDispatchCompute"](full_workgroups // 2, 1, 1)
+                            gl["glDispatchCompute"](full_workgroups, 1, 1)
                             gl["glMemoryBarrier"](GL_ALL_BARRIER_BITS)
                         gl["glEndQuery"](GL_TIME_ELAPSED)
                         opengl32.glFinish()
@@ -1065,7 +1065,11 @@ class RDNA4AutoTuner:
             self.log(f" -> Backing off to {uv} mV | {vram} MHz")
             if uv == 0 and vram == base_vram:
                 break
-        self.log("[!] No AI-stable point found within the back-off budget -> keeping factory voltage and VRAM clock.")
+        if self.power_limit != 0:
+            self.power_limit = 0
+            self.call_bridge(["--set-power", 0], quiet=True)
+            self.log(" -> Resetting power limit to 0 % because UV backed off to factory voltage.")
+        self.log("[!] No AI-stable point found within the back-off budget -> keeping factory voltage, VRAM clock and power limit.")
         return 0, base_vram
 
     def fan_args(self):
