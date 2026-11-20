@@ -1,9 +1,11 @@
-"""RDNA 4 Sweet-Spot Tuner v3.3 – desktop UI (tkinter only, no extra dependencies)."""
+"""RDNA 4 Sweet-Spot Tuner v3.4 – desktop UI (tkinter only, no extra dependencies)."""
 import ctypes
 import os
 import subprocess
 import threading
 import tkinter as tk
+import urllib.parse
+import webbrowser
 from tkinter import messagebox
 
 from autotuner import (AI_PYTHON_CANDIDATES, BRIDGE_EXE, LOG_FILE, RDNA4AutoTuner,
@@ -12,9 +14,11 @@ from autotuner import (AI_PYTHON_CANDIDATES, BRIDGE_EXE, LOG_FILE, RDNA4AutoTune
 CREATE_NO_WINDOW = 0x08000000
 
 APP_NAME = "RDNA 4 Sweet-Spot Tuner"
-APP_VERSION = "v3.3"
+APP_VERSION = "v3.4"
 APP_AUTHOR = "Patrik Mozejko (SpawnItems)"
 APP_COPYRIGHT = "© 2026 Patrik Mozejko · MIT License"
+GITLAB_REPO_URL = "https://gitlab.com/spawnitems-group/rdna4-sweetspot-tuner"
+KOFI_URL = "https://ko-fi.com/spawnitems"
 
 # ---------------------------------------------------------------- design tokens
 CANVAS = "#EEF0F3"
@@ -119,22 +123,51 @@ class AppleProgressBar(tk.Canvas):
 
 
 class Toggle(tk.Canvas):
-    """Pill switch. .get() -> bool, .set_enabled(bool)"""
+    """Anti-aliased pill switch (34x18). .get() -> bool, .set_enabled(bool)"""
+
+    _IMG_CACHE = {}
 
     def __init__(self, parent, value=False, command=None, bg=SURFACE):
-        super().__init__(parent, width=40, height=22, bg=bg, highlightthickness=0, cursor="hand2")
-        self.value, self.command, self.enabled = bool(value), command, True
+        super().__init__(parent, width=34, height=18, bg=bg, highlightthickness=0, cursor="hand2")
+        self.value, self.command, self.enabled, self._bg = bool(value), command, True, bg
+        self._photo = None
         self.bind("<Button-1>", self._click)
         self._draw()
 
+    @classmethod
+    def _render_aa(cls, value, enabled, bg):
+        key = (value, enabled, bg)
+        if key in cls._IMG_CACHE:
+            return cls._IMG_CACHE[key]
+        from PIL import Image, ImageDraw, ImageTk
+        scale = 4
+        w, h = 34 * scale, 18 * scale
+        img = Image.new("RGBA", (w, h), bg)
+        draw = ImageDraw.Draw(img)
+        track = (ACCENT if value else LINE) if enabled else SUNKEN
+        r = (h - 4) // 2
+        draw.rounded_rectangle([2, 2, w - 3, h - 3], radius=r, fill=track)
+        pad = 3 * scale
+        d = h - 2 * pad
+        x0 = (w - pad - d) if value else pad
+        draw.ellipse([x0, pad, x0 + d, pad + d], fill="#FFFFFF")
+        img = img.resize((34, 18), Image.Resampling.LANCZOS)
+        photo = ImageTk.PhotoImage(img)
+        cls._IMG_CACHE[key] = photo
+        return photo
+
     def _draw(self):
         self.delete("all")
-        track = (ACCENT if self.value else LINE) if self.enabled else SUNKEN
-        self.create_oval(1, 1, 21, 21, fill=track, outline=track)
-        self.create_oval(19, 1, 39, 21, fill=track, outline=track)
-        self.create_rectangle(11, 1, 29, 21, fill=track, outline=track)
-        x = 20 if self.value else 3
-        self.create_oval(x, 4, x + 15, 19, fill="#FFFFFF", outline="")
+        try:
+            self._photo = self._render_aa(self.value, self.enabled, self._bg)
+            self.create_image(0, 0, anchor="nw", image=self._photo)
+        except Exception:
+            track = (ACCENT if self.value else LINE) if self.enabled else SUNKEN
+            self.create_oval(1, 1, 17, 17, fill=track, outline=track)
+            self.create_oval(16, 1, 33, 17, fill=track, outline=track)
+            self.create_rectangle(9, 1, 25, 17, fill=track, outline=track)
+            x = 18 if self.value else 3
+            self.create_oval(x, 3, x + 12, 15, fill="#FFFFFF", outline="")
 
     def _click(self, _event=None):
         if not self.enabled:
@@ -222,6 +255,8 @@ def show_startup_banner(root, on_done):
              font=("Bahnschrift SemiBold Condensed", 11), fg=MUTED, bg=SURFACE, anchor="w").pack(fill="x", padx=22, pady=(2, 0))
 
     # Apple-style rounded progress bar
+    tk.Label(inner, text="RDNA 4  ·  Experimental: RDNA 2/3 (RX 6000 / 7000 via Advanced settings)",
+             font=("Segoe UI", 8), fg=MUTED, bg=SURFACE).pack(anchor="w", padx=22, pady=(6, 0))
     bar = AppleProgressBar(inner, height=7, bg=SURFACE)
     bar.pack(fill="x", padx=22, pady=(16, 0))
     splash.after(60, lambda: bar.set(1.0))
@@ -378,6 +413,7 @@ class SweetSpotApp:
         self.t_keepfan = self.option(self.adv_body, "Keep my fan curve", "Restore your Adrenalin fan curve afterwards.", True)
         self.t_auto = self.option(self.adv_body, "Apply at Windows logon", "With crash-reboot Canary protection.", True)
         self.t_fan = self.option(self.adv_body, "Log fan speed", "Writes telemetry_log.csv.", False)
+        self.t_exp = self.option(self.adv_body, "Experimental: RX 6000 / 7000", "RDNA 2/3 absolute mV & % ECC guards.", False)
         tk.Frame(self.adv_body, bg=SURFACE, height=6).pack()
 
         # --- actions
@@ -387,6 +423,11 @@ class SweetSpotApp:
         row.pack(fill="x")
         self.button(row, "Reset to factory", self.reset_to_factory).pack(side="left", fill="x", expand=True, padx=(0, 4))
         self.button(row, "Open log file", self.open_debug_log).pack(side="left", fill="x", expand=True, padx=(4, 0))
+        self.share_row = tk.Frame(left, bg=CANVAS)
+        self.btn_share_gl = self.button(self.share_row, "Share on GitLab", self.share_gitlab)
+        self.btn_share_gl.pack(side="left", fill="x", expand=True, padx=(0, 4))
+        self.btn_copy_rd = self.button(self.share_row, "Copy for Reddit", self.copy_reddit)
+        self.btn_copy_rd.pack(side="left", fill="x", expand=True, padx=(4, 0))
 
         # --- live values
         grid = tk.Frame(right, bg=CANVAS)
@@ -438,11 +479,20 @@ class SweetSpotApp:
             self.log_text.tag_config(tag, foreground=color)
 
         # --- footer
-        tk.Label(self.root, text=f"SpawnItems  ·  {APP_NAME} {APP_VERSION}  ·  {APP_COPYRIGHT}",
-                 font=("Segoe UI", 8), fg=FAINT, bg=CANVAS).pack(pady=(0, 8))
+        _foot = tk.Frame(self.root, bg=CANVAS)
+        _foot.pack(fill="x", padx=18, pady=(0, 8))
+        tk.Label(_foot, text=f"SpawnItems  ·  {APP_NAME} {APP_VERSION}  ·  {APP_COPYRIGHT}",
+                 font=("Segoe UI", 8), fg=FAINT, bg=CANVAS).pack(side="left")
+        _kofi = tk.Label(_foot, text="☕ Buy me a coffee",
+                         font=("Segoe UI", 8, "bold"), fg=MUTED, bg=CANVAS, cursor="hand2")
+        _kofi.pack(side="right")
+        _kofi.bind("<Button-1>", lambda _e: webbrowser.open(KOFI_URL))
+        _kofi.bind("<Enter>", lambda _e: _kofi.configure(fg=ACCENT))
+        _kofi.bind("<Leave>", lambda _e: _kofi.configure(fg=MUTED))
 
         self.write_log("Pick your Goal (Gamer / Balanced / Efficiency) and Stability, then press Start tuning.")
         self.write_log("The screen may go black for a moment while the tuner looks for the limit - that is expected.")
+        self.write_log("Supported: RDNA 4 (RX 9000) · Experimental: RDNA 2/3 (RX 6000 / 7000 via Advanced settings).")
         self.select_goal(self.goal)
         self.select_preset(self.preset)
         self.select_power(self.power_mode)
@@ -616,7 +666,8 @@ class SweetSpotApp:
         self.lock(True)
         self.skipped = set() if self.power_mode == "auto" else {"power"}
         self.set_phase("baseline")
-        self.start_btn.config(state="disabled", text="Tuning in progress …", bg=SUNKEN, fg=MUTED)
+        self.share_row.pack_forget()
+        self.start_btn.config(state="normal", text="Stop tuning", command=self.stop_tuning, bg=LED_BAD, activebackground="#C22B30", fg="#FFFFFF")
         self.log_text.config(state="normal")
         self.log_text.delete("1.0", "end")
         self.log_text.config(state="disabled")
@@ -626,19 +677,45 @@ class SweetSpotApp:
                     log_fan=self.t_fan.get(), autostart=self.t_auto.get(), keep_fan=self.t_keepfan.get())
 
         def worker():
-            self.tuner = RDNA4AutoTuner(log_callback=self.append_log, telemetry_callback=self.on_telemetry, **opts)
+            self.tuner = RDNA4AutoTuner(log_callback=self.append_log, telemetry_callback=self.on_telemetry, experimental_rdna23=self.t_exp.get(), **opts)
             ok = self.tuner.run()
 
             def finish():
                 self.lock(False)
                 if ok:
+                    self.progress.set(1.0)
                     self.set_phase("completed")
-                    self.start_btn.config(state="normal", text="Sweet spot applied – run again", bg=ACCENT, fg="#FFFFFF")
+                    self.start_btn.config(state="normal", text="Sweet spot applied – run again", command=self.start_tuning, bg=ACCENT, activebackground=ACCENT_HI, fg="#FFFFFF")
+                    self.share_row.pack(fill="x", pady=(6, 0))
                 else:
-                    self.start_btn.config(state="normal", text="Try again", bg=ACCENT, fg="#FFFFFF")
+                    self.set_phase(None)
+                    self.start_btn.config(state="normal", text="Start tuning", command=self.start_tuning, bg=ACCENT, activebackground=ACCENT_HI, fg="#FFFFFF")
             self.root.after(0, finish)
 
         threading.Thread(target=worker, daemon=True).start()
+
+    def stop_tuning(self):
+        if not self.is_running or not self.tuner:
+            return
+        self.start_btn.config(state="disabled", text="Stopping …", bg=SUNKEN, fg=MUTED)
+        self.write_log("[!] Stop requested – finishing current step and resetting GPU …")
+        self.tuner.request_stop()
+
+    def share_gitlab(self):
+        if not self.tuner or not self.tuner.last_report_md:
+            return
+        q = urllib.parse.urlencode({
+            "issue[title]": self.tuner.last_report_title,
+            "issue[description]": self.tuner.last_report_md,
+        })
+        webbrowser.open(f"{GITLAB_REPO_URL}/-/issues/new?{q}")
+
+    def copy_reddit(self):
+        if not self.tuner or not self.tuner.last_report_md:
+            return
+        self.root.clipboard_clear()
+        self.root.clipboard_append(self.tuner.last_report_md)
+        self.write_log("[OK] Result copied to clipboard (ready to paste on Reddit).")
 
     def reset_to_factory(self):
         if self.is_running:

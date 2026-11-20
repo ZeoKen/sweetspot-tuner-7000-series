@@ -298,7 +298,7 @@ void main() {
 class RDNA4AutoTuner:
     def __init__(self, log_callback=None, telemetry_callback=None, safety_mode="balanced",
                  fast_timing=False, power_limit=0, log_fan=False, autostart=True, keep_fan=True,
-                 vram_oc=True, power_mode=None, goal_mode="balanced"):
+                 vram_oc=True, power_mode=None, goal_mode="balanced", experimental_rdna23=False):
         # vram_oc: search a higher GDDR6 clock (default). Off = only the voltage is tuned, VRAM stays at factory clock.
         # power_mode: "off" (driver default), "manual" (power_limit %), "auto" (efficiency search, see auto_power_limit).
         self.vram_oc = bool(vram_oc)
@@ -322,6 +322,11 @@ class RDNA4AutoTuner:
         self.state = self.load_state()
         self._run_start_t = time.time()
         self._progress_val = 0.0
+        self.stop_event = threading.Event()
+        self.experimental_rdna23 = bool(experimental_rdna23)
+        self.is_legacy_rdna = False
+        self.last_report_title = ""
+        self.last_report_md = ""
         self._est_total_sec = self._estimate_total_seconds()
         self.push_progress(0.02, phase="baseline")
         self.logged_renderer = False
@@ -332,6 +337,9 @@ class RDNA4AutoTuner:
         self._run_start_t = None
         self._est_total_sec = 240.0
         self._progress_val = 0.0
+
+    def request_stop(self):
+        self.stop_event.set()
 
     def load_state(self):
         return {
@@ -451,6 +459,8 @@ class RDNA4AutoTuner:
             return False
 
     def call_bridge(self, args, quiet=False):
+        if self.is_legacy_rdna and len(args) >= 2 and args[0] == "--set-uv" and "--legacy-abs" not in args:
+            args = list(args) + ["--legacy-abs"]
         if not os.path.exists(BRIDGE_EXE):
             err = f"Bridge binary missing at: {BRIDGE_EXE}"
             if not quiet:
@@ -738,6 +748,8 @@ class RDNA4AutoTuner:
                 chopper_sleeps = [0.003, 0.007, 0.014, 0.004]
 
                 while time.time() - start < duration_sec:
+                    if self.stop_event.is_set():
+                        return False, 0, 0, 0.0
                     if thermal_abort.is_set():
                         self.log(f"[!] Thermal cutoff ({MAX_HOTSPOT_TEMP_C}°C) reached!")
                         self.thermal_tripped = True
@@ -906,6 +918,9 @@ class RDNA4AutoTuner:
         hot_hits = 0
         last_note = t0
         while proc.poll() is None:
+            if self.stop_event.is_set():
+                proc.kill()
+                return "aborted", "Aborted by user"
             time.sleep(1.5)
             tele = self.call_bridge(["--status"], quiet=True)
             if "error" not in tele:
@@ -948,6 +963,8 @@ class RDNA4AutoTuner:
         t0 = time.time()
         i = 0
         while time.time() - t0 < seconds:
+            if self.stop_event.is_set():
+                return "aborted", "Aborted by user"
             mode = ("rt_stress", "combined_burnin", "core_uv")[i % 3]
             dur = int(max(8, min(30, seconds - (time.time() - t0))))
             self.thermal_tripped = False
@@ -1138,6 +1155,8 @@ class RDNA4AutoTuner:
                 else:
                     verdict, text = self.run_ai_stress(soak) if ai_available else self.run_builtin_soak(soak)
             tdr = self.check_windows_tdr_or_whea_errors(int(time.time() - t_round) + 10)
+            if self.stop_event.is_set() or verdict == "aborted":
+                break
             if verdict == "thermal":
                 self.log(f"[!] {text}. Aborting hardening – improve cooling or fan curve, then re-run.")
                 break
@@ -1301,6 +1320,7 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
 
         self.log("=" * 72)
         self.log(" AMD RDNA 4 SWEET-SPOT STUDIO (1mV/5MHz FUNNEL + HOT-VRAM ECC GUARD)")
+        self.log(" Hardware      : RDNA 4 (RX 9000) | Experimental: RDNA 2/3 (RX 6000/7000)")
         self.log(f" Goal / Mode   : {self.goal_cfg['label']} | Stability: {self.profile_cfg['label']}")
         self.log(f" Funnel Steps  : UV (15 -> 5 -> 2 -> 1 mV) | VRAM (50 -> 25 -> 10 -> 5 MHz)")
         self.log(f" Safety Guards : +{uv_guard} mV Core | -{vram_guard} MHz VRAM | Max Spread: {max_warm_spread} GB/s")
@@ -1364,9 +1384,27 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
 
             self.emit_telemetry(gpu_name=gpu_name, phase="baseline", vram_mhz=detected_vram, uv_mv=0)
             self.log(f"Detected GPU: {gpu_name} | Base VRAM: {detected_vram} MHz | Hotspot: {tele.get('hotspot_c', '?')}°C")
+            is_rdna23 = bool(re.search(r'RX\s*[67]\d{3}', str(gpu_name), re.I))
+            if is_rdna23:
+                if not self.experimental_rdna23:
+                    self.log("[!] Detected RX 6000/7000 GPU. Enable 'Experimental: RX 6000 / 7000' in Advanced settings to test.")
+                    return False
+                self.is_legacy_rdna = True
+                self.log("[Experimental RDNA 2/3 Mode] Using absolute mV voltage scaling & percentage VRAM ECC guards.")
 
             ok_c, base_clk, base_pwr, base_gflops = self.run_gpu_validation_pass(6, mode="core_uv")
+            if self.stop_event.is_set():
+                self.call_bridge(["--reset"], quiet=True)
+                self.log("[!] Tuning stopped by user. GPU reset to factory settings.")
+                return False
             ok_bw, _, _, base_bw_gbps = self.run_gpu_validation_pass(4, mode="vram_ecc")
+            if self.stop_event.is_set():
+                self.call_bridge(["--reset"], quiet=True)
+                self.log("[!] Tuning stopped by user. GPU reset to factory settings.")
+                return False
+            if self.is_legacy_rdna and base_bw_gbps > 50:
+                self.max_warm_spread_gbps = round(max(1.2, base_bw_gbps * 0.0065), 2)
+                self.log(f"[Experimental RDNA 2/3] Scaled VRAM ECC spread limit to {self.max_warm_spread_gbps} GB/s (0.65% of {base_bw_gbps:.1f} GB/s).")
             if not ok_c or not ok_bw:
                 self.log("[ERROR] Baseline GPU validation failed.")
                 self.open_log_on_failure()
@@ -1392,6 +1430,8 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
             fine_uv_idx = -1
 
             while self.state["phase"] == "undervolt":
+                if self.stop_event.is_set():
+                    break
                 if fine_uv_idx < 0:
                     step_mv = 15 if self.state["best_stable_uv_mv"] > -60 else 5
                 else:
@@ -1487,6 +1527,8 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
             consecutive_stalls = 0
 
             while self.state["phase"] == "vram":
+                if self.stop_event.is_set():
+                    break
                 if fine_vram_idx < 0:
                     step_mhz = 50 if self.state["best_stable_vram_mhz"] < (self.state["base_vram_mhz"] + 150) else 25
                 else:
@@ -1598,6 +1640,10 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
             # ==================================================================
             # PHASE 3: 10s COMBINED BURN-IN + HOT-VRAM THERMAL ECC AUTO-BACKOFF
             # ==================================================================
+            if self.stop_event.is_set():
+                self.call_bridge(["--reset"], quiet=True)
+                self.log("[!] Tuning stopped by user. GPU reset to factory settings.")
+                return False
             if self.state["phase"] == "completed":
                 final_uv = self.state["best_stable_uv_mv"]
                 final_vram = self.state["best_stable_vram_mhz"]
@@ -1681,6 +1727,21 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
                     f"Power: {base_pwr} -> {final_pwr} W"
                 )
                 self._progress_val = 1.0
+                if self.stop_event.is_set():
+                    self.call_bridge(["--reset"], quiet=True)
+                    self.log("[!] Tuning stopped by user. GPU reset to factory settings.")
+                    return False
+                self.last_report_title = f"Result: {gpu_name} ({final_uv} mV | {final_vram} MHz | {self.power_limit:+d}% PL)"
+                self.last_report_md = (
+                    f"### RDNA 4 Sweet-Spot Tuner Result\n"
+                    f"- **GPU:** {gpu_name}\n"
+                    f"- **Goal / Stability:** {self.goal_cfg['label']} / {self.profile_cfg['label']}\n"
+                    f"- **Voltage Offset:** `{final_uv} mV`\n"
+                    f"- **VRAM Clock:** `{final_vram} MHz` (Fast Timing: `{'On' if self.ft else 'Off'}`)\n"
+                    f"- **Power Limit:** `{self.power_limit:+d} %` ({self.power_mode})\n"
+                    f"- **AI Verified:** `{'Yes' if self.state.get('ai_verified') else 'Built-in soak'}`\n"
+                    f"- **Telemetry:** {summary}\n"
+                )
                 self.emit_telemetry(phase="completed", progress=1.0, eta_sec=0, uv_mv=final_uv, vram_mhz=final_vram, gflops=final_gflops, eff=final_eff)
                 self.export_adrenalin_profile_and_autostart(final_uv, final_vram, summary)
                 self.log("=" * 72)

@@ -133,15 +133,31 @@ int main(int argc, char* argv[]) {
                         exitCode = 1;
                     }
                 }
-                else if (cmd == "--set-uv" && argc == 3) {
+                else if (cmd == "--set-uv" && (argc == 3 || (argc == 4 && std::string(argv[3]) == "--legacy-abs"))) {
                     int uvOffset = std::stoi(argv[2]);
+                    bool legacyAbs = (argc == 4 && std::string(argv[3]) == "--legacy-abs");
                     IADLXInterfacePtr manualGfxIfc;
                     if (ADLX_SUCCEEDED(tuningService->GetManualGFXTuning(gpu, &manualGfxIfc)) && manualGfxIfc != nullptr) {
                         IADLXManualGraphicsTuning2Ptr manualGfx(manualGfxIfc);
                         if (manualGfx != nullptr) {
                             ADLX_IntRange voltRange = {0, 0, 0};
                             manualGfx->GetGPUVoltageRange(&voltRange);
-                            if (voltRange.minValue != 0 && uvOffset < voltRange.minValue) {
+                            if (legacyAbs && voltRange.minValue > 0) {
+                                int stockMv = voltRange.maxValue;
+                                int targetMv = stockMv + uvOffset;
+                                if (targetMv < voltRange.minValue) {
+                                    std::cout << "{\"error\": \"Target voltage below driver minimum\", \"min_mv\": " << voltRange.minValue << ", \"stock_mv\": " << stockMv << "}" << std::endl;
+                                    exitCode = 1;
+                                } else {
+                                    res = manualGfx->SetGPUVoltage(targetMv);
+                                    if (ADLX_SUCCEEDED(res)) {
+                                        std::cout << "{\"status\": \"ok\", \"applied_uv_mv\": " << uvOffset << ", \"applied_abs_mv\": " << targetMv << ", \"stock_mv\": " << stockMv << "}" << std::endl;
+                                    } else {
+                                        std::cout << "{\"error\": \"SetGPUVoltage rejected by driver\", \"code\": " << res << "}" << std::endl;
+                                        exitCode = 1;
+                                    }
+                                }
+                            } else if (voltRange.minValue != 0 && uvOffset < voltRange.minValue) {
                                 std::cout << "{\"error\": \"Voltage offset below driver minimum\", \"min_mv\": " << voltRange.minValue << "}" << std::endl;
                                 exitCode = 1;
                             } else {

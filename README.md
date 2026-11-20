@@ -6,7 +6,7 @@ Automated core undervolt, GDDR6 memory tuning, and power-limit tuning for **AMD 
 
 ---
 
-## Highlights (v3.3)
+## Highlights (v3.4)
 
 * **Three Goal Profiles (`Gamer`, `Balanced`, `Efficiency`):** Choose your performance vs. efficiency target upfront—from testing `0 %` to `+10 %` power limit for maximum 3D/benchmark scores to capping efficiency power-limit reductions at `-20 %` under combined cross-load so heavy 3D benchmarks stay within ~2 % of stock performance.
 * **Three Stability Tiers (`Safe`, `Standard`, `Push`):** Pick your voltage/VRAM guard margin and soak duration (`5 min` / `3 min` / `90 s`) without overlapping names.
@@ -32,3 +32,11 @@ Automated core undervolt, GDDR6 memory tuning, and power-limit tuning for **AMD 
 3. Choose **Goal** and **Stability**, close heavy games or AI apps for clean baselines, and click **Start tuning**.
 
 *(Linux CLI support is available via `autotuner_linux.py` and `linux_sysfs_bridge.py` with `amdgpu.ppfeaturemask=0xffffffff`.)*
+
+## What's New in v3.4
+- **Linux CLI Parity (`autotuner_linux.py`):** Added clean signal/abort reset handling and `--experimental-legacy` flag for RDNA 2/3 OverDrive setups.
+- **Experimental RX 6000 / RX 7000 (RDNA 2/3) Support:** Opt-in toggle under *Advanced settings* (`Experimental: RX 6000 / 7000`) using isolated `--legacy-abs` voltage scaling and percentage-based VRAM ECC spread guards while keeping RDNA 4 logic untouched.
+- **Clean Stop / Abort:** Switch **Start tuning** to **Stop tuning** during a run to abort cleanly and reset the GPU to factory settings.
+- **Opt-in Result Sharing:** Share results via a pre-filled GitLab issue or copy a formatted summary for Reddit after a successful run.
+- **Support / Ko-fi:** Optional coffee tip link (`https://ko-fi.com/spawnitems`) in the UI footer and README.
+- **Changelog:** Full release notes are tracked in [CHANGELOG.md](CHANGELOG.md).

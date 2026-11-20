@@ -1,3 +1,5 @@
+import signal
+import threading
 #!/usr/bin/env python3
 import argparse
 import ctypes
@@ -134,8 +136,12 @@ void main() {
 
 
 class RDNA4LinuxAutoTuner:
-    def __init__(self, safety_mode="rock_solid", power_limit=0, log_fan=False, ai_python=None, persist=True):
+    def __init__(self, safety_mode="rock_solid", power_limit=0, log_fan=False, ai_python=None, persist=True, experimental_legacy=False, stop_event=None):
         self.bridge = RDNA4LinuxSysfsBridge()
+        self.experimental_legacy = bool(experimental_legacy)
+        self.stop_event = stop_event or threading.Event()
+        signal.signal(signal.SIGINT, lambda *_: self.stop_event.set())
+        signal.signal(signal.SIGTERM, lambda *_: self.stop_event.set())
         self.power_limit = int(power_limit)
         self.log_fan = bool(log_fan)
         self.ai_python_arg = ai_python
@@ -757,6 +763,12 @@ WantedBy=multi-user.target
                 f"====================================================================\n"
             )
 
+    def _check_stop(self):
+        if self.stop_event.is_set():
+            self.log("[STOP] Tuning aborted by user - resetting GPU to factory defaults...")
+            self.bridge.reset()
+            raise KeyboardInterrupt("Aborted by user")
+
     def run(self):
         if os.geteuid() != 0:
             print("[ERROR] Please run with sudo: sudo python3 autotuner_linux.py [--preset rock_solid|balanced|aggressive]")
@@ -769,7 +781,8 @@ WantedBy=multi-user.target
         uv_floor = self.profile_cfg["max_uv_floor_mv"]
 
         self.log("=" * 72)
-        self.log(" AMD RDNA 4 SWEET-SPOT STUDIO (LINUX 1mV/5MHz FUNNEL + HOT-VRAM GUARD)")
+        self.log(" AMD RDNA 4 SWEET-SPOT STUDIO v3.4 (LINUX 1mV/5MHz FUNNEL + HOT-VRAM GUARD)")
+        self.log(f" Hardware Mode : {'Experimental RDNA 2/3 (sysfs OD)' if self.experimental_legacy else 'RDNA 4 (RX 9000)'}")
         self.log(f" Safety Preset : {self.profile_cfg['label']}")
         self.log(f" Funnel Steps  : UV (15 -> 5 -> 2 -> 1 mV) | VRAM (50 -> 25 -> 10 -> 5 MHz)")
         self.log("=" * 72)
@@ -993,8 +1006,9 @@ if __name__ == "__main__":
     parser.add_argument("--preset", choices=["rock_solid", "balanced", "aggressive"], default="rock_solid", help="Stability preset")
     parser.add_argument("--power-limit", type=int, default=0, help="Power limit in percent relative to default, e.g. -5 (applied before tuning)")
     parser.add_argument("--log-fan", action="store_true", help="Append fan speed to result lines and write telemetry_log_linux.csv")
+    parser.add_argument("--experimental-legacy", action="store_true", help="Allow experimental RDNA 2/3 (RX 6000/7000) OverDrive tuning via sysfs")
     parser.add_argument("--ai-python", default=None, help="Python interpreter with ROCm PyTorch for the AI soak (e.g. ~/ComfyUI/venv/bin/python)")
     parser.add_argument("--no-persist", action="store_true", help="Do not install the systemd service")
     args = parser.parse_args()
     RDNA4LinuxAutoTuner(safety_mode=args.preset, power_limit=args.power_limit, log_fan=args.log_fan,
-                        ai_python=args.ai_python, persist=not args.no_persist).run()
+                        ai_python=args.ai_python, persist=not args.no_persist, experimental_legacy=args.experimental_legacy).run()
