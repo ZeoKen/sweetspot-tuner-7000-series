@@ -1,4 +1,5 @@
-"""RDNA 4 Sweet-Spot Tuner v3.4 – desktop UI (tkinter only, no extra dependencies)."""
+import time
+"""RDNA 4 Sweet-Spot Tuner v3.4.1 – desktop UI (tkinter only, no extra dependencies)."""
 import ctypes
 import os
 import subprocess
@@ -14,7 +15,7 @@ from autotuner import (AI_PYTHON_CANDIDATES, BRIDGE_EXE, LOG_FILE, RDNA4AutoTune
 CREATE_NO_WINDOW = 0x08000000
 
 APP_NAME = "RDNA 4 Sweet-Spot Tuner"
-APP_VERSION = "v3.4"
+APP_VERSION = "v3.4.1"
 APP_AUTHOR = "Patrik Mozejko (SpawnItems)"
 APP_COPYRIGHT = "© 2026 Patrik Mozejko · MIT License"
 GITLAB_REPO_URL = "https://gitlab.com/spawnitems-group/rdna4-sweetspot-tuner"
@@ -462,8 +463,16 @@ class SweetSpotApp:
         pb_row.pack(fill="x", padx=12, pady=(2, 10))
         self.progress = AppleProgressBar(pb_row, height=10, bg=SURFACE)
         self.progress.pack(side="left", fill="x", expand=True)
+        self.eta_lbl = tk.Label(pb_row, text="", font=F_SMALL, fg=FAINT, bg=SURFACE, anchor="e")
+        self.eta_lbl.pack(side="right", padx=(6, 0))
         self.progress_pct = tk.Label(pb_row, text="0 %", font=("Segoe UI Semibold", 9), fg=MUTED, bg=SURFACE, width=5, anchor="e")
         self.progress_pct.pack(side="right", padx=(8, 0))
+        self._target_prog = 0.0
+        self._disp_prog = 0.0
+        self._eta_sec = None
+        self._prog_run_start = None
+        self._prog_est_sec = 240.0
+        self._prog_timer_id = None
 
         # --- log
         lc = tk.Frame(right, bg=LOG_BG, highlightbackground=LINE, highlightthickness=1)
@@ -604,15 +613,74 @@ class SweetSpotApp:
             else:
                 led.set(LED_OFF)
                 lbl.config(text=name, fg=FAINT, font=F_SMALL)
-        pct = PHASE_PROGRESS.get(active, 0.0)
-        self.progress.set(pct)
-        self.progress_pct.config(text=f"{int(pct * 100)} %")
+        if active == "completed":
+            self._target_prog = 1.0
+            self._disp_prog = 1.0
+            self._eta_sec = 0
+            self.progress.set(1.0)
+            self.progress_pct.config(text="100 %")
+            if hasattr(self, "eta_lbl"):
+                self.eta_lbl.config(text="")
+        elif active is None:
+            self._target_prog = 0.0
+            self._disp_prog = 0.0
+            self._eta_sec = None
+            self.progress.set(0.0)
+            self.progress_pct.config(text="0 %")
+            if hasattr(self, "eta_lbl"):
+                self.eta_lbl.config(text="")
+        else:
+            p_floor = PHASE_PROGRESS.get(active, 0.0)
+            if p_floor > self._target_prog:
+                self._target_prog = min(0.92, p_floor)
+
+    def _fmt_eta(self, sec):
+        if sec is None:
+            return ""
+        if sec <= 0:
+            return "wrapping up…"
+        mins, rem = divmod(int(sec), 60)
+        return f"~{mins}m {rem:02d}s" if mins else f"~{rem}s"
+
+    def _start_progress_ticker(self):
+        if self._prog_timer_id is not None:
+            return
+        self._prog_run_start = time.time()
+
+        def _tick():
+            self._prog_timer_id = None
+            if not self.is_running:
+                return
+            now = time.time()
+            elapsed = max(0.0, now - (self._prog_run_start or now))
+            # Sanfter zeitbasierter Vorschub, gedeckelt bei 0.94 (94 %) für variable End-Soaks
+            time_cap = min(0.94, 0.03 + 0.91 * (1.0 - pow(2.71828, -elapsed / max(45.0, self._prog_est_sec * 0.65))))
+            desired = max(self._target_prog, min(0.94, time_cap))
+            step = 0.22 if desired > self._disp_prog else 0.12
+            self._disp_prog += (desired - self._disp_prog) * step
+            if abs(desired - self._disp_prog) < 0.0008:
+                self._disp_prog = desired
+            self.progress.set(self._disp_prog)
+            pct_int = min(99, max(0, int(round(self._disp_prog * 100))))
+            self.progress_pct.config(text=f"{pct_int} %")
+            if hasattr(self, "eta_lbl"):
+                self.eta_lbl.config(text=self._fmt_eta(self._eta_sec))
+            self._prog_timer_id = self.root.after(120, _tick)
+
+        self._prog_timer_id = self.root.after(120, _tick)
 
     def on_telemetry(self, data):
         def _update():
             m = self.metric
             if data.get("gpu_name"):
                 self.leds["gpu"][1].config(text=data["gpu_name"])
+            if "progress" in data and data["progress"] is not None:
+                p_val = float(data["progress"])
+                if p_val < 0.999:
+                    p_val = min(0.94, p_val)
+                self._target_prog = max(self._target_prog, p_val)
+            if "eta_sec" in data and data["eta_sec"] is not None:
+                self._eta_sec = int(data["eta_sec"])
             if "phase" in data:
                 self.set_phase(data["phase"])
             if data.get("uv_mv") is not None and "uv_mv" in data:
@@ -681,9 +749,21 @@ class SweetSpotApp:
             ok = self.tuner.run()
 
             def finish():
+                if self._prog_timer_id is not None:
+                    try:
+                        self.root.after_cancel(self._prog_timer_id)
+                    except Exception:
+                        pass
+                    self._prog_timer_id = None
                 self.lock(False)
                 if ok:
+                    self._target_prog = 1.0
+                    self._disp_prog = 1.0
+                    self._eta_sec = 0
                     self.progress.set(1.0)
+                    self.progress_pct.config(text="100 %")
+                    if hasattr(self, "eta_lbl"):
+                        self.eta_lbl.config(text="")
                     self.set_phase("completed")
                     self.start_btn.config(state="normal", text="Sweet spot applied – run again", command=self.start_tuning, bg=ACCENT, activebackground=ACCENT_HI, fg="#FFFFFF")
                     self.share_row.pack(fill="x", pady=(6, 0))
@@ -692,6 +772,10 @@ class SweetSpotApp:
                     self.start_btn.config(state="normal", text="Start tuning", command=self.start_tuning, bg=ACCENT, activebackground=ACCENT_HI, fg="#FFFFFF")
             self.root.after(0, finish)
 
+        self._disp_prog = 0.0
+        self._target_prog = 0.02
+        self._eta_sec = None
+        self._start_progress_ticker()
         threading.Thread(target=worker, daemon=True).start()
 
     def stop_tuning(self):

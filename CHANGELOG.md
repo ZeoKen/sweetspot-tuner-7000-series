@@ -2,6 +2,10 @@
 
 ## [3.3] - 2026-11-20
 
+## [v3.4.1] - 2026-11-20
+### Added
+- **Cutscene Transient Spike Stress (`cutscene_spike`):** Simulates deep idle C-state drops (`35-90 ms`) followed by sudden low-load peak-boost snipes and immediate full-compute + divergent RT bursts to catch scene-transition instabilities (such as the *Stellar Blade* opening cutscene test) during both the 1 mV core funnel and Phase 3 hardening.
+
 ## [v3.4] - 2026-11-20
 ### Added
 - **Stop / Abort Button:** The *Start tuning* button now turns into a red **Stop tuning** button during an active run, cleanly aborting the current stress phase/soak and resetting the GPU to factory settings.

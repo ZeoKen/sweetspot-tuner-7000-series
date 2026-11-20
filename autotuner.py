@@ -757,7 +757,20 @@ class RDNA4AutoTuner:
 
                     elapsed_so_far = time.time() - start
 
-                    if mode == "rt_stress":
+                    if mode == "cutscene_spike":
+                        # Always dispatch full_workgroups so all buffer sectors (0/32/64/128 MB) stay in sync.
+                        # Transients are driven by variable idle C-state drops (15-45 ms) + 1x vs 4x bursts.
+                        in_chopper_phase.set()
+                        opengl32.glFinish()
+                        time.sleep((0.015, 0.035, 0.020, 0.045)[chopper_idx % 4])
+                        burst = 1 if (chopper_idx % 2 == 0) else 4
+                        chopper_idx += 1
+                        gl["glUseProgram"](core_prog)
+                        for _ in range(burst):
+                            gl["glDispatchCompute"](full_workgroups, 1, 1)
+                            gl["glMemoryBarrier"](GL_ALL_BARRIER_BITS)
+                        opengl32.glFinish()
+                    elif mode == "rt_stress":
                         gl["glUseProgram"](rt_prog)
                         gl["glUniform1i"](gl["glGetUniformLocation"](rt_prog, b"u_bounces"), 4)
                         gl["glUniform1ui"](gl["glGetUniformLocation"](rt_prog, b"u_seed"), ctypes.c_uint(int(elapsed_so_far * 1000) & 0xFFFFFFFF))
@@ -1153,7 +1166,12 @@ class RDNA4AutoTuner:
                 if not ok_rt:
                     verdict, text = "fail", "Divergent RT stress failed"
                 else:
-                    verdict, text = self.run_ai_stress(soak) if ai_available else self.run_builtin_soak(soak)
+                    self.log("    -> Running mandatory 8s Cutscene Transient check...")
+                    ok_cut, _, _, _ = self.run_gpu_validation_pass(8, mode="cutscene_spike")
+                    if not ok_cut:
+                        verdict, text = "fail", "Cutscene transient check failed"
+                    else:
+                        verdict, text = self.run_ai_stress(soak) if ai_available else self.run_builtin_soak(soak)
             tdr = self.check_windows_tdr_or_whea_errors(int(time.time() - t_round) + 10)
             if self.stop_event.is_set() or verdict == "aborted":
                 break
@@ -1429,6 +1447,7 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
             fine_uv_steps = [2, 1]
             fine_uv_idx = -1
 
+            uv_tick = 0
             while self.state["phase"] == "undervolt":
                 if self.stop_event.is_set():
                     break
@@ -1453,6 +1472,8 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
 
                 stage_name = f"Fine-{step_mv}mV" if fine_uv_idx >= 0 else f"Step-{step_mv}mV"
                 self.log(f"Testing Core Undervolt: {next_uv} mV [{stage_name}] (Full-Load + Chopper + 3.4GHz Sniper)...")
+                uv_tick += 1
+                self.push_progress(min(0.37, 0.14 + min(0.22, uv_tick * 0.018)), phase="undervolt")
                 apply_res = self.call_bridge(["--set-uv", next_uv])
                 if "error" in apply_res:
                     self.log(f"[!] Driver limit reached at {next_uv} mV.")
