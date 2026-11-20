@@ -2,7 +2,7 @@
 
 **SpawnItems** · [spawnitems-group.gitlab.io](https://spawnitems-group.gitlab.io) · MIT License
 
-Automated core undervolt, GDDR6 memory tuning, and power-limit tuning for **AMD Radeon RDNA 4** GPUs (RX 9070 XT, RX 9070, RX 9060 XT), verified against transient loads, thermal GDDR6 ECC shifts, and optional AI workloads.
+Automated core undervolt, GDDR6 memory tuning, and power-limit tuning for **AMD Radeon RDNA 4** GPUs (RX 9070 XT, RX 9070, RX 9060 XT) — plus **experimental RDNA 2 / RDNA 3 (RX 6000 / RX 7000)** support via *Advanced settings* (`--legacy-abs` / `sysfs` OverDrive) — verified against transient loads, thermal GDDR6 ECC shifts, and optional AI workloads.
 
 ---
 
@@ -31,7 +31,7 @@ Automated core undervolt, GDDR6 memory tuning, and power-limit tuning for **AMD 
 2. Extract it and run the tuner **as Administrator**.
 3. Choose **Goal** and **Stability**, close heavy games or AI apps for clean baselines, and click **Start tuning**.
 
-*(Linux CLI support is available via `autotuner_linux.py` and `linux_sysfs_bridge.py` with `amdgpu.ppfeaturemask=0xffffffff`.)*
+*(Linux CLI support is available via `autotuner_linux.py` and `linux_sysfs_bridge.py` with `amdgpu.ppfeaturemask=0xffffffff`, including `--experimental-legacy` for RDNA 2/3 OverDrive setups.)*
 
 ## What's New in v3.4
 - **Linux CLI Parity (`autotuner_linux.py`):** Added clean signal/abort reset handling and `--experimental-legacy` flag for RDNA 2/3 OverDrive setups.
