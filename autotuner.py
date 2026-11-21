@@ -954,7 +954,7 @@ class RDNA4AutoTuner:
                     break
             if time.time() - last_note > 30:
                 last_note = time.time()
-                self.log(f"    ... AI soak running ({int(time.time() - t0)}/{int(seconds)} s)")
+                self.log(f"    ... AI soak running ({format_soak_progress(int(time.time() - t0), int(seconds))})")
             if time.time() - t0 > seconds + 240:          # hängt -> als instabil werten
                 proc.kill()
                 return "fail", "KI-Stresstest hängt (Zeitüberschreitung)"
@@ -1104,12 +1104,13 @@ class RDNA4AutoTuner:
                 elif not ok_speed:
                     tag = f"- too slow ({eff} GF/W)"
                 else:
-                    tag = f"- lower efficiency ({eff} < {best_eff} GF/W)"
+                    tag = f"- within speed budget, probing deeper ({eff} vs {best_eff} GF/W)"
                 self.log(f"    -> {pct:+d} %: {gf} GFLOPS at {pwr} W (compute {delta:+.1f} %) {tag}")
-                if not (ok_speed and ok_eff):
+                if not ok_speed:
                     fail_at = pct
                     break
-                best, best_val, best_eff = pct, val, max(best_eff, eff)
+                if ok_eff or (pwr < best_val[1] - 6):
+                    best, best_val, best_eff = pct, val, max(best_eff, eff)
             if fail_at is not None and not self.stop_event.is_set():
                 for pct in range(best - 1, fail_at, -1):
                     if self.stop_event.is_set():
@@ -1210,11 +1211,7 @@ class RDNA4AutoTuner:
                 self.state["ai_verified"] = bool(ai_available)
                 extra = AI_FAIL_EXTRA_MV if rnd > 1 else 0
                 final_uv = min(0, uv + margin + extra)
-                if rnd >= 3 and self.power_mode == "auto" and self.power_limit < 0:
-                    relaxed = min(0, self.power_limit + 5)
-                    self.log(f" -> Relaxing auto power limit {self.power_limit:+d} % -> {relaxed:+d} % after UV back-off.")
-                    self.power_limit = relaxed
-                    self.call_bridge(["--set-power", relaxed], quiet=True)
+
                 self.log(f"[OK] Round {rnd} passed ({text}). Adding +{margin} mV preset reserve"
                          + (f" +{extra} mV because earlier rounds failed (close to the edge)" if extra else "")
                          + f" -> {final_uv} mV | {vram} MHz")
@@ -1227,7 +1224,7 @@ class RDNA4AutoTuner:
             if self.power_limit != 0:
                 self.call_bridge(["--set-power", self.power_limit], quiet=True)
             uv = min(0, uv + AI_HARDEN_STEP_MV)
-            if mem_fault or rnd >= 2:
+            if mem_fault or uv == 0:
                 vram = max(base_vram, vram - 15)
             self.log(f" -> Backing off to {uv} mV | {vram} MHz")
             if uv == 0 and vram == base_vram:
@@ -1735,18 +1732,18 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
                     hot_backoff_tries += 1
                     prev_vram = final_vram
                     prev_bw = final_bw_gbps
+                    prev_jitter = self.last_vram_jitter
                     probe_vram = max(self.state["base_vram_mhz"], final_vram - 15)
                     self.log(
                         f" [HOT-VRAM ECC GUARD] Checking thermal ECC margin at {prev_vram} MHz "
-                        f"({prev_bw} GB/s | Spread: {self.last_vram_jitter} GB/s) -> Probing {probe_vram} MHz..."
+                        f"({prev_bw} GB/s | Spread: {prev_jitter} GB/s) -> Probing {probe_vram} MHz..."
                     )
                     self.call_bridge(["--set-vram", probe_vram, self.ft])
                     time.sleep(0.6)
                     _, _, _, probe_bw = self.run_gpu_validation_pass(4, mode="vram_ecc")
 
-                    # If dropping 15 MHz lost > 3.2 GB/s of real bandwidth and didn't improve throughput,
-                    # then prev_vram was NOT suffering from ECC (just post-burn-in SMU cooldown jitter).
-                    if (prev_bw - probe_bw) > 3.2 and self.last_vram_jitter <= 9.0:
+                    # Restore prev_vram if dropping 15 MHz lost real bandwidth OR prev_vram was both faster and steadier.
+                    if ((prev_bw - probe_bw) > 3.2 and self.last_vram_jitter <= 9.0) or (prev_bw >= probe_bw and prev_jitter <= self.last_vram_jitter):
                         self.log(f" -> {prev_vram} MHz confirmed faster than {probe_vram} MHz ({prev_bw} vs {probe_bw} GB/s). Restoring {prev_vram} MHz!")
                         final_vram = prev_vram
                         final_bw_gbps = prev_bw
@@ -1807,6 +1804,7 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
                 self.log(f"   * Power Limit    : {pl_line}")
                 self.log(f"   * Real Telemetry : {summary}")
                 self.log("=" * 72)
+                archive_run_outputs(WORK_DIR, gpu_name, self.profile_cfg["label"])
                 subprocess.Popen(["notepad.exe", CHEATSHEET_PATH])
                 return True
 
@@ -1817,6 +1815,37 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
             self.log(f"[FATAL CRASH]\n{traceback.format_exc()}")
             self.open_log_on_failure()
             return False
+
+
+def format_soak_progress(elapsed_sec, duration_sec):
+    """Begrenzt die Fortschrittsanzeige sauber auf [0..duration_sec]."""
+    try:
+        dur = max(1, int(round(float(duration_sec))))
+        cur = max(0, min(dur, int(round(float(elapsed_sec)))))
+        return f"{cur}/{dur} s"
+    except Exception:
+        return f"{elapsed_sec}/{duration_sec} s"
+
+
+def archive_run_outputs(base_dir, gpu_name="GPU", preset_name="Preset"):
+    """Archiviert Cheatsheet, Log und XML mit Zeitstempel in <base_dir>/history."""
+    import shutil
+    if not base_dir:
+        return
+    hist_dir = os.path.join(base_dir, "history")
+    os.makedirs(hist_dir, exist_ok=True)
+    ts = datetime.now().strftime("%Y-%m-%d_%H%M%S")
+    safe_gpu = re.sub(r"[^A-Za-z0-9_-]+", "_", str(gpu_name or "GPU")).strip("_") or "GPU"
+    safe_pre = re.sub(r"[^A-Za-z0-9_-]+", "_", str(preset_name or "Preset")).strip("_") or "Preset"
+    for fname in ("Adrenalin_Manuelle_Werte.txt", "tuner_debug.log", "RDNA4_SweetSpot_Adrenalin.xml"):
+        src = os.path.join(base_dir, fname)
+        if os.path.isfile(src):
+            stem, ext = os.path.splitext(fname)
+            dst = os.path.join(hist_dir, f"{stem}_{ts}_{safe_gpu}_{safe_pre}{ext}")
+            try:
+                shutil.copy2(src, dst)
+            except Exception:
+                pass
 
 
 if __name__ == "__main__":
