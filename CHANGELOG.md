@@ -2,6 +2,13 @@
 
 ## [3.3] - 2026-11-20
 
+## [v3.4.2] - 2026-11-21
+### Fixed
+- **Efficiency Auto-PL (GF/W Optimization):** Added peak efficiency (GF/W) guard and stabilized the 0% reference measurement (8s warm-up + averaged baseline) so Efficiency mode reliably finds optimal negative power limits without dropping below Balanced efficiency.
+- **VRAM ECC Crash Recovery:** Added driver-reset recovery during Phase 2 VRAM tuning and immediate lock-in on severe ECC spread spikes (> 10 GB/s) instead of pushing further into a driver crash.
+- **Cutscene Transient Spike Check:** Extended Phase 3 transient check to 20s with alternating light-load boost snipes and heavy compute bursts, plus clean log output.
+- **GitLab Share URL:** Fixed the *Share on GitLab* issue link in pp_ui.py.
+
 ## [v3.4.1] - 2026-11-20
 ### Added
 - **Cutscene Transient Spike Stress (`cutscene_spike`):** Simulates deep idle C-state drops (`35-90 ms`) followed by sudden low-load peak-boost snipes and immediate full-compute + divergent RT bursts to catch scene-transition instabilities (such as the *Stellar Blade* opening cutscene test) during both the 1 mV core funnel and Phase 3 hardening.

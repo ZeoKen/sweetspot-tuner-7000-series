@@ -759,13 +759,16 @@ class RDNA4AutoTuner:
 
                     if mode == "cutscene_spike":
                         # Always dispatch full_workgroups so all buffer sectors (0/32/64/128 MB) stay in sync.
-                        # Transients are driven by variable idle C-state drops (15-45 ms) + 1x vs 4x bursts.
+                        # Alternate deep C-state idle drops (25-85 ms) with light-load max-boost snipes (u_iters=48)
+                        # and sudden heavy compute slams (u_iters=384) to catch UE4/cutscene Vdroop transients.
                         in_chopper_phase.set()
                         opengl32.glFinish()
-                        time.sleep((0.015, 0.035, 0.020, 0.045)[chopper_idx % 4])
-                        burst = 1 if (chopper_idx % 2 == 0) else 4
+                        time.sleep((0.035, 0.065, 0.025, 0.085)[chopper_idx % 4])
+                        is_light_snipe = (chopper_idx % 2 == 0)
                         chopper_idx += 1
                         gl["glUseProgram"](core_prog)
+                        gl["glUniform1i"](gl["glGetUniformLocation"](core_prog, b"u_iters"), 48 if is_light_snipe else loop_iters)
+                        burst = 1 if is_light_snipe else 3
                         for _ in range(burst):
                             gl["glDispatchCompute"](full_workgroups, 1, 1)
                             gl["glMemoryBarrier"](GL_ALL_BARRIER_BITS)
@@ -876,6 +879,8 @@ class RDNA4AutoTuner:
                 self.emit_telemetry(gfx_mhz=avg_clk, power_w=avg_pwr, gflops=gflops, eff=eff)
                 if mode == "rt_stress":
                     self.log(f"    -> Divergent RT Stress Passed! | Peak Boost: {max_clk} MHz (Avg: {avg_clk} MHz) | Power: {avg_pwr} W")
+                elif mode == "cutscene_spike":
+                    self.log(f"    -> Cutscene Transient Spike Check Passed! | Peak Boost: {max_clk} MHz | Power: {avg_pwr} W")
                 elif mode == "combined_burnin":
                     self.log(f"    -> Combined Cross-Load Burn-In Passed! | Peak Boost: {max_clk} MHz (Avg: {avg_clk} MHz) | Power: {avg_pwr} W")
                 else:
@@ -1016,7 +1021,7 @@ class RDNA4AutoTuner:
         self.power_limit = 0
         self.call_bridge(["--set-power", 0], quiet=True)
         time.sleep(1.0)
-        self.run_gpu_validation_pass(4, mode="combined_burnin")
+        self.run_gpu_validation_pass(8, mode="combined_burnin")
 
         if pl_dir == "up":
             self.log(f"Phase 2b: Auto power limit ({gcfg['label']}) - testing 0 % to +{gcfg['pl_max_pct']} % for max 3D performance...")
@@ -1032,7 +1037,7 @@ class RDNA4AutoTuner:
         if not refs:
             self.log("[!] Reference measurement failed - power limit stays at 0 %.")
             return 0
-        ref_gf = max(r[0] for r in refs)
+        ref_gf = round(sum(r[0] for r in refs) / len(refs), 1)
         ref_pwr = int(sum(r[1] for r in refs) / len(refs))
         ref_clk = max(r[2] for r in refs)
         self.log(f"    -> Reference at 0 %: {ref_gf} GFLOPS | {ref_clk} MHz at {ref_pwr} W")
@@ -1077,8 +1082,11 @@ class RDNA4AutoTuner:
                     break
         else:
             need = ref_gf * (1.0 - gcfg["pl_max_loss"])
+            best_eff = round(ref_gf / max(1.0, ref_pwr), 2)
             fail_at = None
             for pct in range(-5, gcfg["pl_floor_pct"] - 1, -5):
+                if self.stop_event.is_set():
+                    break
                 passed, val = probe(pct)
                 if passed is None:
                     self.log(f"    -> {pct:+d} % outside driver range ({val[:80]}).")
@@ -1088,23 +1096,36 @@ class RDNA4AutoTuner:
                     fail_at = pct
                     break
                 gf, pwr, clk, delta = val
+                eff = round(gf / max(1.0, pwr), 2)
                 ok_speed = gf >= need
-                self.log(f"    -> {pct:+d} %: {gf} GFLOPS at {pwr} W (compute {delta:+.1f} %) " + ("[OK]" if ok_speed else "- too slow"))
-                if not ok_speed:
+                ok_eff = eff >= best_eff * 0.995
+                if ok_speed and ok_eff:
+                    tag = f"[OK | {eff} GF/W]"
+                elif not ok_speed:
+                    tag = f"- too slow ({eff} GF/W)"
+                else:
+                    tag = f"- lower efficiency ({eff} < {best_eff} GF/W)"
+                self.log(f"    -> {pct:+d} %: {gf} GFLOPS at {pwr} W (compute {delta:+.1f} %) {tag}")
+                if not (ok_speed and ok_eff):
                     fail_at = pct
                     break
-                best, best_val = pct, val
-            if fail_at is not None:
+                best, best_val, best_eff = pct, val, max(best_eff, eff)
+            if fail_at is not None and not self.stop_event.is_set():
                 for pct in range(best - 1, fail_at, -1):
+                    if self.stop_event.is_set():
+                        break
                     passed, val = probe(pct)
                     if not passed:
                         break
                     gf, pwr, clk, delta = val
+                    eff = round(gf / max(1.0, pwr), 2)
                     ok_speed = gf >= need
-                    self.log(f"    -> {pct:+d} %: {gf} GFLOPS at {pwr} W (compute {delta:+.1f} %) " + ("[OK]" if ok_speed else "- too slow"))
-                    if not ok_speed:
+                    ok_eff = eff >= best_eff * 0.995
+                    self.log(f"    -> {pct:+d} %: {gf} GFLOPS at {pwr} W (compute {delta:+.1f} %) "
+                             + (f"[OK | {eff} GF/W]" if (ok_speed and ok_eff) else "- stopped"))
+                    if not (ok_speed and ok_eff):
                         break
-                    best, best_val = pct, val
+                    best, best_val, best_eff = pct, val, max(best_eff, eff)
 
         self.power_limit = best
         self.call_bridge(["--set-power", best], quiet=True)
@@ -1166,8 +1187,8 @@ class RDNA4AutoTuner:
                 if not ok_rt:
                     verdict, text = "fail", "Divergent RT stress failed"
                 else:
-                    self.log("    -> Running mandatory 8s Cutscene Transient check...")
-                    ok_cut, _, _, _ = self.run_gpu_validation_pass(8, mode="cutscene_spike")
+                    self.log("    -> Running mandatory 20s Cutscene Transient check...")
+                    ok_cut, _, _, _ = self.run_gpu_validation_pass(20, mode="cutscene_spike")
                     if not ok_cut:
                         verdict, text = "fail", "Cutscene transient check failed"
                     else:
@@ -1624,8 +1645,13 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
                 )
 
                 if trigger_boundary:
-                    if not ok:
-                        reason = "Warm-Trial GDDR6 Link-Retraining Spike"
+                    severe_ecc = (not ok) or tdr_error or (step_spread > max(10.0, max_warm_spread * 2.5))
+                    if not ok or tdr_error:
+                        reason = "Driver Reset / GDDR6 Link-Retraining Spike"
+                        self.call_bridge(["--reset"], quiet=True)
+                        time.sleep(1.5)
+                        self.call_bridge(["--set-uv", self.state["best_stable_uv_mv"]], quiet=True)
+                        self.reapply_power()
                     elif spread_anomaly:
                         reason = f"GDDR6 Trial Spread Anomaly ({step_spread} GB/s > {max_warm_spread} GB/s limit)"
                     elif ecc_drop:
@@ -1636,14 +1662,17 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
                     self.log(f" [ECC BOUNDARY] {reason} at {next_vram} MHz.")
 
                     fine_vram_idx += 1
-                    if fine_vram_idx < len(fine_vram_steps) and not tdr_error:
+                    if fine_vram_idx < len(fine_vram_steps) and not severe_ecc:
                         next_fine_mhz = fine_vram_steps[fine_vram_idx]
                         self.log(f" -> Narrowing GDDR6 Funnel to +{next_fine_mhz} MHz precision from {self.state['best_stable_vram_mhz']} MHz ({self.state['peak_bw_gbps']} GB/s)...")
                         self.call_bridge(["--set-vram", self.state["best_stable_vram_mhz"], self.ft])
                         time.sleep(0.4)
                         continue
                     else:
-                        self.log(f" -> Exact 5MHz ECC-Free Peak locked at {self.state['best_stable_vram_mhz']} MHz ({self.state['peak_bw_gbps']} GB/s).")
+                        if severe_ecc:
+                            self.log(f" -> Severe VRAM instability/ECC spike detected - locking last clean clock {self.state['best_stable_vram_mhz']} MHz without pushing further.")
+                        else:
+                            self.log(f" -> Exact 5MHz ECC-Free Peak locked at {self.state['best_stable_vram_mhz']} MHz ({self.state['peak_bw_gbps']} GB/s).")
                         safe_vram = max(self.state["base_vram_mhz"], self.state["best_stable_vram_mhz"] - vram_guard)
                         self.log(f" -> Applying -{vram_guard} MHz safety guard -> Locking {safe_vram} MHz!")
                         self.state["best_stable_vram_mhz"] = safe_vram
