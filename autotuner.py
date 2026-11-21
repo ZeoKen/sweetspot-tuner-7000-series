@@ -759,19 +759,30 @@ class RDNA4AutoTuner:
 
                     if mode == "cutscene_spike":
                         # Always dispatch full_workgroups so all buffer sectors (0/32/64/128 MB) stay in sync.
-                        # Alternate deep C-state idle drops (25-85 ms) with light-load max-boost snipes (u_iters=48)
-                        # and sudden heavy compute slams (u_iters=384) to catch UE4/cutscene Vdroop transients.
+                        # Phase A: short gap + light-load ramp to push peak boost (3400+ MHz), then ZERO-gap 100% heavy slam (max Vdroop).
+                        # Phase B: deep C-state idle drop (45-75 ms) straight into a heavy compute slam.
                         in_chopper_phase.set()
                         opengl32.glFinish()
-                        time.sleep((0.035, 0.065, 0.025, 0.085)[chopper_idx % 4])
-                        is_light_snipe = (chopper_idx % 2 == 0)
-                        chopper_idx += 1
+                        heavy_iters = max(loop_iters, 512)
+                        u_loc = gl["glGetUniformLocation"](core_prog, b"u_iters")
                         gl["glUseProgram"](core_prog)
-                        gl["glUniform1i"](gl["glGetUniformLocation"](core_prog, b"u_iters"), 48 if is_light_snipe else loop_iters)
-                        burst = 1 if is_light_snipe else 3
-                        for _ in range(burst):
-                            gl["glDispatchCompute"](full_workgroups, 1, 1)
-                            gl["glMemoryBarrier"](GL_ALL_BARRIER_BITS)
+                        if chopper_idx % 2 == 0:
+                            time.sleep(0.006)
+                            gl["glUniform1i"](u_loc, 64)
+                            for _ in range(6):
+                                gl["glDispatchCompute"](full_workgroups, 1, 1)
+                                gl["glMemoryBarrier"](GL_ALL_BARRIER_BITS)
+                            gl["glUniform1i"](u_loc, heavy_iters)
+                            for _ in range(6):
+                                gl["glDispatchCompute"](full_workgroups, 1, 1)
+                                gl["glMemoryBarrier"](GL_ALL_BARRIER_BITS)
+                        else:
+                            time.sleep(0.045 if (chopper_idx % 4 == 1) else 0.075)
+                            gl["glUniform1i"](u_loc, heavy_iters)
+                            for _ in range(5):
+                                gl["glDispatchCompute"](full_workgroups, 1, 1)
+                                gl["glMemoryBarrier"](GL_ALL_BARRIER_BITS)
+                        chopper_idx += 1
                         opengl32.glFinish()
                     elif mode == "rt_stress":
                         gl["glUseProgram"](rt_prog)
@@ -983,7 +994,7 @@ class RDNA4AutoTuner:
         while time.time() - t0 < seconds:
             if self.stop_event.is_set():
                 return "aborted", "Aborted by user"
-            mode = ("rt_stress", "combined_burnin", "core_uv")[i % 3]
+            mode = ("rt_stress", "combined_burnin", "cutscene_spike", "core_uv")[i % 4]
             dur = int(max(8, min(30, seconds - (time.time() - t0))))
             self.thermal_tripped = False
             ok, _, _, _ = self.run_gpu_validation_pass(dur, mode=mode)
