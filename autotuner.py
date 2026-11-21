@@ -770,9 +770,11 @@ class RDNA4AutoTuner:
                             time.sleep(0.005)
                             gl["glUseProgram"](core_prog)
                             gl["glUniform1i"](u_loc, 96)
-                            for _ in range(8):
+                            sniper_end = time.time() + 0.28
+                            while time.time() < sniper_end:
                                 gl["glDispatchCompute"](sniper_wg, 1, 1)
                                 gl["glMemoryBarrier"](GL_ALL_BARRIER_BITS)
+                                opengl32.glFinish()
                             gl["glUseProgram"](init_prog)
                             gl["glDispatchCompute"](full_workgroups, 1, 1)
                             gl["glMemoryBarrier"](GL_ALL_BARRIER_BITS)
