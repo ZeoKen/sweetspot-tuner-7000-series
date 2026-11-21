@@ -758,26 +758,32 @@ class RDNA4AutoTuner:
                     elapsed_so_far = time.time() - start
 
                     if mode == "cutscene_spike":
-                        # Always dispatch full_workgroups so all buffer sectors (0/32/64/128 MB) stay in sync.
-                        # Phase A: short gap + light-load ramp to push peak boost (3400+ MHz), then ZERO-gap 100% heavy slam (max Vdroop).
+                        # Phase A: true partial-load sniper (full_workgroups // 10) to hit max V/F peak boost (3400+ MHz),
+                        # then instant init_prog sector resync + ZERO-gap 100% heavy compute slam (max Vdroop + ALU bit-flip check).
                         # Phase B: deep C-state idle drop (45-75 ms) straight into a heavy compute slam.
                         in_chopper_phase.set()
                         opengl32.glFinish()
                         heavy_iters = max(loop_iters, 512)
+                        sniper_wg = max(1, full_workgroups // 10)
                         u_loc = gl["glGetUniformLocation"](core_prog, b"u_iters")
-                        gl["glUseProgram"](core_prog)
                         if chopper_idx % 2 == 0:
-                            time.sleep(0.006)
-                            gl["glUniform1i"](u_loc, 64)
-                            for _ in range(6):
-                                gl["glDispatchCompute"](full_workgroups, 1, 1)
+                            time.sleep(0.005)
+                            gl["glUseProgram"](core_prog)
+                            gl["glUniform1i"](u_loc, 96)
+                            for _ in range(8):
+                                gl["glDispatchCompute"](sniper_wg, 1, 1)
                                 gl["glMemoryBarrier"](GL_ALL_BARRIER_BITS)
+                            gl["glUseProgram"](init_prog)
+                            gl["glDispatchCompute"](full_workgroups, 1, 1)
+                            gl["glMemoryBarrier"](GL_ALL_BARRIER_BITS)
+                            gl["glUseProgram"](core_prog)
                             gl["glUniform1i"](u_loc, heavy_iters)
                             for _ in range(6):
                                 gl["glDispatchCompute"](full_workgroups, 1, 1)
                                 gl["glMemoryBarrier"](GL_ALL_BARRIER_BITS)
                         else:
                             time.sleep(0.045 if (chopper_idx % 4 == 1) else 0.075)
+                            gl["glUseProgram"](core_prog)
                             gl["glUniform1i"](u_loc, heavy_iters)
                             for _ in range(5):
                                 gl["glDispatchCompute"](full_workgroups, 1, 1)
