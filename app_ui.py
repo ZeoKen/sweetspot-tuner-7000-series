@@ -15,7 +15,7 @@ from autotuner import (AI_PYTHON_CANDIDATES, BRIDGE_EXE, LOG_FILE, RDNA4AutoTune
 CREATE_NO_WINDOW = 0x08000000
 
 APP_NAME = "RDNA 4 Sweet-Spot Tuner"
-APP_VERSION = "v3.4.3"
+APP_VERSION = "v3.4.4"
 APP_AUTHOR = "Patrik Mozejko (SpawnItems)"
 APP_COPYRIGHT = "© 2026 Patrik Mozejko · MIT License"
 GITLAB_REPO_URL = "https://gitlab.com/spawnitems-group/sweetspot-tuner"
