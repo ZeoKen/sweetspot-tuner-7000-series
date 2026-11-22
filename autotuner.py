@@ -76,7 +76,7 @@ SAFETY_PROFILES = {
         "vram_guard_mhz": 25,
         "min_slope_per_25mhz": 3.2,
         "max_warm_spread_gbps": 3.2,
-        "max_uv_floor_mv": -90,
+        "max_uv_floor_mv": -115,
         "vram_max_offset_mhz": 250,
         "ai_soak_sec": 300,
         "burnin_sec": 45,
@@ -88,7 +88,7 @@ SAFETY_PROFILES = {
         "vram_guard_mhz": 15,
         "min_slope_per_25mhz": 2.8,
         "max_warm_spread_gbps": 3.8,
-        "max_uv_floor_mv": -100,
+        "max_uv_floor_mv": -125,
         "vram_max_offset_mhz": 300,
         "ai_soak_sec": 180,
         "burnin_sec": 30,
@@ -100,7 +100,7 @@ SAFETY_PROFILES = {
         "vram_guard_mhz": 10,
         "min_slope_per_25mhz": 2.0,
         "max_warm_spread_gbps": 6.5,
-        "max_uv_floor_mv": -112,
+        "max_uv_floor_mv": -135,
         "vram_max_offset_mhz": VRAM_MAX_OFFSET_MHZ,
         "ai_soak_sec": 90,
         "burnin_sec": 20,
@@ -1377,7 +1377,7 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
         self.log(" AMD RDNA 4 SWEET-SPOT STUDIO (1mV/5MHz FUNNEL + HOT-VRAM ECC GUARD)")
         self.log(" Hardware      : RDNA 4 (RX 9000) | Experimental: RDNA 2/3 (RX 6000/7000)")
         self.log(f" Goal / Mode   : {self.goal_cfg['label']} | Stability: {self.profile_cfg['label']}")
-        self.log(f" Funnel Steps  : UV (15 -> 5 -> 2 -> 1 mV) | VRAM (50 -> 25 -> 10 -> 5 MHz)")
+        self.log(f" Funnel Steps  : UV (15 -> 5 -> 2 -> 1 mV) | VRAM (25 -> 10 -> 5 MHz)")
         self.log(f" Safety Guards : +{uv_guard} mV Core | -{vram_guard} MHz VRAM | Max Spread: {max_warm_spread} GB/s")
         self.log(f" AI Hardening  : {self.profile_cfg['burnin_sec']}s burn-in + {self.profile_cfg['ai_soak_sec']}s AI soak per round | +{AI_HARDEN_STEP_MV} mV back-off | +{self.profile_cfg['ai_margin_mv']} mV reserve")
         self.log("=" * 72)
@@ -1400,7 +1400,7 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
                     self.state["fan_curve"] = fan
                     pts = " | ".join(f"{t}C:{sp}%" for t, sp in fan["curve"])
                     self.log(f"Saved your current fan curve ({pts} | Zero RPM {'on' if fan.get('zero_rpm') else 'off'}). "
-                             "Tuning runs on the factory curve; yours is restored at the end and at every logon.")
+                             "Keeping your custom fan curve active during tuning and at every logon.")
                 else:
                     self.log("[!] Fan curve could not be read (needs the rebuilt bridge from Build_Windows.bat) - fan settings are not carried over.")
             reset_res = self.call_bridge(["--reset"])
@@ -1588,7 +1588,7 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
                 if self.stop_event.is_set():
                     break
                 if fine_vram_idx < 0:
-                    step_mhz = 50 if self.state["best_stable_vram_mhz"] < (self.state["base_vram_mhz"] + 150) else 25
+                    step_mhz = 25 if self.state["best_stable_vram_mhz"] < (self.state["base_vram_mhz"] + 150) else 25
                 else:
                     step_mhz = fine_vram_steps[fine_vram_idx]
 

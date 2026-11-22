@@ -39,7 +39,7 @@ SAFETY_PROFILES = {
         "vram_guard_mhz": 25,
         "min_slope_per_25mhz": 3.2,
         "max_warm_spread_gbps": 3.2,
-        "max_uv_floor_mv": -90,
+        "max_uv_floor_mv": -115,
         "ai_soak_sec": 300,
         "burnin_sec": 45,
         "ai_margin_mv": 4
@@ -50,7 +50,7 @@ SAFETY_PROFILES = {
         "vram_guard_mhz": 15,
         "min_slope_per_25mhz": 2.8,
         "max_warm_spread_gbps": 3.8,
-        "max_uv_floor_mv": -100,
+        "max_uv_floor_mv": -125,
         "ai_soak_sec": 180,
         "burnin_sec": 30,
         "ai_margin_mv": 3
@@ -61,7 +61,7 @@ SAFETY_PROFILES = {
         "vram_guard_mhz": 10,
         "min_slope_per_25mhz": 2.0,
         "max_warm_spread_gbps": 6.5,
-        "max_uv_floor_mv": -112,
+        "max_uv_floor_mv": -135,
         "ai_soak_sec": 90,
         "burnin_sec": 20,
         "ai_margin_mv": 0
@@ -784,7 +784,7 @@ WantedBy=multi-user.target
         self.log(" AMD RDNA 4 SWEET-SPOT STUDIO v3.4 (LINUX 1mV/5MHz FUNNEL + HOT-VRAM GUARD)")
         self.log(f" Hardware Mode : {'Experimental RDNA 2/3 (sysfs OD)' if self.experimental_legacy else 'RDNA 4 (RX 9000)'}")
         self.log(f" Safety Preset : {self.profile_cfg['label']}")
-        self.log(f" Funnel Steps  : UV (15 -> 5 -> 2 -> 1 mV) | VRAM (50 -> 25 -> 10 -> 5 MHz)")
+        self.log(f" Funnel Steps  : UV (15 -> 5 -> 2 -> 1 mV) | VRAM (25 -> 10 -> 5 MHz)")
         self.log("=" * 72)
 
         res = self.bridge.reset()
