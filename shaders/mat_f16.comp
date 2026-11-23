@@ -1,0 +1,62 @@
+#version 460
+// RDNA4 Sweet-Spot Tuner – FP16 matrix stress without matrix cores (packed FP16 FMA), mirror-verified (MIT).
+// Fallback for drivers without VK_KHR_cooperative_matrix: same tile chain as mat_coop.comp (16x16 tile x four 16x16
+// B tiles, tanh, back to FP16), computed with FP16 FMAs (v_pk_fma_f16 on RDNA). Same buffers / push constants.
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) buffer Out { uint res[]; };
+layout(std430, binding = 1) buffer Err { uint errors; uint first; uint checks; uint spare; };
+layout(push_constant) uniform PC { uint seed; uint iters; uint mode; uint groups; uint perm; uint offset; uint p6; uint p7; } pc;
+const uint MAXSG = 8;
+shared float16_t sB[4 * 256];
+shared float16_t sA[MAXSG * 256];
+
+uint hash(uint v) { v ^= v >> 16; v *= 0x7FEB352Du; v ^= v >> 15; v *= 0x846CA68Bu; v ^= v >> 16; return v; }
+
+void main() {
+    uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID, sgs = gl_SubgroupSize;
+    uint tiles = gl_NumWorkGroups.x * gl_NumSubgroups;
+    uint t = gl_WorkGroupID.x * gl_NumSubgroups + sg;
+    uint tt = pc.mode == 0u ? t : (t * pc.perm + pc.offset) % tiles;
+    if (gl_NumSubgroups > MAXSG) return;   // subgroup size < 8: unsupported layout (uniform per workgroup)
+    for (uint e = gl_LocalInvocationID.x; e < 4u * 256u; e += 64u)
+        sB[e] = float16_t(float(int(hash(e ^ pc.seed) & 0xFFFFu) - 32768) * (0.14 / 32768.0));
+    uint base = sg * 256u;
+    for (uint e = lane; e < 256u; e += sgs)
+        sA[base + e] = float16_t(float(int(hash(tt * 256u + e + pc.seed * 0x9E3779B9u) & 0xFFFFu) - 32768) * (1.0 / 32768.0));
+    barrier();
+    uint h = 0x811C9DC5u ^ tt;
+    float16_t outv[32];                      // up to 256 / 8 elements per lane
+    for (uint i = 0u; i < pc.iters; ++i) {
+        uint k = 0u;
+        for (uint e = lane; e < 256u; e += sgs, ++k) {
+            uint r = e >> 4, c = e & 15u;
+            precise f16vec2 acc = f16vec2(0.0);
+            for (uint j = 0u; j < 16u; j += 2u) {
+                f16vec2 a = f16vec2(sA[base + r * 16u + j], sA[base + r * 16u + j + 1u]);
+                for (uint b = 0u; b < 4u; ++b) {
+                    f16vec2 bb = f16vec2(sB[b * 256u + j * 16u + c], sB[b * 256u + (j + 1u) * 16u + c]);
+                    acc = fma(a, bb, acc);
+                }
+            }
+            float cc = float(acc.x) + float(acc.y);
+            h = (h ^ floatBitsToUint(cc)) * 0x01000193u;
+            outv[k] = float16_t(tanh(cc * 3.0));
+        }
+        subgroupMemoryBarrierShared(); subgroupBarrier();
+        k = 0u;
+        for (uint e = lane; e < 256u; e += sgs, ++k) sA[base + e] = outv[k];
+        subgroupMemoryBarrierShared(); subgroupBarrier();
+    }
+    uint idx = tt * 64u + lane;
+    if (pc.mode == 0u) {
+        res[idx] = h;
+    } else {
+        if (res[idx] != h) {
+            uint e = atomicAdd(errors, 1u);
+            if (e == 0u) first = tt;
+        }
+        if (lane == 0u) atomicAdd(checks, 1u);
+    }
+}

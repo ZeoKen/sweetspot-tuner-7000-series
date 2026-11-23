@@ -1,0 +1,78 @@
+#version 460
+// RDNA4 Sweet-Spot Tuner – real FP16 GEMM from VRAM on the matrix cores (WMMA), checked against its own first result (MIT).
+// Compiled in 4 variants (compile_shaders.py): gemm (FP32 accumulate), gemm_t (B column-major -> transposed operand
+// loads), gemm_h (FP16 accumulate – what PyTorch allows by default for FP16 matmuls, "reduced precision reduction"),
+// gemm_ht (both). Diagnosis 2026-11-22 (RX 9070 XT): at -113 mV PyTorch's 768x768 S @ S was wrong in 26/4889 runs
+// (diff up to 322) while tanh/exp/memory kernels and the 4096 matmul were clean, and FP32-accumulate WMMA tests never
+// failed – the small-GEMM kernel path is the weak spot, so it is replicated here as closely as Vulkan allows.
+//   mode 0: fill A (scale sa) and B (scale sb)    mode 1: C = A @ B (N x N, K = N)    mode 2: compare C with Cref bitwise
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_KHR_shader_subgroup_basic : require
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) buffer BA { float16_t A[]; };
+layout(std430, binding = 1) buffer BB { float16_t B[]; };
+#ifdef ACC16
+#define ACC float16_t
+layout(std430, binding = 2) buffer BC { float16_t C[]; };
+#else
+#define ACC float
+layout(std430, binding = 2) buffer BC { float C[]; };
+#endif
+layout(std430, binding = 2) buffer BCu { uint Cu[]; };      // same memory, compared as raw bits
+layout(std430, binding = 3) buffer BRu { uint Ru[]; };
+layout(std430, binding = 4) buffer Err { uint errors; uint first; uint checks; uint spare; };
+layout(push_constant) uniform PC { uint n; uint mode; uint seed; uint total; float sa; float sb; uint p6; uint p7; } pc;
+#ifdef BCOL
+const int BLAYOUT = gl_CooperativeMatrixLayoutColumnMajor;
+#else
+const int BLAYOUT = gl_CooperativeMatrixLayoutRowMajor;
+#endif
+
+uint hash(uint v) { v ^= v >> 16; v *= 0x7FEB352Du; v ^= v >> 15; v *= 0x846CA68Bu; v ^= v >> 16; return v; }
+float sym(uint h) { return float(int(h & 0xFFFFu) - 32768) * (1.0 / 32768.0); }
+
+void main() {
+    uint n = pc.n;
+    if (pc.mode == 0u) {
+        uint stride = gl_NumWorkGroups.x * 64u;
+        for (uint i = gl_GlobalInvocationID.x; i < n * n; i += stride) {
+            A[i] = float16_t(sym(hash(i * 2u + pc.seed)) * pc.sa);
+            B[i] = float16_t(sym(hash(i * 2u + 1u + pc.seed)) * pc.sb);
+        }
+        return;
+    }
+    if (pc.mode == 2u) {
+#ifdef ACC16
+        uint words = n * n / 2u;
+#else
+        uint words = n * n;
+#endif
+        uint stride = gl_NumWorkGroups.x * 64u, bad = 0u, fb = 0xFFFFFFFFu;
+        for (uint i = gl_GlobalInvocationID.x; i < words; i += stride)
+            if (Cu[i] != Ru[i]) { bad++; if (fb == 0xFFFFFFFFu) fb = i; }
+        if (bad != 0u) { atomicAdd(errors, bad); atomicCompSwap(first, 0xFFFFFFFFu, fb); }
+        if (gl_LocalInvocationID.x == 0u) atomicAdd(checks, 1u);
+        return;
+    }
+    uint tpr = n / 16u;
+    uint step = gl_NumWorkGroups.x * gl_NumSubgroups;
+    for (uint t = gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID; t < tpr * tpr; t += step) {
+        uint tr = t / tpr, tc = t % tpr;
+        coopmat<ACC, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc = coopmat<ACC, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+        for (uint k = 0u; k < n; k += 16u) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b;
+            coopMatLoad(a, A, (tr * 16u) * n + k, n, gl_CooperativeMatrixLayoutRowMajor);
+#ifdef BCOL
+            coopMatLoad(b, B, (tc * 16u) * n + k, n, BLAYOUT);      // B^T stored row-major = B column-major
+#else
+            coopMatLoad(b, B, k * n + tc * 16u, n, BLAYOUT);
+#endif
+            acc = coopMatMulAdd(a, b, acc);
+        }
+        coopMatStore(acc, C, (tr * 16u) * n + tc * 16u, n, gl_CooperativeMatrixLayoutRowMajor);
+    }
+}

@@ -45,10 +45,16 @@ def get_od_ranges(device_path):
         if m_vram:
             ranges["vram_min"] = int(m_vram.group(1))
             ranges["vram_max"] = int(m_vram.group(2))
-        m_vo = re.search(r"VO:\s*(-?\d+)mV\s*(-?\d+)mV", content)
+        # voltage-offset range: "VO:" (RDNA 4 kernels) or "VDDGFX_OFFSET:" (RDNA 3), units mV/mv
+        m_vo = re.search(r"(?:\bVO|VDDGFX_OFFSET):\s*(-?\d+)\s*mV\s*(-?\d+)\s*mV", content.split("OD_RANGE:")[-1], re.I)
         if m_vo:
             ranges["vo_min"] = int(m_vo.group(1))
             ranges["vo_max"] = int(m_vo.group(2))
+        # current max memory clock (= stock right after a reset). Linux reports the real memory clock, which is half
+        # the "effective" value Adrenalin shows on Windows for GDDR6 (e.g. 1250 here = 2500 there).
+        m_mc = re.search(r"OD_MCLK:\s*\n\s*0:\s*\d+\s*Mhz\s*\n\s*1:\s*(\d+)\s*Mhz", content, re.I)
+        if m_mc:
+            ranges["mclk_cur"] = int(m_mc.group(1))
     except Exception:
         pass
     return ranges
@@ -117,6 +123,35 @@ class RDNA4LinuxSysfsBridge:
             return {"error": f"VRAM clock exceeds driver maximum ({r['vram_max']} MHz)"}
         return self._write_od([f"m 1 {int(vram_mhz)}"])
 
+    def clock_cap_info(self):
+        """Boost-clock cap support. RDNA 4 kernels expose an SCLK offset ("OD_SCLK_OFFSET", written as "s <offset>"),
+        RDNA 2/3 an absolute max SCLK ("OD_SCLK: 1: <MHz>", written as "s 1 <MHz>")."""
+        err = self._check()
+        if err:
+            return {"supported": False, **err}
+        try:
+            content = open(os.path.join(self.device, "pp_od_clk_voltage")).read()
+        except Exception as e:
+            return {"supported": False, "error": str(e)}
+        m = re.search(r"OD_SCLK_OFFSET:\s*\n?\s*(-?\d+)\s*Mhz", content, re.I)
+        if m:
+            rng = re.search(r"SCLK_OFFSET:\s*(-?\d+)\s*Mhz\s*(-?\d+)\s*Mhz", content.split("OD_RANGE:")[-1], re.I)
+            lo, hi = (int(rng.group(1)), int(rng.group(2))) if rng else (-500, 1000)
+            return {"supported": True, "mode": "offset", "min": lo, "max": hi, "default": 0, "current": int(m.group(1))}
+        m = re.search(r"OD_SCLK:\s*\n\s*0:\s*(\d+)Mhz\s*\n\s*1:\s*(\d+)Mhz", content, re.I)
+        if m:
+            rng = re.search(r"SCLK:\s*(\d+)Mhz\s*(\d+)Mhz", content.split("OD_RANGE:")[-1], re.I)
+            lo, hi = (int(rng.group(1)), int(rng.group(2))) if rng else (500, int(m.group(2)))
+            return {"supported": True, "mode": "absolute", "min": lo, "max": hi, "default": int(m.group(2)), "current": int(m.group(2))}
+        return {"supported": False}
+
+    def set_clock_cap(self, value):
+        info = self.clock_cap_info()
+        if not info.get("supported"):
+            return {"error": "Boost-clock cap not supported by this kernel/GPU"}
+        v = max(info["min"], min(info["max"], int(value)))
+        return self._write_od([f"s {v}"] if info["mode"] == "offset" else [f"s 1 {v}"])
+
     def apply_tuning(self, uv_mv, vram_mhz):
         res = self.set_uv(uv_mv)
         return res if "error" in res else self.set_vram(vram_mhz)
@@ -174,6 +209,8 @@ def main():
     parser.add_argument("--set-uv", type=int, help="Voltage offset in mV (e.g. -30)")
     parser.add_argument("--set-vram", nargs="+", type=int, metavar="FREQ_MHZ", help="VRAM clock in MHz (a second value is accepted and ignored)")
     parser.add_argument("--set-power", type=int, help="Power limit in percent relative to default (e.g. -5)")
+    parser.add_argument("--get-clock", action="store_true", help="Boost-clock cap support and range")
+    parser.add_argument("--set-clock", type=int, help="Boost-clock cap (offset on RDNA 4, absolute MHz on RDNA 2/3)")
     parser.add_argument("--reset", action="store_true")
     args = parser.parse_args()
     b = RDNA4LinuxSysfsBridge()
@@ -185,6 +222,10 @@ def main():
         res = b.set_vram(args.set_vram[0])
     elif args.set_power is not None:
         res = b.set_power_limit(args.set_power)
+    elif args.get_clock:
+        res = b.clock_cap_info()
+    elif args.set_clock is not None:
+        res = b.set_clock_cap(args.set_clock)
     elif args.reset:
         res = b.reset()
     else:

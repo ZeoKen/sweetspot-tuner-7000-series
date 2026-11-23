@@ -1,0 +1,36 @@
+#version 460
+// RDNA4 Sweet-Spot Tuner – GDDR memory pattern test, executed on the GPU (MIT).
+// op 0 write P, 1 verify P, 2 verify P then write ~P, 3 verify ~P.
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) buffer Data { uint d[]; };
+layout(std430, binding = 1) buffer Err { uint errors; uint first; uint checks; uint xorbits; };
+layout(push_constant) uniform PC { uint words; uint pattern; uint seed; uint op; uint chunk; uint p5; uint p6; uint p7; } pc;
+
+uint hash(uint v) { v ^= v >> 16; v *= 0x7FEB352Du; v ^= v >> 15; v *= 0x846CA68Bu; v ^= v >> 16; return v; }
+
+uint pat(uint a) {
+    uint ga = a + pc.chunk * 0x01000000u;
+    if (pc.pattern == 0u) return ga ^ pc.seed;                                  // address in address
+    if (pc.pattern == 1u) return hash(ga ^ pc.seed);                            // pseudo random
+    if (pc.pattern == 2u) return 1u << ((ga + pc.seed) & 31u);                  // walking ones
+    return (((ga >> 1) ^ ga) & 1u) != 0u ? (0xAAAAAAAAu ^ pc.seed) : (0x55555555u ^ pc.seed);  // checkerboard
+}
+
+void main() {
+    uint stride = gl_NumWorkGroups.x * 256u;
+    uint bad = 0u, firstbad = 0xFFFFFFFFu, xb = 0u;
+    for (uint i = gl_GlobalInvocationID.x; i < pc.words; i += stride) {
+        uint p = pat(i);
+        if (pc.op == 0u) { d[i] = p; continue; }
+        uint want = (pc.op == 3u) ? ~p : p;
+        uint got = d[i];
+        if (got != want) { bad++; xb |= got ^ want; if (firstbad == 0xFFFFFFFFu) firstbad = i; }
+        if (pc.op == 2u) d[i] = ~p;
+    }
+    if (bad != 0u) {
+        atomicAdd(errors, bad);
+        atomicOr(xorbits, xb);
+        atomicCompSwap(first, 0xFFFFFFFFu, firstbad);
+    }
+    if (gl_LocalInvocationID.x == 0u && pc.op != 0u) atomicAdd(checks, 1u);
+}

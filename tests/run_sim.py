@@ -1,0 +1,37 @@
+"""Offline test of smart_engine.py with a simulated GPU (no hardware needed).
+Usage: python tests/run_sim.py <rock_solid|balanced|aggressive> [seed]   (Linux/macOS; uses a shell wrapper)"""
+import json, os, sys, threading, random, shutil, tempfile
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.dirname(HERE))
+import smart_engine as se
+d = os.path.join(tempfile.gettempdir(), "sweetspot_sim_work"); os.makedirs(d, exist_ok=True)
+w = os.path.join(d, "rdna4_stress"); open(w,"w").write("#!/bin/sh\nexec python3 " + os.path.join(HERE, "fake_stress.py") + " \"$@\"\n"); os.chmod(w, 0o755)
+st = {"uv":0,"vram":2500,"pl":0,"cap":None}
+def save(): json.dump(st, open(os.path.join(tempfile.gettempdir(), "sweetspot_sim_hw.json"),"w"))
+save()
+class P:
+    stop_event = threading.Event()
+    def log(self, m): print(m)
+    def smart_apply(self, uv, vram, cap):
+        vmax = int(os.environ.get("SIM_VMAX", "99999"))      # driver VRAM maximum (RX 6000/7000 are much lower)
+        if vram and vram > vmax:
+            return False
+        st.update(uv=uv, vram=vram, cap=cap); save(); return True
+    def smart_reset(self): pass
+    def smart_status(self): return {"power_w": 230, "gpu_mhz": 3300, "hotspot_c": 70}
+    def smart_driver_reset_since(self, t): return False
+    def smart_clock_cap_info(self): return {"supported": True, "mode": "offset", "min": -500, "max": 500, "default": 0}
+    def smart_set_power(self, pct): st["pl"] = pct; save(); return pct >= -20
+    def smart_measure(self, s):
+        pl = st["pl"]; gf = 8400 * (1 + min(0, pl + 8) * 0.004); pw = 280 * (1 + pl / 100.0)
+        return {"ok": True, "gflops": gf, "power_w": pw, "clock_mhz": 3300}
+    def smart_ai_soak(self, s):
+        if os.environ.get("SIM_AI") != "1": return ("skip", "")
+        return ("fail", "Rechenfehler unter Teillast (sim)") if st["uv"] < int(os.environ.get("SIM_AI_EDGE", "-66")) else ("pass", "sim clean")
+    def smart_cooldown(self, t, m): pass
+    def smart_progress(self, rem, stage): print(f"   [progress] stage={stage} remaining={rem:.0f}s")
+random.seed(int(sys.argv[2]) if len(sys.argv) > 2 else 1)
+e = se.SmartEngine(P(), d, sys.argv[1], vram_oc=True, base_vram=2500, vram_max_offset=300, uv_floor=-135, gpu_name="SIM", power_mode="auto", goal_cfg={"label":"Efficiency","pl_mode":"down","pl_max_pct":0,"pl_floor_pct":-20,"pl_max_loss":0.02})
+for k in e.cfg: 
+    if k.endswith("_s") and k != "ai_s": e.cfg[k] = 1
+print("RESULT", e.search())

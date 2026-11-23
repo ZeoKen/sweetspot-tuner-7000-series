@@ -1,0 +1,1223 @@
+"""Smart search engine of the RDNA 4 Sweet-Spot Tuner – shared by Windows (autotuner.py) and Linux (autotuner_linux.py).
+
+Idea in one sentence: instead of waiting for a crash, the native test tool `rdna4_stress` counts WRONG RESULTS
+(mirror-verified compute, hardware ray tracing and VRAM patterns). The first wrong bit marks the edge, so the search is
+fast and precise, and the final values are proven with zero errors under every load pattern.
+Since engine 1.1 the screen also runs FP16 matrix chains (WMMA matrix cores when the driver offers them) at partial
+load and after load jumps – the pattern that AI / video work stresses first.
+
+Search order (coordinate search – each value is found where the others are already close to final):
+  0. Self-check at factory settings (the test itself must be error-free on this system).
+  1. Boost-clock cap (Stable/Standard): trims the highest light-load boost bin, where undervolts fail in games.
+  2. Core voltage: staircase (20 mV) until the first error, then bisection to 2 mV.
+  3. VRAM clock: 25 MHz steps (pattern errors + bandwidth knee), then 5 MHz bisection.
+  4. Power limit: goal-aware search (existing auto_power_limit of each platform).
+  5. Core voltage refined at the final VRAM clock + power limit, 2 mV steps.
+  6. Preset reserve, then hardening: optional AI soak first (fail-fast), full suite (hot) x N, cold boost test.
+     Any error -> back off and repeat. Budget exhausted -> NOT STABLE (factory values, nothing persisted).
+
+The platform object (`p`) supplies the hardware access; see REQUIRED_PLATFORM_METHODS below.
+"""
+import json
+import os
+import subprocess
+import threading
+import time
+
+ENGINE_VERSION = "1.7"   # bump whenever the screen changes: card-profile hints are only reused with the same version
+
+# Platform contract – autotuner.py and autotuner_linux.py both implement these:
+REQUIRED_PLATFORM_METHODS = (
+    "log",                  # log(msg)
+    "smart_apply",          # smart_apply(uv_mv, vram_mhz|None, clock_cap|None) -> bool  (power limit is kept by the platform)
+    "smart_reset",          # smart_reset() -> factory values, then the platform re-applies its power limit if any
+    "smart_status",         # smart_status() -> {"power_w", "gpu_mhz", "hotspot_c"} (missing keys allowed)
+    "smart_driver_reset_since",  # smart_driver_reset_since(epoch_seconds) -> bool (TDR / amdgpu GPU reset seen)
+    "smart_clock_cap_info",  # -> {"supported": bool, "mode": "offset"|"absolute", "min", "max", "default"} or {}
+    "smart_set_power",      # smart_set_power(pct) -> bool; the platform remembers it and re-applies it after resets
+    "smart_measure",        # smart_measure(seconds) -> {"ok", "gflops", "power_w", "clock_mhz"} under a realistic 3D-like cross load
+    "smart_ai_soak",        # smart_ai_soak(seconds) -> ("pass"|"fail"|"skip"|"thermal", text)
+    "smart_cooldown",       # smart_cooldown(target_c, max_wait_s) – idle until the hotspot is below target_c
+    "smart_progress",       # smart_progress(remaining_s, stage) – remaining time of the whole engine run (for a smooth bar)
+)
+
+# Preset tuning of the engine. Keys match SAFETY_PROFILES ("rock_solid" is shown as "Stable").
+PRESETS = {
+    "rock_solid": {"label": "Stable", "screen_s": 12, "confirm_s": 240, "confirm_runs": 2, "uv_guard": 20,
+                   "vram_guard": 50, "vram_fill": 90, "vram_soak_min": 3, "preheat_s": 120, "clock_cap": -100, "cold_boost_s": 20, "ai_s": 120,
+                   "rounds": 8, "backoff_mv": 6, "refine_step": 2},
+    "balanced": {"label": "Standard", "screen_s": 9, "confirm_s": 120, "confirm_runs": 1, "uv_guard": 12,
+                 "vram_guard": 25, "vram_fill": 85, "vram_soak_min": 2, "preheat_s": 90, "clock_cap": -50, "cold_boost_s": 15, "ai_s": 60,
+                 "rounds": 8, "backoff_mv": 5, "refine_step": 2},
+    "aggressive": {"label": "Aggressive", "screen_s": 7, "confirm_s": 60, "confirm_runs": 1, "uv_guard": 5,
+                   "vram_guard": 10, "vram_fill": 80, "vram_soak_min": 1, "preheat_s": 60, "clock_cap": 0, "cold_boost_s": 10, "ai_s": 0,
+                   "rounds": 6, "backoff_mv": 4, "refine_step": 2},
+}
+MAX_HOTSPOT_C = 94.0
+# v3.5.8 "hot testing" (owner 23:22: components must be hot for the whole test, zero VRAM errors for users). Real log
+# 23:03: the VRAM steps ran at ~45 W with a cold card, and the warm bandwidth then fell 665 -> 656 GB/s at the edge
+# found cold. Every phase is now preheated to the thermal plateau and the VRAM test heats continuously (rdna4_stress 1.8).
+PREHEAT_PLATEAU_C = 1.0      # rise per 10 s chunk below this = plateau reached
+PREHEAT_HOT_C = 86.0         # or the hotspot is already this hot
+VRAM_STEP_S = 8              # VRAM search step (was 5 s): long enough for a hot, settled bandwidth number
+VRAM_SOAK_DROP_PCT = 1.0     # hot VRAM soak: a bandwidth drop above this = GDDR error-correction retries -> lower clock
+STAIR_MV = 20
+
+
+def stage_estimates(cfg, vram_oc, power_mode):
+    """Seconds per stage (preset durations + ~4 s per tool call for start-up, calibration and telemetry)."""
+    c, o = cfg, 4.0
+    return {"selfcheck": 20 + o + 6 + o + (30 if c["ai_s"] else 0),
+            "clock_cap": 2,
+            "voltage": c["preheat_s"] * 0.6 + 8 * (c["screen_s"] + o) + 3 * c["screen_s"] + o,
+            "vram": (c["preheat_s"] * 0.6 + 13 * (VRAM_STEP_S + o) + 2 * (20 + o) + c["vram_soak_min"] * 64) if vram_oc else 0,
+            "power": (12 + 3 * (6 + 3) + 7 * (6 + 3)) if power_mode == "auto" else 0,
+            "refine": 5 * (c["screen_s"] + o) + 3 * c["screen_s"] + o + (25 if c["ai_s"] else 0),
+            "harden": c["preheat_s"] * 0.3 + c["confirm_runs"] * (c["confirm_s"] + 5) + 15 + c["cold_boost_s"] + o + (c["ai_s"] + 10 + 40 if c["ai_s"] else 0)}   # + AI probe (15-60 s)
+
+
+def estimate_seconds(safety_mode, vram_oc=True, power_mode="off"):
+    return sum(stage_estimates(PRESETS.get(safety_mode, PRESETS["balanced"]), vram_oc, power_mode).values())
+
+
+def tool_path(work_dir):
+    p = os.path.join(work_dir, "rdna4_stress.exe" if os.name == "nt" else "rdna4_stress")
+    return p if os.path.isfile(p) else None
+
+
+def manual_vram_test(work_dir, minutes, log, reset_since=None, stop=None, fill=85, strict_bw=False):
+    """Manual VRAM test (Reddit request): only the VRAM pattern test at the CURRENT settings, for a chosen time, in
+    1-minute blocks. Reports pattern errors, driver resets and the GPU-timed bandwidth per minute – a falling bandwidth
+    means GDDR6 error correction (retries) or memory retraining, which also causes the big transients that end in
+    driver timeouts. Settings are not changed. Returns True if clean."""
+    tool = tool_path(work_dir)
+    if not tool:
+        log("[X] rdna4_stress not found next to the program – run Build_Windows.bat / build_linux.sh.")
+        return False
+    minutes = max(1, int(minutes))
+    log(f"VRAM test: {minutes} min at the current settings, {fill} % of the free VRAM, pattern test + GPU-timed bandwidth per minute...")
+    t0, bws, ok = time.time(), [], True
+    for m in range(1, minutes + 1):
+        if stop is not None and stop.is_set():
+            log("Stopped."); break
+        try:
+            p = subprocess.run([tool, "--test", "vram", "--seconds", "60", "--fill", str(fill), "--quiet"], capture_output=True, text=True, timeout=200,
+                               creationflags=0x08000000 if os.name == "nt" else 0)
+            d = json.loads((p.stdout.strip().splitlines() or ["{}"])[-1])
+        except Exception as e:
+            log(f"[X] Minute {m}: test did not finish ({e}) – driver hang/reset = VRAM or voltage unstable."); ok = False; break
+        bw, err = float(d.get("vram_gbps") or 0), int(d.get("errors") or 0)
+        if bw:
+            bws.append(bw)
+        drop = (bws[0] - bw) / bws[0] * 100 if bws and bw else 0.0
+        log(f"Minute {m}/{minutes}: {'[X] ' + str(err) + ' pattern errors' if err else 'no errors'} | {bw:.1f} GB/s"
+            + (f" ({-drop:+.1f} % vs. minute 1)" if m > 1 and bw else "") + (f" | PCIe errors {d.get('pcie_errors')}" if d.get("pcie_errors") else ""))
+        if err or d.get("device_lost") or d.get("hang"):
+            ok = False; break
+        if reset_since is not None:
+            try:
+                if reset_since(t0):
+                    log("[X] Windows/Linux logged a GPU driver reset during the test."); ok = False; break
+            except Exception:
+                pass
+    if bws and ok:
+        spread = (max(bws) - min(bws)) / max(bws) * 100
+        if strict_bw and (bws[0] - min(bws)) / bws[0] * 100 > VRAM_SOAK_DROP_PCT:
+            log(f"[X] Bandwidth fell by {(bws[0] - min(bws)) / bws[0] * 100:.1f} % while the memory got hot – GDDR6 error-correction "
+                "retries (the data was repaired, but this is the edge where games stutter and drivers time out).")
+            ok = False
+        elif (bws[0] - min(bws)) / bws[0] * 100 > 1.5:
+            log(f"[!] Bandwidth fell by {(bws[0] - min(bws)) / bws[0] * 100:.1f} % during the test (no wrong data) – typical for GDDR6 "
+                "error-correction retries or retraining when the memory gets warm. Lower the VRAM clock by 25 MHz and test again.")
+        else:
+            log(f"[OK] VRAM clean for {len(bws)} min, bandwidth stable ({min(bws):.1f}–{max(bws):.1f} GB/s, spread {spread:.1f} %).")
+    return ok
+
+
+# Reserve after a MEASURED AI edge (ROCm probe found the first error and the first clean value): small, because the
+# edge is known. Without the AI probe the native tests miss the HIP-only weak spot (2026-11-22 diagnosis: native clean
+# to -125 mV, PyTorch 768 matmul wrong down to ~-85 mV on an RX 9070 XT) -> a larger extra reserve when the native
+# search hits the preset floor without any error. Owner rule: Stable must never be unstable.
+AI_EDGE_RESERVE_MV = {"rock_solid": 10, "balanced": 5, "aggressive": 0}
+NO_AI_EXTRA_MV = {"rock_solid": 35, "balanced": 25, "aggressive": 10}
+# Log 2026-11-23 15:37: FP16 matrix pack edge -94 mV, AI probe FAIL at -82 (= pack edge + 12 reserve), PASS at -77 / -72;
+# the native diag at -82 did not see it. Without an AI judge the pack edge needs this much more than the preset reserve.
+NO_AI_PACK_EXTRA_MV = {"rock_solid": 20, "balanced": 12, "aggressive": 5}   # owner 21:44: +25 Standard until the graphics test (rdna4_stress gfx) is validated – Reddit game crashes on v3.4.8
+
+
+class SmartEngine:
+    def __init__(self, platform, work_dir, safety_mode, vram_oc=True, use_clock_cap=True,
+                 base_vram=2500, vram_max_offset=300, uv_floor=-125, gpu_name="GPU",
+                 power_mode="off", goal_cfg=None, manual_power=0):
+        missing = [m for m in REQUIRED_PLATFORM_METHODS if not hasattr(platform, m)]
+        if missing:
+            raise RuntimeError("platform lacks " + ", ".join(missing))
+        self.p = platform
+        self.work_dir = work_dir
+        self.tool = tool_path(work_dir)
+        self.cfg = dict(PRESETS.get(safety_mode, PRESETS["balanced"]))
+        self.mode = safety_mode
+        self.vram_oc = vram_oc
+        self.use_clock_cap = use_clock_cap
+        self.base_vram = int(base_vram)
+        self.vram_max = int(base_vram) + int(vram_max_offset)
+        self.uv_floor = int(uv_floor)
+        self.gpu_name = gpu_name
+        self.rt_ok = True
+        self.mat_args = []           # [] = matrix cores if available, ["--mat-f16"] or ["--no-mat"] after a factory failure
+        self.mat_mode = "?"
+        self.diag_left = 2           # AI-soak failures that get a native cross-check (is rdna4_stress blind there?)
+        self.uv = 0
+        self.vram = int(base_vram)
+        self.cap = None              # value passed to the bridge (offset or absolute), None = driver default
+        self.cap_mhz = 0             # cap expressed as offset for the log
+        self.stop = getattr(platform, "stop_event", None)
+        self.profile_file = os.path.join(work_dir, "card_profile.json")
+        self.result = {}
+        self.power_mode = power_mode
+        self.goal = goal_cfg or {"label": "Balanced", "pl_mode": "down", "pl_max_pct": 0, "pl_floor_pct": -10, "pl_max_loss": 0.01}
+        self.power = int(manual_power) if power_mode == "manual" else 0
+        self.pl_result = None
+
+    # ------------------------------------------------------------------------------------------ progress
+    # The bar must run smoothly and end exactly at the end. The engine therefore keeps a time plan: every stage has
+    # an estimate (from the preset durations + measured tool overhead); remaining = future stages + what is left of
+    # the current one. The UI interpolates elapsed / (elapsed + remaining) every 100 ms and never moves backwards.
+    def plan(self):
+        est = stage_estimates(self.cfg, self.vram_oc, self.power_mode)
+        self.stages = ["selfcheck", "clock_cap", "voltage", "vram", "power", "refine", "harden"]
+        self.est = est
+        self.stage = None
+        self.stage_t0 = time.time()
+
+    def enter(self, stage, extra_s=0.0):
+        self.stage = stage
+        self.stage_t0 = time.time()
+        if extra_s:
+            self.est[stage] = self.est.get(stage, 0) + extra_s
+        self.report()
+
+    def remaining(self):
+        if not getattr(self, "stages", None):
+            return 0.0
+        rem, after = 0.0, self.stage is None
+        for s in self.stages:
+            if after:
+                rem += self.est.get(s, 0)
+            elif s == self.stage:
+                spent = time.time() - self.stage_t0
+                rem += max(self.est.get(s, 0) * 0.1, self.est.get(s, 0) - spent)
+                after = True
+        return rem
+
+    def report(self):
+        try:
+            self.p.smart_progress(self.remaining(), self.stage or "")
+        except Exception:
+            pass
+
+    # ------------------------------------------------------------------------------------------ helpers
+    def stopped(self):
+        return bool(self.stop is not None and self.stop.is_set())
+
+    def log(self, msg):
+        self.p.log(msg)
+
+    def apply(self, uv=None, vram=None):
+        if uv is not None:
+            self.uv = int(uv)
+        if vram is not None:
+            self.vram = int(vram)
+        return self.p.smart_apply(self.uv, self.vram if self.vram_oc else None, self.cap)
+
+    def run(self, test, seconds, extra=None, label=None, hot=True):
+        """Run rdna4_stress and watch the GPU meanwhile. Returns a dict with 'verdict':
+        pass | fail (wrong results) | crash (device lost / hang / driver reset) | thermal | unusable."""
+        args = [self.tool, "--test", test, "--seconds", f"{seconds:g}", "--quiet"]
+        if not self.rt_ok:
+            args.append("--no-rt")
+        args += self.mat_args
+        if hot and test not in ("boost", "info"):        # v3.5.8: heat DURING the test, not only before (rdna4_stress --hot)
+            args.append("--hot")
+        args += [str(a) for a in (extra or [])]
+        flags = 0x08000000 if os.name == "nt" else 0      # CREATE_NO_WINDOW
+        t0 = time.time()
+        tele = {"pwr": [], "clk": [], "hot": 0.0, "hots": []}
+        try:
+            proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, creationflags=flags)
+        except Exception as e:
+            return {"verdict": "unusable", "note": f"cannot start rdna4_stress: {e}"}
+        out = {"text": ""}
+        reader = threading.Thread(target=lambda: out.__setitem__("text", proc.stdout.read()), daemon=True)
+        reader.start()
+        thermal = False
+        limit = seconds + 90
+        while proc.poll() is None:
+            if self.stopped():
+                proc.kill()
+                return {"verdict": "aborted"}
+            if time.time() - t0 > limit:
+                proc.kill()
+                break
+            s = self.p.smart_status() or {}
+            if s.get("power_w"):
+                tele["pwr"].append(float(s["power_w"]))
+            if s.get("gpu_mhz"):
+                tele["clk"].append(int(s["gpu_mhz"]))
+            hot = float(s.get("hotspot_c") or 0)
+            tele["hot"] = max(tele["hot"], hot)
+            if hot:
+                tele["hots"].append(hot)
+            self.report()
+            if hot >= MAX_HOTSPOT_C:
+                thermal = True
+                proc.kill()
+                break
+            time.sleep(0.6)
+        reader.join(timeout=5)
+        res = {}
+        for line in (out["text"] or "").splitlines():
+            line = line.strip()
+            if line.startswith("{"):
+                try:
+                    res = json.loads(line)
+                except ValueError:
+                    pass
+        rc = proc.returncode
+        res["rc"] = rc
+        res["pwr_avg"] = round(sum(tele["pwr"]) / len(tele["pwr"]), 1) if tele["pwr"] else 0
+        res["clk_max"] = max(tele["clk"]) if tele["clk"] else 0
+        res["hot_max"] = tele["hot"]
+        res["hot_avg"] = round(sum(tele["hots"]) / len(tele["hots"])) if tele["hots"] else 0
+        reset_seen = self.p.smart_driver_reset_since(t0 - 2)
+        if thermal:
+            res["verdict"] = "thermal"
+        elif rc == 0 and res.get("ok") and not reset_seen:
+            res["verdict"] = "pass"
+        elif rc == 2:
+            res["verdict"] = "fail"
+        elif rc == 3:
+            res["verdict"] = "unusable"
+        else:
+            res["verdict"] = "crash"
+            res.setdefault("note", "driver reset" if reset_seen else f"tool ended unexpectedly (exit {rc})")
+        if res["verdict"] == "crash":
+            self.p.smart_reset()
+            time.sleep(3.0)
+            self.apply()
+        return res
+
+    def short(self, r):
+        v = r.get("verdict")
+        if v == "pass":
+            extra = f" | {r['vram_gbps']:.1f} GB/s" if r.get("vram_gbps") else ""
+            hot = f" | hotspot {r['hot_avg']}-{r.get('hot_max', 0):.0f} °C" if r.get("hot_avg") else ""
+            return f"0 errors{extra} | peak {r.get('clk_max', 0)} MHz | {r.get('pwr_avg', 0)} W{hot}"
+        if v == "fail":
+            bad = ", ".join(f"{k} {n}" for k, n in (r.get("parts") or {}).items() if n)
+            return f"{r.get('errors', '?')} wrong results ({bad or r.get('first_error', '')})"
+        return f"{v}: {r.get('note', '')}"
+
+    # ------------------------------------------------------------------------------------------ card profile
+    def load_profile(self):
+        try:
+            d = json.load(open(self.profile_file, encoding="utf-8"))
+            return d if d.get("gpu") == self.gpu_name else {}
+        except Exception:
+            return {}
+
+    def save_profile(self, **kw):
+        d = self.load_profile()
+        d.update(kw, gpu=self.gpu_name, updated=time.strftime("%Y-%m-%d %H:%M"))
+        try:
+            json.dump(d, open(self.profile_file, "w", encoding="utf-8"), indent=2)
+        except Exception:
+            pass
+
+    # ------------------------------------------------------------------------------------------ phases
+    def selfcheck(self):
+        self.log(f"Smart engine {ENGINE_VERSION}: self-check of the stress tool at factory settings (20 s)...")
+        self.apply(0, self.base_vram)
+        if "--no-gemm" not in self.mat_args and "--no-mat" not in self.mat_args and not getattr(self, "_gemm_checked", False):
+            # the GEMM-from-VRAM path runs alone first: a driver that cannot run it must never cost the whole self-check
+            self._gemm_checked = True
+            g = self.run("gemm", 6)
+            if g.get("gemm") != "ok" or g["verdict"] != "pass":
+                self.mat_args.append("--no-gemm")
+                why = "not supported" if g.get("gemm") in ("unsupported", None) or g["verdict"] == "unusable" else self.short(g)
+                self.log(f"    -> FP16 GEMM test (matrix multiply from VRAM): off ({why}).")
+            else:
+                self.log(f"    -> FP16 GEMM test (matrix multiply from VRAM, like PyTorch): ok ({self.short(g)})")
+        r = self.run("selfcheck", 20)
+        info = r.get("info") or {}
+        if info:
+            self.log(f"    -> {info.get('gpu')} | {info.get('cus')} CUs | VRAM {info.get('vram_total_gb')} GB "
+                     f"(free {round(info.get('vram_budget_gb', 0) - info.get('vram_used_gb', 0), 1)} GB) | "
+                     f"hardware ray tracing: {'yes' if info.get('ray_query') else 'no'}")
+        if info:
+            self.log(f"    -> FP16 matrix test: {self.mat_label(r.get('mat'), info)}")
+            self.log("    -> graphics-pipeline test (rasterizer, blending, textures – game load): "
+                     + {"ok": "on", "disabled": "off", "unsupported": "not available on this driver"}.get(r.get("gfx", ""), str(r.get("gfx"))))
+        if r["verdict"] == "pass":
+            self.rt_ok = r.get("rt") == "ok"
+            self.mat_mode = r.get("mat", "?")
+            self.log(f"[OK] Self-check clean ({self.short(r)}).")
+            self.ai_precheck()
+            return True
+        if r["verdict"] == "fail":
+            parts = r.get("parts") or {}
+            gfxbad = (parts.get("gfx") or 0) + (parts.get("gfxburst") or 0)
+            if gfxbad and sum(v for k, v in parts.items() if k not in ("gfx", "gfxburst")) == 0 and "--no-gfx" not in self.mat_args:
+                # same rule as for the optional matrix paths: a test that is not reproducible at factory never judges the card
+                self.mat_args.append("--no-gfx")
+                self.log("[!] Graphics test not reproducible on this driver at factory settings -> graphics test off, self-check repeated.")
+                return self.selfcheck()
+            gemmbad = (parts.get("gemm") or 0) + (parts.get("gemmfull") or 0) + (parts.get("gemmsmall") or 0)
+            if gemmbad and sum(v for k, v in parts.items() if k not in ("gemm", "gemmfull")) == 0 and "--no-gemm" not in self.mat_args:
+                self.mat_args.append("--no-gemm")
+                self.log("[!] FP16 GEMM results not reproducible at factory settings -> GEMM test off, self-check repeated.")
+                return self.selfcheck()
+            matbad = (parts.get("mat") or 0) + (parts.get("matjump") or 0) + (parts.get("matfull") or 0)
+            if matbad and sum(v for k, v in parts.items() if k not in ("mat", "matjump", "matfull")) == 0 and "--no-mat" not in self.mat_args:
+                # a driver whose matrix path is not reproducible at factory settings: never judge the card with it
+                self.mat_args = (["--mat-f16"] if r.get("mat") == "wmma" else ["--no-mat"]) + ["--no-gemm"]
+                self.log(f"[!] FP16 matrix results ({r.get('mat')}) not reproducible on this driver at factory settings -> "
+                         f"retrying the self-check with {self.mat_args[0]}.")
+                return self.selfcheck()
+            if parts.get("rt") and sum(v for k, v in parts.items() if k != "rt") == 0:
+                self.rt_ok = False
+                self.log("[!] Ray tracing results are not reproducible on this driver even at factory settings -> "
+                         "RT test disabled, all other tests stay active.")
+                self.ai_precheck()
+                return True
+            self.log(f"[ERROR] Wrong results already at FACTORY settings ({self.short(r)}). Something else is unstable "
+                     "(other overclock tool, faulty card, driver). Tuning stopped – nothing was changed.")
+            return False
+        self.log(f"[!] Stress tool not usable ({self.short(r)}) -> falling back to the classic search.")
+        return None
+
+    @staticmethod
+    def mat_label(mode, info):
+        return {"wmma": "matrix cores (WMMA, VK_KHR_cooperative_matrix)", "fp16": "packed FP16 FMA (driver offers no matrix cores)",
+                "disabled": "off", "unsupported": "not available on this driver", "no-fp16": "not available (no FP16 shaders)"}.get(
+                    mode or "", f"{mode} (matrix cores: {'yes' if info.get('matrix_cores') else 'no'})")
+
+    def ai_precheck(self):
+        """Optional AI soak (ROCm/PyTorch): only used if it is clean at factory settings."""
+        if not self.cfg["ai_s"]:
+            return
+        v, text = self.p.smart_ai_soak(25)
+        if v == "pass":
+            self.log(f"[OK] Optional AI soak available and clean at factory settings ({text}) – used as an extra judge.")
+        else:
+            self.cfg["ai_s"] = 0
+            why = ("ROCm/PyTorch not installed" if not text else text) if v == "skip" else f"{v}: {text}"
+            self.log("Optional AI soak not used (" + why + ").")
+            if v == "skip" and text:
+                # v3.5.6 log 18:03: the AI Studio / ComfyUI was running -> soak skipped, but the log said "not installed"
+                self.log("[!] An AI app is using the GPU – close the AI Studio / ComfyUI and re-run: without the AI soak "
+                         "the result is NOT verified for AI work (on the author's card the AI edge was ~25 mV higher).")
+
+    def limit_boost_to_stock(self, uv, vram):
+        """Option "never boost above stock" (Reddit: an undervolt raised the boost 3231 -> 3354 MHz and a game that
+        already needed a downclock at stock crashed faster). Measures the tuned clock under the same load as at
+        factory and lowers the max-frequency offset by the difference. Saves power and heat without extra clock risk."""
+        stock = int(getattr(self, "stock_clk", 0) or 0)
+        if not stock:
+            return
+        info = self.p.smart_clock_cap_info() or {}
+        if not info.get("supported"):
+            self.log("Boost limit = stock: the driver offers no max-frequency control – skipped.")
+            return
+        for _ in range(3):
+            self.apply(uv, vram)
+            m = self.p.smart_measure(6)
+            clk = int(m.get("clock_mhz") or 0)
+            over = clk - stock
+            if not clk or over <= 15:
+                self.log(f"Boost limit = stock: tuned clock {clk} MHz vs stock {stock} MHz – OK (cap {self.cap_mhz:+d} MHz).")
+                return
+            want = int(self.cap_mhz or 0) - int(round(over / 10.0) * 10)
+            if info.get("mode") == "offset":
+                val = max(int(info.get("min", want)), want)
+            else:
+                val = int(info.get("default", 0)) + want
+                val = max(int(info.get("min", val)), min(int(info.get("max", val)), val))
+            self.cap, self.cap_mhz = val, want
+            self.log(f"Boost limit = stock: tuned clock {clk} MHz is {over} MHz above stock -> max-frequency offset {want:+d} MHz.")
+        self.apply(uv, vram)
+
+    def setup_clock_cap(self):
+        want = int(self.cfg["clock_cap"])
+        if not self.use_clock_cap or want == 0:
+            self.log("Boost-clock cap: off (driver default).")
+            return
+        info = self.p.smart_clock_cap_info() or {}
+        if not info.get("supported"):
+            self.log("Boost-clock cap: not available on this GPU/driver – skipped.")
+            return
+        if info.get("mode") == "offset":
+            val = max(int(info.get("min", want)), want)
+        else:
+            val = int(info.get("default", 0)) + want
+            val = max(int(info.get("min", val)), min(int(info.get("max", val)), val))
+        self.cap, self.cap_mhz = val, want
+        self.apply()
+        self.log(f"Boost-clock cap: {want:+d} MHz on the highest boost bin – light-load spikes (menus, cutscenes) are "
+                 "where undervolts crash; this costs typically < 1 % fps.")
+
+    def screen(self, uv, mult=1.0):
+        if not self.apply(uv):
+            return {"verdict": "rejected", "note": "voltage rejected by the driver (below its minimum)"}
+        time.sleep(0.4)
+        return self.run("screen", self.cfg["screen_s"] * mult)
+
+    def search_uv(self, start=0, refine=False):
+        """Staircase down until the first error, then bisection. Returns the deepest error-free offset."""
+        cfg = self.cfg
+        good = start
+        bad = None
+        step = cfg["refine_step"] if refine else STAIR_MV
+        budget = 12 if refine else 40            # refine walks at most 24 mV further
+        prof = self.load_profile()
+        if not refine and prof.get("uv_limit") and prof["uv_limit"] < -30 and prof.get("uv_engine") == ENGINE_VERSION:
+            hint = min(-10, int(prof["uv_limit"]) + 20)
+            self.log(f"Card profile: last limit {prof['uv_limit']} mV -> starting the search at {hint} mV.")
+            r = self.screen(hint)
+            if r["verdict"] == "pass":
+                good, step = hint, 10
+            else:
+                self.log(f"    -> {hint} mV: {self.short(r)} – profile outdated, searching from 0 mV.")
+        while not self.stopped() and budget > 0:
+            budget -= 1
+            nxt = max(self.uv_floor, good - step)
+            if nxt >= good:
+                break
+            r = self.screen(nxt)
+            self.log(f"Voltage {nxt} mV: {'[OK] ' if r['verdict'] == 'pass' else '[X] '}{self.short(r)}")
+            if r["verdict"] == "pass":
+                good = nxt
+                if nxt <= self.uv_floor:
+                    self.log(f"    -> preset floor {self.uv_floor} mV reached without errors.")
+                    break
+                continue
+            if r["verdict"] == "rejected":
+                self.log(f"    -> driver minimum reached - {good} mV is the deepest value it accepts.")
+                self.apply(good)
+                break
+            if r["verdict"] in ("unusable", "aborted"):
+                return None
+            if r["verdict"] == "thermal":
+                self.log("[!] Hotspot limit reached – improve cooling / fan curve. Keeping the last good value.")
+                break
+            bad = nxt
+            break
+        # bisection between good and bad to 2 mV
+        while bad is not None and good - bad > 2 and not self.stopped():
+            mid = (good + bad) // 2
+            if mid >= good:
+                mid = good - 1
+            r = self.screen(mid, mult=2.0)        # near the edge errors need longer (AI soak: −93 mV failed after ~35 s)
+            self.log(f"Voltage {mid} mV: {'[OK] ' if r['verdict'] == 'pass' else '[X] '}{self.short(r)}")
+            if r["verdict"] == "pass":
+                good = mid
+            else:
+                bad = mid
+        # confirmation: a marginal value can pass once by luck
+        for _ in range(6):
+            if self.stopped() or good >= 0:
+                break
+            r = self.screen(good, mult=3.0)
+            if r["verdict"] == "pass":
+                self.log(f"[OK] {good} mV confirmed with a 3x longer screen ({self.short(r)}).")
+                break
+            self.log(f"    -> {good} mV failed the confirmation ({self.short(r)}) -> {good + 2} mV")
+            good = min(0, good + 2)
+        # v3.5.8: focused FP16 matrix pack at the edge (hot). Protects every user, also without ROCm/PyTorch.
+        if refine and getattr(self, "matrix_edge", None) is not None and good < self.matrix_edge - 4:
+            self.log(f"    -> FP16 matrix edge of the first pass was {self.matrix_edge} mV – checking from {self.matrix_edge - 4} mV.")
+            good = self.matrix_edge - 4                  # saves 3-4 steps (~2 min); still tested, not assumed
+        for _ in range(10):
+            if self.stopped() or good >= 0:
+                break
+            hit = self.matrix_pack(good)
+            if not hit:
+                self.log(f"[OK] {good} mV clean in the focused FP16 matrix tests (AI cycles, matrix cores, GEMM).")
+                break
+            self.log(f"    -> FP16 matrix tests found wrong results at {good} mV ({', '.join(hit)}) -> {min(0, good + 5)} mV")
+            good = min(0, good + 5)
+        self.matrix_edge = good
+        return good
+
+    def validate(self, uv=0, vram=None, power=None, cap=None, minutes=10, label="factory settings"):
+        """Stability check of FIXED values – nothing is searched (v3.5.8, features suggested by Kad-ffs: stock validation
+        and manual validation). The values are applied, the card is preheated, then every load pattern runs hot in a loop
+        (mixed screen, full suite, near-full VRAM, game load with spikes, AI probe if ROCm/PyTorch is there) until the
+        time is up or the first wrong result; at the end a cold-boost test. Returns {"ok": True|False|None, "why", "rounds"}."""
+        if not self.tool:
+            return {"ok": None, "why": "test engine rdna4_stress missing", "rounds": 0}
+        minutes = max(2, min(240, int(minutes)))
+        self.stages = ["selfcheck", "check"]
+        self.est = {"selfcheck": 60, "check": minutes * 60 + self.cfg["preheat_s"] * 0.6 + self.cfg["cold_boost_s"] + 60}
+        self.stage, self.stage_t0 = None, time.time()
+        self.enter("selfcheck")
+        ok = self.selfcheck()
+        if ok is None:
+            return {"ok": None, "why": "the stress tool is not usable on this driver", "rounds": 0}
+        if not ok:
+            return {"ok": False, "why": "wrong results already at FACTORY settings (self-check)", "rounds": 0, "factory": True}
+        self.enter("check")
+        self.vram_oc = vram is not None
+        self.cap = cap
+        self.apply(int(uv or 0), int(vram) if vram is not None else self.base_vram)
+        if power is not None:
+            self.p.smart_set_power(int(power))
+        self.log(f"Stability check of {label}: {int(uv or 0):+d} mV | VRAM {vram or self.base_vram} MHz | power limit "
+                 f"{int(power or 0):+d} %{' | clock cap ' + str(cap) if cap is not None else ''} – {minutes} min, every load hot ...")
+        pr = self.preheat("stability check")
+        if pr["verdict"] not in ("pass", "aborted", "thermal"):
+            return self._check_fail("preheat (game load)", pr, 0)
+        plan = [("screen", "mixed screen (boost, load jumps, AI cycles, RT)", max(20, self.cfg["screen_s"] * 3), []),
+                ("suite", "full suite (all engines)", 120, []),
+                ("vram", "graphics memory (near-full)", 60, ["--fill", self.cfg["vram_fill"]]),
+                ("gfxburst", "game load with frame-time spikes", 30, []),
+                ("ai", "AI probe (PyTorch 768 FP16 matmul)", 30, None)]
+        t_end, rounds, hot, ai = time.time() + minutes * 60, 0, [], None
+        while time.time() < t_end and not self.stopped():
+            rounds += 1
+            for test, name, sec, extra in plan:
+                if time.time() >= t_end or self.stopped():
+                    break
+                sec = int(min(sec, max(10, t_end - time.time())))
+                if test == "ai":
+                    if ai is False:
+                        continue
+                    v, text = self.ai_probe(sec)
+                    if v == "skip":
+                        ai = False
+                        self.log(f"    AI probe not used ({text or 'no ROCm/PyTorch'}).")
+                        continue
+                    ai = True
+                    self.log(f"    round {rounds} · {name}: {v.upper()} – {text}")
+                    if v == "fail":
+                        return self._check_fail(name, {"verdict": "fail"}, rounds, text)
+                    continue
+                r = self.run(test, sec, extra)
+                if r.get("hot_max"):
+                    hot.append(r["hot_max"])
+                self.log(f"    round {rounds} · {name}: {self.short(r)}")
+                if r["verdict"] == "thermal":
+                    self.log("[!] Hotspot limit reached – short cooling pause (improve the airflow or the fan curve).")
+                    self.p.smart_cooldown(70, 60)
+                    continue
+                if r["verdict"] != "pass":
+                    return self._check_fail(name, r, rounds)
+        if self.stopped():
+            return {"ok": None, "why": "stopped", "rounds": rounds}
+        self.p.smart_cooldown(55, 90)
+        r = self.run("boost", self.cfg["cold_boost_s"])
+        self.log(f"    cold boost (idle -> light load, highest clock): {self.short(r)}")
+        if r["verdict"] not in ("pass", "thermal"):
+            return self._check_fail("cold boost", r, rounds)
+        return {"ok": True, "why": "", "rounds": rounds, "hot_max": round(max(hot or [0]))}
+
+    def _check_fail(self, name, r, rounds, text=""):
+        if r.get("verdict") == "crash":
+            self.p.smart_reset()
+        return {"ok": False, "why": f"{name}: {text or self.short(r)}", "rounds": rounds, "verdict": r.get("verdict")}
+
+    def vram_only(self):
+        """Toggle "VRAM only": core voltage, clock and power limit stay at factory. Searches the VRAM edge (pattern test +
+        GPU-timed bandwidth, 25 -> 5 MHz), then runs the long VRAM test for the chosen minutes at the result; on a
+        failure it steps 25 MHz down and tests again (2 min) until clean."""
+        mins = int(self.vram_only_min)
+        self.log(f"VRAM only: voltage, clock and power limit stay at factory – VRAM edge search, then {mins} min VRAM test.")
+        self.uv, self.cap, self.cap_mhz = 0, None, 0
+        for k in ("clock_cap", "voltage", "power", "refine"):      # time plan: only VRAM search + the long test remain
+            self.est[k] = 0
+        self.est["harden"] = mins * 62 + 30
+        self.enter("vram")
+        vram = self.search_vram() if self.vram_oc else self.base_vram
+        stop = type("S", (), {"is_set": lambda _s: self.stopped()})()
+        self.enter("harden")
+        self.apply(0, vram)
+        self.preheat("VRAM test")
+        ok = manual_vram_test(self.work_dir, mins, self.log, self.p.smart_driver_reset_since, stop, strict_bw=True)
+        while not ok and not self.stopped() and vram > self.base_vram:
+            vram = max(self.base_vram, vram - 25)
+            self.log(f"    -> VRAM test failed – trying {vram} MHz (2 min).")
+            self.p.smart_reset()
+            self.apply(0, vram)
+            self.preheat("VRAM test")
+            ok = manual_vram_test(self.work_dir, 2, self.log, self.p.smart_driver_reset_since, stop, strict_bw=True)
+        if self.stopped():
+            self.result = {"reason": "stopped"}
+            return None
+        self.result = {"uv": 0, "vram": vram, "cap": None, "cap_mhz": 0, "edge_uv": 0, "rt": self.rt_ok, "power": 0,
+                       "pl_result": None, "vram_only": True}
+        self.log(f"[OK] VRAM only: {vram} MHz {'clean' if ok else '(factory clock)'} – core stays at factory.")
+        return self.result
+
+    def vram_reference_retry(self, r):
+        """Log 2026-11-23 14:08: the HOT VRAM test failed already at the factory memory clock (core held at -115 mV,
+        Fast Timing on) and the tuner silently kept factory clock + Fast Timing. Find out which setting is to blame:
+        1. core back at factory voltage (the heater between the memory patterns is the graphics test – an undervolted
+           core can fail there), 2. Fast Timing off. Returns (passing reference run, core mV for the search) or None."""
+        parts = r.get("parts") or {}
+        self.log(f"[!] VRAM test at the FACTORY memory clock failed ({self.short(r)}) – finding out why ...")
+        self.apply(0, self.base_vram)
+        r1 = self.run("vram", VRAM_STEP_S, ["--fill", 50])
+        self.log(f"    -> core at factory voltage: {self.short(r1)}")
+        if r1["verdict"] == "pass":
+            what = "graphics load between the memory patterns" if parts.get("gfx") and not parts.get("vram") else "memory test"
+            self.log(f"    -> clean with the core at factory voltage: the UNDERVOLT failed in the {what}, not the memory. "
+                     "VRAM search continues with the core at 0 mV; the final combination is checked in the hardening.")
+            return r1, 0
+        if int(getattr(self.p, "ft", 0) or 0) and hasattr(self.p, "smart_set_fast_timing"):
+            self.p.smart_set_fast_timing(False)
+            self.apply(0, self.base_vram)
+            r2 = self.run("vram", VRAM_STEP_S, ["--fill", 50])
+            self.log(f"    -> Fast Timing off: {self.short(r2)}")
+            if r2["verdict"] == "pass":
+                self.log("[!] Fast Timing is NOT stable on this card when the memory is hot -> switched OFF for the result "
+                         "(it would cause crashes in long games / AI renders).")
+                self.ft_disabled = True
+                return r2, 0
+        self.log("[X] Wrong results at factory memory clock, factory voltage and default timing: the graphics memory itself "
+                 "is not stable when hot (check cooling / airflow; if it stays, it is a case for warranty). Keeping factory VRAM clock.")
+        self.vram_factory_bad = True
+        return None
+
+    def matrix_pack(self, uv):
+        """Focused FP16 matrix tests (log 2026-11-23: the 3x screen passed at -125 mV, these found errors at -113 mV
+        right after an AI error). Returns the failing tests ([] = clean)."""
+        if "--no-mat" in self.mat_args:
+            return []
+        if not self.apply(uv):
+            return []
+        tests = [("aicycle", 20), ("mat", 4), ("matjump", 4)]
+        if "--no-gemm" not in self.mat_args:
+            tests += [("gemm", 4), ("gemmfull", 4)]
+        bad = []
+        for test, sec in tests:
+            if self.stopped():
+                break
+            r = self.run(test, sec)
+            if r["verdict"] in ("fail", "crash"):
+                bad.append(test)
+                break                                   # one hit is enough – next step
+        return bad
+
+    def search_vram(self):
+        if not self.vram_oc:
+            self.log("VRAM search skipped (VRAM overclock off).")
+            return self.base_vram
+        # Logs 2026-11-23: the VRAM edge moved with the core voltage held during the search (core -70 mV -> 2723 MHz,
+        # core -80 mV -> 2553 MHz); the errors came from the graphics load at the higher memory clock ("gfx"), i.e. the
+        # undervolted core x memory clock combination. Hold the core where the RESULT will roughly be (edge + preset
+        # reserve + 8 mV) – the final combination is verified in the hardening anyway.
+        core = min(0, self.uv + int(self.cfg["uv_guard"]) + 8)
+        self.log(f"VRAM search: 25 MHz steps with on-GPU pattern test + bandwidth (core held at {core} mV – near the "
+                 "final value + headroom)...")
+        self.apply(core, self.base_vram)
+        self.preheat("VRAM search")                       # reference and every step measured on a HOT card (v3.5.8)
+        r = self.run("vram", VRAM_STEP_S, ["--fill", 50])
+        if r["verdict"] != "pass":
+            fix = self.vram_reference_retry(r)
+            if fix is None:
+                return self.base_vram
+            r, core = fix
+        r2 = self.run("vram", VRAM_STEP_S, ["--fill", 50])          # second reference: the bandwidth must be reproducible
+        best_bw, good, bad = max(r.get("vram_gbps", 0), r2.get("vram_gbps", 0) if r2["verdict"] == "pass" else 0), self.base_vram, None
+        spread = abs(r.get("vram_gbps", 0) - r2.get("vram_gbps", 0)) if r2["verdict"] == "pass" else 0
+        self.log(f"    -> reference {self.base_vram} MHz: {best_bw:.1f} GB/s (GPU-timed read pass, spread {spread:.1f} GB/s)")
+        bw_at = {good: best_bw}
+        # knee threshold: 1 % or 2x the measured spread – a single noisy sample must never end the search (v3.5.0 bug)
+        tol = max(2.0, best_bw * 0.01, spread * 2)
+        drops = 0
+        f = self.base_vram
+        while not self.stopped():
+            f += 25
+            if f > self.vram_max:
+                break
+            if not self.apply(core, f):
+                # the driver rejected the clock (above its maximum): never "test" a value that is not set
+                self.log(f"    -> {f} MHz rejected by the driver - its VRAM maximum is reached.")
+                self.apply(core, good)
+                break
+            r = self.run("vram", VRAM_STEP_S, ["--fill", 50])
+            bw = r.get("vram_gbps", 0)
+            gfx_only = r["verdict"] == "fail" and (r.get("parts") or {}).get("gfx") and not (r.get("parts") or {}).get("vram")
+            self.log(f"VRAM {f} MHz: {'[OK] ' if r['verdict'] == 'pass' else '[X] '}{self.short(r)}"
+                     + (" – in the graphics load at this memory clock (core voltage x memory clock)" if gfx_only else ""))
+            if r["verdict"] != "pass":
+                bad = f
+                break
+            if bw < best_bw - tol:                   # below the best: measure once more before believing it
+                r2 = self.run("vram", VRAM_STEP_S, ["--fill", 50])
+                if r2["verdict"] != "pass":
+                    self.log(f"VRAM {f} MHz (repeat): [X] {self.short(r2)}")
+                    bad = f
+                    break
+                bw = max(bw, r2.get("vram_gbps", 0))
+            bw_at[f] = bw
+            if bw >= best_bw - tol:
+                best_bw, good, drops = max(best_bw, bw), f, 0
+            else:
+                drops += 1
+                if drops >= 2:                   # two steps below the best = error correction is eating bandwidth
+                    self.log(f"    -> bandwidth knee: {bw:.1f} GB/s < best {best_bw:.1f} GB/s (GDDR error correction).")
+                    bad = f - 25
+                    break
+        if bad is not None:
+            lo, hi = good, bad
+            while hi - lo > 5 and not self.stopped():
+                mid = lo + max(5, ((hi - lo) // 2) // 5 * 5)
+                if mid >= hi:
+                    break
+                if not self.apply(core, mid):
+                    hi = mid
+                    continue
+                r = self.run("vram", VRAM_STEP_S, ["--fill", 50])
+                bw = r.get("vram_gbps", 0)
+                self.log(f"VRAM {mid} MHz: {'[OK] ' if r['verdict'] == 'pass' else '[X] '}{self.short(r)}")
+                if r["verdict"] == "pass" and bw >= best_bw - tol:
+                    lo = mid
+                    best_bw = max(best_bw, bw)
+                else:
+                    hi = mid
+            good = lo
+        final = max(self.base_vram, good - int(self.cfg["vram_guard"]))
+        self.log(f"[OK] VRAM edge {good} MHz ({best_bw:.1f} GB/s) -> minus {self.cfg['vram_guard']} MHz preset reserve = {final} MHz.")
+        # confirm at near-full VRAM
+        confirmed = False
+        for _ in range(4):
+            self.apply(core, final)
+            r = self.run("vram", 20, ["--fill", self.cfg["vram_fill"]])
+            if r["verdict"] == "pass":
+                self.log(f"[OK] {final} MHz confirmed at {r.get('vram_gb', 0):.1f} GB filled ({self.short(r)}).")
+                confirmed = True
+                break
+            self.log(f"    -> {final} MHz failed at {self.cfg['vram_fill']} % fill ({self.short(r)}) -> {final - 10} MHz")
+            final = max(self.base_vram, final - 10)
+        if not confirmed:
+            self.log("[!] VRAM overclock could not be confirmed at full fill -> factory memory clock.")
+            final = self.base_vram
+        elif final > self.base_vram:
+            final = self.vram_hot_soak(core, final)
+        self.save_profile(vram_edge=good, vram_bw=round(best_bw, 1))
+        return final
+
+    def vram_hot_soak(self, core, vram):
+        """Hot VRAM soak (v3.5.8): N x 1 min at near-full fill on the hot card (the tool heats between the pattern passes).
+        Any wrong word, driver reset or a bandwidth drop > VRAM_SOAK_DROP_PCT against the first minute (GDDR6 error-
+        correction retries when the memory is hot) -> 25 MHz lower and the soak starts again. Goal: zero errors."""
+        n = int(self.cfg.get("vram_soak_min", 1))
+        while not self.stopped():
+            self.apply(core, vram)
+            self.log(f"Hot VRAM soak: {n} x 1 min at {vram} MHz, {self.cfg['vram_fill']} % fill, card kept hot...")
+            bws, why = [], ""
+            for k in range(n + 1 if n == 1 else n):     # at least 2 blocks so a drop is measurable
+                r = self.run("vram", 60, ["--fill", self.cfg["vram_fill"]])
+                bw = float(r.get("vram_gbps") or 0)
+                self.log(f"    -> minute {k + 1}: {self.short(r)}")
+                if r["verdict"] == "thermal":
+                    self.log("[!] Hotspot limit reached – keeping this VRAM clock, improve cooling.")
+                    return vram
+                if r["verdict"] != "pass":
+                    why = self.short(r)
+                    break
+                if bw:
+                    bws.append(bw)
+                if len(bws) >= 2 and (bws[0] - bw) / bws[0] * 100 > VRAM_SOAK_DROP_PCT:
+                    why = f"bandwidth fell {bws[0]:.1f} -> {bw:.1f} GB/s while hot (GDDR6 error-correction retries)"
+                    break
+            if not why:
+                self.log(f"[OK] {vram} MHz clean and stable while hot ({min(bws or [0]):.1f}–{max(bws or [0]):.1f} GB/s).")
+                return vram
+            if vram <= self.base_vram:
+                return self.base_vram
+            vram = max(self.base_vram, vram - 25)
+            self.log(f"    -> {why} -> VRAM back to {vram} MHz")
+            if "crash" in why or "reset" in why:
+                self.p.smart_reset()
+        return vram
+
+    def preheat(self, label, settings_apply=False):
+        """Bring the card to its thermal plateau BEFORE a phase is judged (v3.5.8): graphics load at the board power limit
+        in 10 s chunks until the hotspot rises < PREHEAT_PLATEAU_C per chunk or reaches PREHEAT_HOT_C (max preheat_s).
+        Hot silicon needs more voltage and hot GDDR6 fails first – a value found cold is not stable in a long game.
+        Returns the last run result (a wrong result while preheating is a real failure of the current values)."""
+        limit = float(self.cfg.get("preheat_s", 90))
+        t0, last, r, temps = time.time(), None, {"verdict": "pass"}, []
+        while not self.stopped() and time.time() - t0 < limit:
+            heater = "alu" if ("--no-gfx" in self.mat_args or getattr(self, "_no_gfx_heat", False)) else "gfx"
+            r = self.run(heater, 10)
+            if r["verdict"] == "unusable" and heater == "gfx":   # no graphics queue/pipeline -> full ALU load instead
+                self._no_gfx_heat = True
+                r = self.run("alu", 10)
+            hot = float(r.get("hot_max") or 0)
+            if r["verdict"] != "pass":
+                self.log(f"Preheat ({label}): {self.short(r)}")
+                return r
+            temps.append(hot)
+            if not hot:                       # no hotspot sensor: fixed 40 s
+                if time.time() - t0 >= 40:
+                    break
+                continue
+            if hot >= PREHEAT_HOT_C or (last is not None and hot - last < PREHEAT_PLATEAU_C):
+                break
+            last = hot
+        if temps and temps[-1]:
+            self.log(f"Preheat ({label}): hotspot {temps[0]:.0f} -> {temps[-1]:.0f} °C in {time.time() - t0:.0f} s – card at its "
+                     f"thermal plateau, the test starts hot.")
+        else:
+            self.log(f"Preheat ({label}): {time.time() - t0:.0f} s full load (no hotspot sensor).")
+        return r
+
+    def harden(self, uv, vram):
+        """Order per round (fail-fast): AI soak (optional, the most sensitive judge in real runs) -> full suite x N ->
+        cold boost. Early rounds back off twice as far: a failure right after the reserve means the edge was misjudged."""
+        cfg = self.cfg
+        for rnd in range(1, cfg["rounds"] + 1):
+            if self.stopped():
+                return None
+            self.apply(uv, vram)
+            time.sleep(1.0)
+            self.log(f"Hardening round {rnd}: {uv} mV | {vram if self.vram_oc else 'factory'} MHz"
+                     f"{' | cap %+d MHz' % self.cap_mhz if self.cap is not None else ''} -> "
+                     f"{cfg['confirm_runs']}x {cfg['confirm_s']} s full suite, cold boost"
+                     f"{', AI soak' if cfg['ai_s'] else ''}...")
+            verdict, why, mem = "pass", "", False
+            pr = self.preheat(f"hardening round {rnd}")      # every judge of the round runs on the hot card (v3.5.8)
+            if pr["verdict"] not in ("pass", "aborted"):
+                verdict, why = pr["verdict"], "preheat: " + self.short(pr)
+            if pr["verdict"] == "aborted":
+                return None
+            if cfg["ai_s"] and verdict == "pass":
+                ps = {"rock_solid": 60, "balanced": 30, "aggressive": 15}.get(self.mode, 30)
+                v, text = self.ai_probe(ps)
+                self.log(f"    -> AI probe (768 FP16 matmul, {ps} s): {v.upper()} – {text}")
+                if v in ("fail", "thermal"):
+                    verdict, why = v, text
+            if cfg["ai_s"] and verdict == "pass":
+                v, text = self.p.smart_ai_soak(cfg["ai_s"])
+                if v == "skip":
+                    self.log("    -> AI soak: not available (optional ROCm/PyTorch) – skipped.")
+                else:
+                    self.log(f"    -> AI soak: {v.upper()} – {text}")
+                    if v in ("fail", "thermal"):
+                        verdict, why = v, text
+                    if v == "fail":
+                        self.diag_native(uv)
+            for k in range(cfg["confirm_runs"] if verdict == "pass" else 0):
+                r = self.run("suite", cfg["confirm_s"], ["--fill", cfg["vram_fill"]])
+                self.log(f"    -> suite {k + 1}: {self.short(r)}")
+                if r["verdict"] != "pass":
+                    verdict, why = r["verdict"], self.short(r)
+                    parts = r.get("parts") or {}
+                    mem = bool(parts.get("vram") or r.get("pcie_errors"))
+                    break
+            if verdict == "pass":
+                self.p.smart_cooldown(50.0, 25)
+                r = self.run("boost", cfg["cold_boost_s"])
+                self.log(f"    -> cold boost: {self.short(r)}")
+                if r["verdict"] != "pass":
+                    verdict, why = r["verdict"], self.short(r)
+            if verdict == "pass":
+                self.log(f"[OK] Hardening round {rnd} passed – zero errors under every load pattern.")
+                return uv, vram
+            if verdict == "thermal":
+                self.log("[!] Hotspot limit reached during hardening – improve cooling, then re-run.")
+                return None
+            if verdict == "aborted":
+                return None
+            self.log(f" [!] Round {rnd} failed: {why}")
+            c = self.cfg
+            self.est["harden"] += c["confirm_runs"] * (c["confirm_s"] + 5) + c["cold_boost_s"] + 20
+            if mem and self.vram_oc and vram > self.base_vram:
+                vram = max(self.base_vram, vram - 15)
+                self.log(f" -> memory errors: VRAM back to {vram} MHz")
+            else:
+                mult = 2 if (verdict == "crash" or rnd <= 2) else 1
+                uv = min(0, uv + cfg["backoff_mv"] * mult)
+                if verdict == "crash" and self.vram_oc and vram > self.base_vram:
+                    vram = max(self.base_vram, vram - 10)
+                self.log(f" -> back-off to {uv} mV | {vram if self.vram_oc else 'factory'} MHz")
+            if uv == 0 and (not self.vram_oc or vram == self.base_vram):
+                break
+        return None
+
+    def ai_probe(self, seconds):
+        """Targeted ROCm probe: only PyTorch's 768x768 FP16 matmul (the one kernel that failed under undervolt in the
+        2026-11-22 diagnosis), ~400 runs/s with sync + 2 ms. Same platform call as the AI soak, switched by env var."""
+        os.environ["RDNA4_AI_PROBE"] = "1"
+        try:
+            return self.p.smart_ai_soak(seconds)
+        finally:
+            os.environ.pop("RDNA4_AI_PROBE", None)
+
+    def ai_edge_probe(self, uv):
+        """With ROCm + PyTorch: short AI checks (15 s) in 10 mV steps up from the reserve value before hardening, so the
+        hardening starts close to the AI edge instead of failing round after round (real runs: 3-4 failed rounds).
+        Without the AI soak nothing changes. The log says clearly that the AI test set this value."""
+        if not self.cfg.get("ai_s") or uv >= 0:
+            return uv
+        start = uv
+        for _ in range(5):
+            if self.stopped():
+                return uv
+            self.apply(uv)
+            v, text = self.ai_probe(25)
+            self.log(f"AI probe (768 FP16 matmul, 25 s) at {uv} mV: {v.upper()} – {text}")
+            if v != "fail":
+                break
+            if self.diag_left > 1:
+                self.diag_native(uv)
+            uv = min(0, uv + 10)
+        if uv != start and uv - 5 > start and not self.stopped():     # half step back: 5 mV finer
+            self.apply(uv - 5)
+            v, text = self.ai_probe(25)
+            self.log(f"AI probe (768 FP16 matmul, 25 s) at {uv - 5} mV: {v.upper()} – {text}")
+            if v == "pass":
+                uv -= 5
+            self.apply(uv)
+        if uv != start:
+            res_mv = AI_EDGE_RESERVE_MV.get(self.mode, 5)
+            if res_mv:
+                uv = min(0, uv + res_mv)
+                self.log(f"    -> measured AI edge + {res_mv} mV reserve ({self.cfg['label']}) = {uv} mV")
+            self.log(f"    -> AI edge: hardening starts at {uv} mV (the native tests passed down to {start} mV – "
+                     "the optional AI soak is the stricter judge here).")
+            self.est["harden"] = self.est.get("harden", 0) + 25
+        return uv
+
+    def diag_native(self, uv):
+        """The AI soak found an error the voltage search did not see. Re-run the native FP16 matrix tests at exactly this
+        voltage and log whether they detect it, so every log shows if rdna4_stress is still blind somewhere."""
+        if self.diag_left <= 0 or "--no-mat" in self.mat_args:
+            return
+        self.diag_left -= 1
+        if getattr(self, "est", None):
+            self.est["harden"] = self.est.get("harden", 0) + 50       # 3 short runs + tool start-up, keeps the bar honest
+        hits = []
+        tests = [("aicycle", 20), ("mat", 4), ("matjump", 4)]
+        if "--no-gemm" not in self.mat_args:
+            tests += [("gemm", 4), ("gemmfull", 4)]
+        for test, sec in tests:
+            r = self.run(test, sec)
+            if r["verdict"] in ("fail", "crash"):
+                hits.append(test)
+        self.log(f"    [diag] native FP16 matrix tests at {uv} mV after the AI-soak error: "
+                 + (f"DETECTED ({', '.join(hits)})" if hits else "not detected (rdna4_stress blind here - please share this log)"))
+        prof = self.load_profile()
+        self.save_profile(diag_seen=int(prof.get("diag_seen", 0)) + 1, diag_hit=int(prof.get("diag_hit", 0)) + (1 if hits else 0))
+
+    def search_power(self):
+        """Goal-aware power limit. Performance: raise it while it still adds speed. Balanced / Efficiency: lower it
+        as long as the speed loss stays inside the goal's budget AND performance-per-watt keeps improving;
+        coarse 5 % steps, then 1 % steps at the edge. Measured under a realistic cross load (core + VRAM)."""
+        g = self.goal
+        if self.power_mode != "auto":
+            self.log("Power limit: " + ("driver default (off)." if self.power_mode == "off" else f"{self.power:+d} % (manual)."))
+            return
+        self.p.smart_set_power(0)
+        time.sleep(1.0)
+        self.p.smart_measure(8)                                   # warm-up: clocks and temperature settle
+        refs = [m for m in (self.p.smart_measure(6) for _ in range(2)) if m.get("ok") and m.get("gflops")]
+        if not refs:
+            self.log("[!] Power limit: reference measurement failed – staying at 0 %.")
+            return
+        ref_gf = sum(m["gflops"] for m in refs) / len(refs)
+        ref_pw = sum(m["power_w"] for m in refs) / len(refs)
+        ref_clk = max(m.get("clock_mhz", 0) for m in refs)
+        self.log(f"    -> reference at 0 %: {ref_gf:.1f} GFLOPS | {ref_clk} MHz at {ref_pw:.0f} W")
+
+        def probe(pct):
+            if not self.p.smart_set_power(pct):
+                return None
+            time.sleep(1.0)
+            m = self.p.smart_measure(6)
+            if not m.get("ok") or self.p.smart_driver_reset_since(time.time() - 12):
+                self.p.smart_reset()
+                time.sleep(2.0)
+                self.apply()
+                return False
+            return m
+
+        best, best_m = 0, {"gflops": ref_gf, "power_w": ref_pw, "clock_mhz": ref_clk}
+        if g["pl_mode"] == "up":
+            self.log(f"Power limit ({g['label']}): testing up to +{g['pl_max_pct']} % for extra speed...")
+            for pct in range(5, int(g["pl_max_pct"]) + 1, 5):
+                m = probe(pct)
+                if not m:
+                    break
+                gain = m["gflops"] >= best_m["gflops"] * 1.004 or m.get("clock_mhz", 0) >= best_m.get("clock_mhz", 0) + 15
+                self.log(f"    -> {pct:+d} %: {m['gflops']:.1f} GFLOPS | {m.get('clock_mhz', 0)} MHz at {m['power_w']:.0f} W"
+                         + (" [GAIN]" if gain else " – no extra speed"))
+                if not gain:
+                    break
+                best, best_m = pct, m
+        else:
+            need = ref_gf * (1.0 - g["pl_max_loss"])
+            best_eff = ref_gf / max(1.0, ref_pw)
+            self.log(f"Power limit ({g['label']}): lowest limit down to {g['pl_floor_pct']} % keeping >= "
+                     f"{100 - g['pl_max_loss'] * 100:.0f} % speed and improving performance per watt...")
+            fail_at = None
+            for pct in range(-5, int(g["pl_floor_pct"]) - 1, -5):
+                if self.stopped():
+                    return
+                m = probe(pct)
+                if not m:
+                    fail_at = pct
+                    break
+                eff = m["gflops"] / max(1.0, m["power_w"])
+                if pct == -5 and ref_pw - m["power_w"] < 5:
+                    # undervolted cards usually stay below the limit anyway: no measurable saving -> keep 0 %, save time
+                    self.log(f"    -> -5 %: only {ref_pw - m['power_w']:.0f} W less – the undervolted card is below the limit anyway; keeping 0 %.")
+                    fail_at = None
+                    break
+                ok_speed, ok_eff = m["gflops"] >= need, eff >= best_eff * 0.995
+                self.log(f"    -> {pct:+d} %: {m['gflops']:.1f} GFLOPS at {m['power_w']:.0f} W "
+                         f"({(m['gflops'] / ref_gf - 1) * 100:+.1f} %, {eff:.2f} GF/W)"
+                         + (" [OK]" if ok_speed and ok_eff else (" – too slow" if not ok_speed else " – no efficiency gain")))
+                if not ok_speed:
+                    fail_at = pct
+                    break
+                if ok_eff or m["power_w"] < best_m["power_w"] - 6:
+                    best, best_m, best_eff = pct, m, max(best_eff, eff)
+            if fail_at is not None and not self.stopped():
+                for pct in range(best - 1, fail_at, -1):          # 1 % steps at the edge
+                    m = probe(pct)
+                    if not m:
+                        break
+                    eff = m["gflops"] / max(1.0, m["power_w"])
+                    ok = m["gflops"] >= need and eff >= best_eff * 0.995
+                    self.log(f"    -> {pct:+d} %: {m['gflops']:.1f} GFLOPS at {m['power_w']:.0f} W ({eff:.2f} GF/W)"
+                             + (" [OK]" if ok else " – stop"))
+                    if not ok:
+                        break
+                    best, best_m, best_eff = pct, m, max(best_eff, eff)
+        self.p.smart_set_power(best)
+        self.power = best
+        loss = (best_m["gflops"] / ref_gf - 1) * 100
+        self.pl_result = {"pct": best, "pwr0": int(ref_pw), "pwr": int(min(best_m["power_w"], ref_pw) if best < 0 else best_m["power_w"]),
+                          "loss": round(loss, 1)}
+        self.log(f"[OK] Power limit {best:+d} %: {ref_pw:.0f} W -> {self.pl_result['pwr']} W, speed {loss:+.1f} %.")
+
+    # ------------------------------------------------------------------------------------------ main entry
+    def search(self):
+        """Returns {"uv", "vram", "cap", "cap_mhz"} or None (not stable / stopped / unusable -> 'reason')."""
+        if not self.tool:
+            self.result = {"reason": "no_tool"}
+            return None
+        self.plan()
+        self.enter("selfcheck")
+        ok = self.selfcheck()
+        if ok is None:
+            self.result = {"reason": "unusable"}
+            return None
+        if not ok:
+            self.result = {"reason": "factory_unstable"}
+            return None
+        if int(getattr(self, "vram_only_min", 0) or 0) > 0:
+            return self.vram_only()
+        cfg = self.cfg
+        self.log(f"Smart search ({cfg['label']}): screen {cfg['screen_s']} s per step | reserve +{cfg['uv_guard']} mV / "
+                 f"-{cfg['vram_guard']} MHz | hardening {cfg['confirm_runs']}x{cfg['confirm_s']} s"
+                 f"{' + AI soak %d s' % cfg['ai_s'] if cfg['ai_s'] else ''}")
+        self.enter("clock_cap")
+        if getattr(self, "boost_limit_stock", False):
+            m = self.p.smart_measure(6)               # stock clock under the same load as later (factory values applied)
+            self.stock_clk = int(m.get("clock_mhz") or 0)
+            self.log(f"Boost limit = stock: stock clock under load {self.stock_clk} MHz – the tuned card will not boost higher.")
+        self.setup_clock_cap()
+        # 2. voltage
+        self.enter("voltage")
+        self.log("Step 1/4: core voltage – staircase until the first wrong result, then bisection...")
+        self.apply(0, self.base_vram)
+        self.preheat("voltage search")
+        b = self.search_uv(0)
+        if b is None or self.stopped():
+            self.result = {"reason": "stopped" if self.stopped() else "unusable"}
+            return None
+        self.log(f"[OK] Error-free voltage edge: {b} mV.")
+        self.uv = b
+        # 3. VRAM
+        self.enter("vram")
+        self.log("Step 2/4: VRAM clock...")
+        vram = self.search_vram()
+        self.vram = vram
+        if self.stopped():
+            self.result = {"reason": "stopped"}
+            return None
+        # 4. power limit (goal-aware) at the current values (+10 mV core headroom)
+        self.apply(min(0, b + 10), vram)
+        self.enter("power")
+        self.log("Step 3/4: power limit...")
+        self.search_power()
+        if self.stopped():
+            self.result = {"reason": "stopped"}
+            return None
+        # 5. refine the voltage at the final memory clock and power limit
+        self.enter("refine")
+        self.log("Step 4/4: re-checking the voltage edge at the final VRAM clock and power limit (2 mV steps)...")
+        start = min(0, b + 8)
+        b2 = self.search_uv(start, refine=True)
+        if b2 is None:
+            b2 = b
+        if b2 != b:
+            self.log(f"    -> edge moved {b} -> {b2} mV with the final memory clock / power limit.")
+        self.save_profile(uv_limit=b2, uv_engine=ENGINE_VERSION)
+        final_uv = min(0, b2 + int(cfg["uv_guard"]))
+        self.log(f"Preset reserve: {b2} mV + {cfg['uv_guard']} mV = {final_uv} mV | VRAM {vram} MHz.")
+        # card profile: if hardening had to add extra millivolts last time (same engine + preset), start closer to it
+        prof = self.load_profile()
+        # own version key per learned value: v3.5.2 stamped "engine" before reading it and reused a 1.1 value (bug)
+        learned = prof.get("harden_extra") if prof.get("harden_engine") == ENGINE_VERSION and prof.get("preset") == self.mode else None
+        # Log 2026-11-23 14:39: the +30 mV learned in the run BEFORE the FP16 matrix pack existed was added on top of
+        # the new, already corrected edge (-76 -> -64 -> -38 mV, +1.3 % efficiency only). With the AI soak the AI edge
+        # probe measures the real edge anyway – the shortcut is only used without an AI judge.
+        pre_used, pack_add = 0, 0
+        if not self.cfg.get("ai_s") and b2 > self.uv_floor + 2:
+            add = pack_add = NO_AI_PACK_EXTRA_MV.get(self.mode, 12)
+            final_uv = min(0, final_uv + add)
+            self.log(f"No AI soak available: +{add} mV extra over the FP16 matrix edge = {final_uv} mV (on the author's card "
+                     "PyTorch found errors 12 mV above that edge; with ROCm + PyTorch the edge is measured instead).")
+            pre = min(30, max(0, int(learned) - 4))
+            pre_used = pre
+            if pre:
+                final_uv = min(0, final_uv + pre)
+                self.log(f"Card profile: hardening needed +{learned} mV last time -> starting it at {final_uv} mV "
+                         f"(+{pre} mV, 4 mV deeper than last time's result).")
+        # Safety net (v3.5.7): the native tests found NO error down to the preset floor and there is no AI judge. Real logs
+        # (RX 9070 XT, 4 runs): native clean to -125 mV, AI soak wrong results down to -93 mV. A floor reached without
+        # any error is no edge – keep a calibrated extra reserve until the native tests see the AI edge themselves.
+        if not self.cfg.get("ai_s") and b2 <= self.uv_floor + 2 and not pre_used:
+            extra = NO_AI_EXTRA_MV.get(self.mode, 30)
+            final_uv = min(0, final_uv + extra)
+            self.log(f"[!] No wrong result down to the preset floor ({self.uv_floor} mV) and no AI soak available -> "
+                     f"+{extra} mV extra reserve = {final_uv} mV. On the author's card AI apps produced wrong results "
+                     "~35 mV above the floor. With the optional ROCm + PyTorch probe the edge is measured and only a small reserve is needed.")
+        final_uv = self.ai_edge_probe(final_uv)
+        self.limit_boost_to_stock(final_uv, vram)
+        self.enter("harden")
+        start_hard = final_uv
+        res = self.harden(final_uv, vram)
+        if res is None:
+            self.result = {"reason": "stopped" if self.stopped() else "not_stable"}
+            return None
+        self.result = {"uv": res[0], "vram": res[1], "cap": self.cap, "cap_mhz": self.cap_mhz,
+                       "edge_uv": b2, "rt": self.rt_ok, "power": self.power, "pl_result": self.pl_result}
+        # learned extra = how far above "edge + reserve" the result had to be. If the hardening passed right away at a
+        # value that was already shifted up, the real need may be smaller -> 4 mV less next time (no ratchet upwards;
+        # the old formula stored the shift itself and grew with every run).
+        base = min(0, b2 + int(cfg["uv_guard"]) + pack_add)
+        need = res[0] - start_hard
+        learned_new = (start_hard - base) + need if need > 0 else max(0, (start_hard - base) - 4)
+        self.save_profile(final_uv=res[0], final_vram=res[1], harden_engine=ENGINE_VERSION, preset=self.mode,
+                          harden_extra=max(0, int(learned_new)))
+        self.stage = None
+        self.stages = []
+        self.report()
+        return self.result

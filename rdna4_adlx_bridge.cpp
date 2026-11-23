@@ -24,6 +24,10 @@ void PrintUsage() {
               << "  rdna4_adlx_bridge.exe --set-power <limit_percent>\n"
               << "  rdna4_adlx_bridge.exe --get-fan\n"
               << "  rdna4_adlx_bridge.exe --set-fan <zero_rpm_0_or_1> <temp:speed,temp:speed,...>\n"
+              << "  rdna4_adlx_bridge.exe --get-limits\n"
+              << "  rdna4_adlx_bridge.exe --monitor <seconds> [interval_ms]\n"
+              << "  rdna4_adlx_bridge.exe --get-clock\n"
+              << "  rdna4_adlx_bridge.exe --set-clock <max_frequency_value>\n"
               << "  rdna4_adlx_bridge.exe --reset\n";
 }
 
@@ -87,7 +91,28 @@ int main(int argc, char* argv[]) {
             } else {
                 std::string cmd = argv[1];
 
-                if (cmd == "--status") {
+                if (cmd == "--monitor" && argc >= 3) {
+                    // --monitor <seconds> [interval_ms]: one JSON line per sample (clock, voltage, power, temps) –
+                    // used to compare how the GPU runs under HIP/ROCm vs. Vulkan (diag_ki_takt.py)
+                    double secs = atof(argv[2]); int iv = argc >= 4 ? atoi(argv[3]) : 100;
+                    if (iv < 20) iv = 20;
+                    IADLXPerformanceMonitoringServicesPtr ps;
+                    if (ADLX_SUCCEEDED(sys->GetPerformanceMonitoringServices(&ps)) && ps != nullptr) {
+                        ULONGLONG t0 = GetTickCount64();
+                        while ((GetTickCount64() - t0) < (ULONGLONG)(secs * 1000)) {
+                            IADLXGPUMetricsPtr m;
+                            if (ADLX_SUCCEEDED(ps->GetCurrentGPUMetrics(gpu, &m)) && m != nullptr) {
+                                adlx_int clk = 0, mv = 0, vclk = 0; adlx_double pw = 0, tbp = 0, hs = 0;
+                                m->GPUClockSpeed(&clk); m->GPUVoltage(&mv); m->GPUVRAMClockSpeed(&vclk);
+                                m->GPUPower(&pw); m->GPUTotalBoardPower(&tbp); m->GPUHotspotTemperature(&hs);
+                                std::cout << "{\"t\": " << (GetTickCount64() - t0) << ", \"mhz\": " << clk << ", \"mv\": " << mv
+                                          << ", \"vram_mhz\": " << vclk << ", \"w\": " << (tbp > pw ? tbp : pw) << ", \"hotspot\": " << hs << "}" << std::endl;
+                            }
+                            Sleep(iv);
+                        }
+                    }
+                }
+                else if (cmd == "--status") {
                     IADLXPerformanceMonitoringServicesPtr perfService;
                     if (ADLX_SUCCEEDED(sys->GetPerformanceMonitoringServices(&perfService)) && perfService != nullptr) {
                         // Warm-up SMU 14 PMFW telemetry registers so clock & power counters are non-zero
@@ -143,7 +168,12 @@ int main(int argc, char* argv[]) {
                             ADLX_IntRange voltRange = {0, 0, 0};
                             manualGfx->GetGPUVoltageRange(&voltRange);
                             if (legacyAbs && voltRange.minValue > 0) {
+                                // RDNA 2/3: absolute max voltage. Stock = driver default (ADLX 2_1) – the range maximum
+                                // is only a fallback (on some cards the default sits below the maximum).
                                 int stockMv = voltRange.maxValue;
+                                IADLXManualGraphicsTuning2_1Ptr gfx21v(manualGfxIfc);
+                                adlx_int defMv = 0;
+                                if (gfx21v != nullptr && ADLX_SUCCEEDED(gfx21v->GetGPUVoltageDefault(&defMv)) && defMv >= voltRange.minValue && defMv <= voltRange.maxValue) stockMv = defMv;
                                 int targetMv = stockMv + uvOffset;
                                 if (targetMv < voltRange.minValue) {
                                     std::cout << "{\"error\": \"Target voltage below driver minimum\", \"min_mv\": " << voltRange.minValue << ", \"stock_mv\": " << stockMv << "}" << std::endl;
@@ -310,6 +340,77 @@ int main(int argc, char* argv[]) {
                         }
                     } else {
                         std::cout << "{\"error\": \"GetManualFanTuning failed on " << gpuName << "\"}" << std::endl;
+                        exitCode = 1;
+                    }
+                }
+                else if (cmd == "--get-limits") {
+                    // Driver ranges + factory defaults, used by the tuner to (a) detect absolute-voltage cards (RDNA 2/3:
+                    // volt min > 0), (b) take the real stock VRAM clock (idle telemetry reads ~100 MHz) and (c) never
+                    // search above the driver's VRAM maximum.
+                    std::cout << "{\"status\": \"ok\"";
+                    IADLXInterfacePtr gIfc;
+                    if (ADLX_SUCCEEDED(tuningService->GetManualGFXTuning(gpu, &gIfc)) && gIfc != nullptr) {
+                        IADLXManualGraphicsTuning2Ptr g2(gIfc);
+                        if (g2 != nullptr) {
+                            ADLX_IntRange vr = {0, 0, 0}; adlx_int vc = 0, vd = 0;
+                            g2->GetGPUVoltageRange(&vr); g2->GetGPUVoltage(&vc);
+                            IADLXManualGraphicsTuning2_1Ptr g21(gIfc);
+                            bool hv = g21 != nullptr && ADLX_SUCCEEDED(g21->GetGPUVoltageDefault(&vd));
+                            std::cout << ", \"volt_min\": " << vr.minValue << ", \"volt_max\": " << vr.maxValue << ", \"volt_cur\": " << vc
+                                      << ", \"volt_default\": " << (hv ? vd : vc);
+                        }
+                    }
+                    IADLXInterfacePtr mIfc;
+                    if (ADLX_SUCCEEDED(tuningService->GetManualVRAMTuning(gpu, &mIfc)) && mIfc != nullptr) {
+                        IADLXManualVRAMTuning2Ptr m2(mIfc);
+                        if (m2 != nullptr) {
+                            ADLX_IntRange mr = {0, 0, 0}; adlx_int mc = 0, md = 0;
+                            m2->GetMaxVRAMFrequencyRange(&mr); m2->GetMaxVRAMFrequency(&mc);
+                            IADLXManualVRAMTuning2_1Ptr m21(mIfc);
+                            bool hm = m21 != nullptr && ADLX_SUCCEEDED(m21->GetMaxVRAMFrequencyDefault(&md));
+                            std::cout << ", \"vram_min\": " << mr.minValue << ", \"vram_max\": " << mr.maxValue << ", \"vram_cur\": " << mc
+                                      << ", \"vram_default\": " << (hm ? md : 0);
+                        }
+                    }
+                    std::cout << "}" << std::endl;
+                }
+                else if (cmd == "--get-clock" || (cmd == "--set-clock" && argc == 3)) {
+                    // Boost-clock cap (Adrenalin "Max Frequency"). RDNA 4 exposes it as an offset (range includes
+                    // negative values), older generations as an absolute MHz value – the range tells the tuner which.
+                    IADLXInterfacePtr manualGfxIfc;
+                    if (ADLX_SUCCEEDED(tuningService->GetManualGFXTuning(gpu, &manualGfxIfc)) && manualGfxIfc != nullptr) {
+                        IADLXManualGraphicsTuning2Ptr manualGfx(manualGfxIfc);
+                        if (manualGfx != nullptr) {
+                            ADLX_IntRange r = {0, 0, 0};
+                            adlx_int cur = 0, def = 0;
+                            res = manualGfx->GetGPUMaxFrequencyRange(&r);
+                            manualGfx->GetGPUMaxFrequency(&cur);
+                            IADLXManualGraphicsTuning2_1Ptr gfx21(manualGfxIfc);
+                            bool hasDef = (gfx21 != nullptr) && ADLX_SUCCEEDED(gfx21->GetGPUMaxFrequencyDefault(&def));
+                            if (!ADLX_SUCCEEDED(res)) {
+                                std::cout << "{\"error\": \"Max frequency not supported\", \"code\": " << res << "}" << std::endl;
+                                exitCode = 1;
+                            } else if (cmd == "--get-clock") {
+                                std::cout << "{\"status\": \"ok\", \"min\": " << r.minValue << ", \"max\": " << r.maxValue
+                                          << ", \"step\": " << r.step << ", \"current\": " << cur
+                                          << ", \"default\": " << (hasDef ? def : cur) << ", \"has_default\": " << (hasDef ? "true" : "false") << "}" << std::endl;
+                            } else {
+                                int v = std::stoi(argv[2]);
+                                if (v < r.minValue || v > r.maxValue) {
+                                    std::cout << "{\"error\": \"Max frequency outside driver range\", \"min\": " << r.minValue << ", \"max\": " << r.maxValue << "}" << std::endl;
+                                    exitCode = 1;
+                                } else {
+                                    res = manualGfx->SetGPUMaxFrequency(v);
+                                    if (ADLX_SUCCEEDED(res)) std::cout << "{\"status\": \"ok\", \"applied_max_freq\": " << v << "}" << std::endl;
+                                    else { std::cout << "{\"error\": \"SetGPUMaxFrequency rejected by driver\", \"code\": " << res << "}" << std::endl; exitCode = 1; }
+                                }
+                            }
+                        } else {
+                            std::cout << "{\"error\": \"IADLXManualGraphicsTuning2 interface not supported on " << gpuName << "\"}" << std::endl;
+                            exitCode = 1;
+                        }
+                    } else {
+                        std::cout << "{\"error\": \"GetManualGFXTuning failed\"}" << std::endl;
                         exitCode = 1;
                     }
                 }

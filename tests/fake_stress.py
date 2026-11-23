@@ -1,0 +1,34 @@
+#!/usr/bin/env python3
+# Simulated rdna4_stress for engine tests: errors depend on the simulated voltage / VRAM clock written by run_sim.py.
+import json, os, sys, random, time, tempfile
+st = json.load(open(os.path.join(tempfile.gettempdir(), "sweetspot_sim_hw.json")))
+a = sys.argv; t = a[a.index("--test")+1]; sec = float(a[a.index("--seconds")+1])
+uv, vram, pl = st["uv"], st["vram"], st["pl"]
+edge = -78 + (4 if pl < 0 else 0) + (st["cap"] or 0) * -0.08   # cap -100 -> 8 mV deeper
+vedge = 2720
+p_fail = 0.0
+if uv < edge: p_fail = min(1.0, 0.25 + (edge - uv) * 0.2)
+elif uv < edge + 3: p_fail = 0.08
+if t in ("vram","suite","selfcheck") and vram and vram > vedge: p_fail = max(p_fail, 0.9)
+time.sleep(0.02)
+fail = random.random() < p_fail
+mat = "disabled" if "--no-mat" in a else ("fp16" if "--mat-f16" in a else "wmma")
+mat_broken = os.environ.get("SIM_MAT_BROKEN") == "1" and mat == "wmma" and t in ("selfcheck", "screen", "suite")
+bw = 600 + ((min(vram or 2500, vedge) - 2500) * 0.25) - (max(0,(vram or 0) - vedge) * 0.6)
+bw *= 1 + random.uniform(-0.006, 0.006)
+# hot memory (long soak): GDDR6 retries start below the cold edge -> bandwidth falls (SIM_HOT_EDGE_MHZ below vedge)
+hot_edge = vedge - int(os.environ.get("SIM_HOT_EDGE_MHZ", "0"))
+if t == "vram" and sec >= 60 and vram and vram > hot_edge:
+    hs = os.path.join(tempfile.gettempdir(), "sweetspot_sim_hot.txt")
+    n = int(open(hs).read()) if os.path.exists(hs) else 0
+    open(hs, "w").write(str(n + 1))
+    if n >= 1: bw *= 0.98          # GPU-timed read pass: well below 1 % noise
+res = {"ok": not fail, "errors": 3 if fail else 0, "rt": "ok", "parts": {"vram" if (vram and vram > vedge) else "boost": 3 if fail else 0},
+       "vram_gbps": bw, "vram_gb": 12.0, "info": {"gpu":"SIM","cus":64,"vram_total_gb":16,"vram_budget_gb":15,"vram_used_gb":1,"ray_query":True}}
+res["mat"] = mat
+res["gemm"] = "disabled" if "--no-gemm" in a else ("unsupported" if os.environ.get("SIM_NO_GEMM") == "1" else "ok")
+if t == "gemm" and res["gemm"] != "ok":
+    print(json.dumps(dict(res, ok=False, note="no gemm"))); sys.exit(3)
+if mat_broken:
+    fail = True; res.update(ok=False, errors=1, parts={"mat": 1})
+print(json.dumps(res)); sys.exit(2 if fail else 0)

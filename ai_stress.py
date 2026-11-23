@@ -9,6 +9,7 @@ Läuft mit dem ROCm-PyTorch aus der ComfyUI-Umgebung:
     venv_rocm\\Scripts\\python.exe ai_stress.py --seconds 180 --out ergebnis.json
 Exit-Code: 0 = bestanden, 2 = Rechen-/Speicherfehler (instabil), 3 = Test nicht ausführbar (kein Urteil)."""
 import argparse
+import os
 import json
 import sys
 import time
@@ -41,6 +42,35 @@ def main():
     except Exception as e:
         res["reason"] = f"PyTorch nicht nutzbar: {e}"
         finish(3)
+
+    if os.environ.get("RDNA4_AI_PROBE") == "1":
+        # Gezielte Probe (v3.5.7): Diagnose 2026-11-22 auf einer RX 9070 XT – von allen PyTorch-Kernen rechnete nur die
+        # kleine FP16-Matrixmultiplikation (768x768, hipBLASLt) bei Undervolt falsch (-113 mV: 26/4889, -100 mV: 2-6/6000,
+        # -88 mV: ~1/5000), Werkseinstellung fehlerfrei. Diese Probe macht nur das, ~400-mal pro Sekunde, mit
+        # Synchronisierung und 2 ms Pause wie der Teillast-Schritt – viel empfindlicher als der volle Soak.
+        g = torch.Generator(device="cpu").manual_seed(7)
+        S = torch.randn(768, 768, generator=g).to(dev, torch.float16) * 0.05
+        ref = S @ S
+        # VAE-artige Faltung (Reddit: schwarze Bilder nach dem VAE-Decode in ComfyUI nur mit Undervolt)
+        Fx = torch.nn.functional
+        X = (torch.randn(1, 64, 128, 128, generator=g) * 0.5).to(dev, torch.float16)
+        W = (torch.randn(64, 64, 3, 3, generator=g) * 0.05).to(dev, torch.float16)
+        ref_c = Fx.conv2d(X, W, padding=1)
+        torch.cuda.synchronize()
+        n = 0
+        while time.time() - t0 < a.seconds:
+            conv = n % 4 == 3
+            y = Fx.conv2d(X, W, padding=1) if conv else S @ S
+            torch.cuda.synchronize()
+            n += 1
+            if not torch.equal(y, ref_c if conv else ref):
+                res["cycles"] = n
+                what = "VAE-Faltung" if conv else "768er-Matrix"
+                res["reason"] = f"Rechenfehler {what} (Probe) nach {time.time() - t0:.1f} s / {n} Läufen"
+                finish(2)
+            time.sleep(0.002)
+        res["ok"], res["cycles"] = True, n
+        finish(0)
 
     CH = 64 * 1024 * 1024                      # 64 Mio. int32 = 256 MB je Block
     target = int(min(free * a.fill, total - 3.5 * 2**30))

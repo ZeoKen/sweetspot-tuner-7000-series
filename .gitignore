@@ -17,3 +17,12 @@ rdna4_adlx_bridge_old.exe
 # binaries are published as release downloads, not in the repository
 *.exe
 release/
+
+# local build output of build_linux.sh / generated logon files
+/rdna4_stress
+sweetspot_values*.json
+apply_sweetspot.ps1
+apply_sweetspot_linux.py
+watchdog*.log
+card_profile.json
+boot_canary*.lock

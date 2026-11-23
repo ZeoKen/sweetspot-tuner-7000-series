@@ -2,41 +2,96 @@
 
 **SpawnItems** · [spawnitems-group.gitlab.io](https://spawnitems-group.gitlab.io) · MIT License
 
-Automated core undervolt, GDDR6 memory tuning, and power-limit tuning for **AMD Radeon RDNA 4** GPUs (RX 9070 XT, RX 9070, RX 9060 XT) — plus **experimental RDNA 2 / RDNA 3 (RX 6000 / RX 7000)** support via *Advanced settings* (`--legacy-abs` / `sysfs` OverDrive) — verified against transient loads, thermal GDDR6 ECC shifts, and optional AI workloads.
+Automatic undervolt, VRAM clock and power-limit tuning for **AMD Radeon RX 9070 XT, RX 9070 and RX 9060 XT** (RDNA 4) – Windows app and Linux command line. Experimental: RX 6000 / RX 7000 (RDNA 2/3) – Windows: toggle "Experimental: RX 6000 / 7000", Linux: `--experimental-legacy`. Voltage is absolute on these cards (stock + offset); the VRAM search stays inside the driver's limits.
+
+**No dependencies.** Everything the tuner needs ships in the download or comes with Windows / Linux and the AMD driver. No games, no extra tools, no installers. ROCm + PyTorch are an *optional* extra test.
 
 ---
 
-## Highlights (v3.4)
+## How it finds stable values (v3.5.8)
 
-* **Three Goal Profiles (`Gamer`, `Balanced`, `Efficiency`):** Choose your performance vs. efficiency target upfront—from testing `0 %` to `+10 %` power limit for maximum 3D/benchmark scores to capping efficiency power-limit reductions at `-20 %` under combined cross-load so heavy 3D benchmarks stay within ~2 % of stock performance.
-* **Three Stability Tiers (`Safe`, `Standard`, `Push`):** Pick your voltage/VRAM guard margin and soak duration (`5 min` / `3 min` / `90 s`) without overlapping names.
-* **Focused UI & Collapsible *Advanced*:** Main view highlights **Goal**, **Stability**, **Start tuning**, live telemetry, and a smooth progress bar with estimated time remaining; extra toggles and manual overrides sit inside **Advanced settings**.
-* **Windowless Execution & SpawnItems Banner:** Background subprocess calls use `CREATE_NO_WINDOW` to prevent pop-up console windows, paired with a compact SpawnItems startup banner.
+Most tuners wait for a crash. This one **counts wrong results**. Its own test engine `rdna4_stress` (Vulkan, ships with the tuner) computes things whose result is known bit for bit and checks every result on a different part of the GPU. The first wrong bit marks the edge – usually seconds after a value becomes unstable, long before a game would crash.
+
+The tests cover what crashes games and AI apps:
+
+| Test | What it catches |
+|---|---|
+| **Boost trap** | light load lets the GPU jump to its highest clock (3.4+ GHz) – menus and cutscenes crash exactly there |
+| **Load jumps + shader-compile stutter** | idle → full load in < 1 ms, many tiny jobs with micro pauses (Unreal Engine style) |
+| **Resonance sweep** | load switched on/off 5–500 times per second; the power delivery droops most at its resonance |
+| **Graphics pipeline (games)** | an "explosion" of textured, blended particles rendered twice and compared bit by bit – light frames at high clock, then sudden heavy frames, like a game scene |
+| **FP16 GEMM from VRAM** | a real matrix multiply like PyTorch (768² with sync + 2 ms pauses, 4096² after load jumps) – the exact pattern of AI apps |
+| **FP16 matrix (AI load)** | FP16 matrix chains like PyTorch / ComfyUI / LLMs, on the matrix cores (WMMA) when the driver offers them – at partial load with 2 ms gaps and after load jumps; this is where AI and video work fail first |
+| **Hardware ray tracing** | real ray queries through a 300 000-triangle scene, results checked bit for bit |
+| **VRAM pattern test** | up to 90 % of the graphics memory filled with test patterns while the chips are hot, plus PCIe round trips |
+| **Steady full load** | classic heat soak |
+
+### Stability check and fan curve (no tuning)
+Under **More options**: *Stability check* tests the **factory settings**, your **tuned values** or **your own values** (mV / MHz / %) with every load pattern, hot, for as long as you want – nothing is searched, afterwards everything is as before (passing own values can be kept with one click). Answers questions like "does my card crash even at stock?" or "are my values still stable after the driver update?". *Edit fan curve* changes the Adrenalin fan curve (5 points, Zero RPM, presets). Linux: `sudo python3 autotuner_linux.py --check stock` or `--check custom --uv -60 --vram 2700`.
+
+### The search
+Every phase is tested **hot** – before *and during* the tests: before the voltage search, the VRAM search, each hardening round and the VRAM-only test the card is preheated with graphics load at the power limit until its hotspot stops rising (the log shows the temperatures), and during the tests every light load (boost trap, load jumps, AI cycles …) is interleaved with full graphics load, so the chip stays hot while it is checked. Silicon and GDDR6 fail first when hot – a value found on a cold card is not stable after an hour of gaming.
+
+1. **Pre-flight:** lists programs that falsify the results (overlays, recorders, browsers, other tuning tools, AI apps) and closes them after you confirm.
+2. **Self-check at factory settings:** the tests must be error-free before anything is changed.
+3. **Boost-clock cap** (optional, off by default – More options → "Trim the top boost clock"): trims the highest light-load boost bin for the rare game that crashes in menus/cutscenes.
+4. **Voltage:** 20 mV steps until the first wrong result, then bisection to 2 mV, a 3× longer confirmation, then the **focused FP16 matrix tests** (AI cycles, matrix cores, GEMM – hot) in 5 mV steps until clean. On the author's card these find the real edge ~30 mV above the point where the general screen still passed.
+5. **VRAM clock (on the hot card, core held near its final value – the memory edge depends on the core voltage):** 25 MHz steps with pattern errors + bandwidth knee (bandwidth timed on the GPU, every drop measured twice), then 5 MHz, preset reserve (Stable −50 / Standard −25 / Aggressive −10 MHz), confirmed at near-full memory, then a **hot VRAM soak** (1-minute blocks): any wrong word or a bandwidth drop > 1 % (error-correction retries) → 25 MHz lower until clean.
+6. **Power limit** (Auto): chosen by your **Goal** – *Performance* raises it while it adds speed, *Balanced* / *Efficiency* lower it while the speed loss stays within 1 % / 2 % and performance-per-watt improves (5 % steps, then 1 %).
+7. **Voltage re-check** at the final memory clock and power limit – all three values are tuned together.
+8. **AI probe** (only with optional ROCm + PyTorch): PyTorch's small FP16 matrix multiply – the one AI kernel that fails first under undervolt – runs ~400×/s near the edge and in every hardening round. A measured AI edge gets a small reserve (Stable +10 / Standard +5 / Aggressive +0 mV). **Without ROCm** the result gets +20 / +12 / +5 mV more over the FP16 matrix edge (calibrated on the author's card, where PyTorch still failed 12 mV above it), and if no error was found down to the preset floor at all, +35 / +25 / +10 mV.
+9. **Preset reserve + hardening:** optional AI soak first (fail-fast), full test suite hot (Stable: 2 × 4 min), cold boost test. One wrong result → back off and repeat (twice as far in the first two rounds); the card profile remembers how much extra margin your card needed. If nothing stays error-free: **NOT STABLE**, factory values, nothing is saved.
+
+### Presets
+| Stability (app name) | Reserve | Hardening | Meant for |
+|---|---|---|---|
+| **Safest** (Stable) | +20 mV, −50 MHz VRAM, 3 min hot VRAM soak | 2 × 4 min + cold boost (+ AI) | daily gaming and AI – zero errors in every test |
+| **Standard** | +12 mV, −25 MHz VRAM, 2 min hot VRAM soak | 2 min + cold boost (+ AI) | recommended sweet spot |
+| **Maximum** (Aggressive) | +5 mV, −10 MHz VRAM, 2 min hot VRAM soak | 1 min + cold boost | benchmarks – rare instability is possible |
+
+| Goal | Power limit (Auto) |
+|---|---|
+| **Max FPS** (Performance) | 0 … +10 % while it adds speed |
+| **Balanced** | down to −10 %, max 1 % slower |
+| **Quiet & cool** (Efficiency) | down to −20 %, max 2 % slower |
+
+### After tuning – safety nets
+* Values are re-applied silently at every logon (Windows task / Linux systemd service).
+* **Crash canary:** a crash within 15 s after applying → the next start uses factory values.
+* **Self-healing:** if Windows (event 4101) or Linux (amdgpu reset in the kernel log) reports a driver reset, the next start applies safer values (+10 mV, −15 MHz VRAM) and tells you. Logged in `watchdog.log`.
+* **Reset to factory** removes everything with one click.
+* A **card profile** remembers your GPU's edge, so the next run (e.g. after a driver update) starts closer and finishes faster.
 
 ---
 
-## How It Works
+## Quick start (Windows)
+1. Download the release ZIP from **Releases** and extract it (keep `rdna4_stress.exe` and `rdna4_adlx_bridge.exe` next to the tuner).
+2. Run `RX9070XT_SweetSpot_Tuner.exe` **as administrator**.
+3. Choose **Goal** and **Stability**, click **Start tuning**. Stable takes about 20 minutes, Standard about 12, Aggressive about 9. The progress bar is time-planned and runs smoothly to 100 %.
 
-1. **Baseline & Pre-Flight:** Checks administrator privileges, GPU telemetry, and VRAM usage, then measures stock compute and GDDR6 bandwidth baselines.
-2. **Core Undervolt Funnel (`15 -> 5 -> 2 -> 1 mV`):** Probes stability across sustained load, load chopping, and boost spikes, then applies the selected stability guard.
-3. **GDDR6 Memory Funnel (`50 -> 25 -> 10 -> 5 MHz`):** Raises memory clock while bandwidth and spread stay clean, stopping before ECC retries or link retraining reduce real throughput.
-4. **Goal Auto Power Limit & Hardening:** Tunes power limit under combined cross-load for your chosen **Goal**, runs a multi-stage soak (built-in soak by default, or **AI soak** when PyTorch + ROCm is available), and performs a final hot-VRAM ECC check.
-5. **Adrenalin Export & Logon Task:** Writes `Adrenalin_Manuelle_Werte.txt` and `RDNA4_SweetSpot_Adrenalin.xml`, restores your fan curve if enabled, and sets up a crash-safe logon task (`Reset to factory` removes it and resets the GPU).
+## Quick start (Linux)
+```sh
+sh build_linux.sh                            # builds rdna4_stress (needs g++), Vulkan runtime: Mesa RADV
+sudo python3 autotuner_linux.py --preset stable --goal balanced
+```
+Needs `amdgpu.ppfeaturemask=0xffffffff`. Options: `--preset stable|standard|aggressive`, `--goal performance|balanced|efficiency`, `--power auto|off|manual --power-limit N`, `--no-clock-cap`, `--classic`, `--yes`, `--no-persist`, `--experimental-legacy`.
 
----
+## Building from source
+* **Windows:** `Build_Windows.bat` (Visual Studio Build Tools for the two small C++ helpers, Python + PyInstaller for the app). Without MSVC the prebuilt helpers are kept.
+* **Linux:** `build_linux.sh`.
+* **Shaders** (only when you change `shaders/*.comp`): `python shaders/compile_shaders.py` (needs `glslangValidator`) regenerates `rdna4_stress_spirv.h`.
+* **Offline engine test** (no GPU needed): `python3 tests/run_sim.py stable` simulates a card and runs the full search.
 
-## Quick Start (Windows)
+## Files
+| File | Purpose |
+|---|---|
+| `app_ui.py` | Windows app (tkinter) |
+| `autotuner.py` / `autotuner_linux.py` | hardware access + classic fallback search (Windows / Linux) |
+| `smart_engine.py` | the shared search algorithm (both platforms) |
+| `rdna4_stress.cpp`, `shaders/` | the test engine (Vulkan compute + ray queries) |
+| `preflight.py` | finds and closes interfering programs |
+| `rdna4_adlx_bridge.cpp` / `linux_sysfs_bridge.py` | driver access (AMD ADLX / amdgpu sysfs) |
+| `ai_stress.py` | optional AI soak (ROCm + PyTorch) |
+| `sweet_spot_tuner_llm_kontextdatei.md` | full technical context for contributors and AI assistants |
 
-1. Download the prebuilt Windows release ZIP from **Releases** (not the raw source archive unless building from source).
-2. Extract it and run the tuner **as Administrator**.
-3. Choose **Goal** and **Stability**, close heavy games or AI apps for clean baselines, and click **Start tuning**.
-
-*(Linux CLI support is available via `autotuner_linux.py` and `linux_sysfs_bridge.py` with `amdgpu.ppfeaturemask=0xffffffff`, including `--experimental-legacy` for RDNA 2/3 OverDrive setups.)*
-
-## What's New in v3.4
-- **Linux CLI Parity (`autotuner_linux.py`):** Added clean signal/abort reset handling and `--experimental-legacy` flag for RDNA 2/3 OverDrive setups.
-- **Experimental RX 6000 / RX 7000 (RDNA 2/3) Support:** Opt-in toggle under *Advanced settings* (`Experimental: RX 6000 / 7000`) using isolated `--legacy-abs` voltage scaling and percentage-based VRAM ECC spread guards while keeping RDNA 4 logic untouched.
-- **Clean Stop / Abort:** Switch **Start tuning** to **Stop tuning** during a run to abort cleanly and reset the GPU to factory settings.
-- **Opt-in Result Sharing:** Share results via a pre-filled GitLab issue or copy a formatted summary for Reddit after a successful run.
-- **Support / Ko-fi:** Optional coffee tip link (`https://ko-fi.com/spawnitems`) in the UI footer and README.
-- **Changelog:** Full release notes are tracked in [CHANGELOG.md](CHANGELOG.md).
+Full release notes: [CHANGELOG.md](CHANGELOG.md).

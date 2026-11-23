@@ -1,11 +1,11 @@
-import signal
-import threading
 #!/usr/bin/env python3
 import argparse
+import signal
 import ctypes
 import json
 import math
 import os
+import re
 import statistics
 import subprocess
 import sys
@@ -16,6 +16,8 @@ from datetime import datetime
 os.environ["DRI_PRIME"] = "1"
 
 from linux_sysfs_bridge import RDNA4LinuxSysfsBridge
+import preflight
+import smart_engine
 
 WORK_DIR = os.path.dirname(os.path.abspath(__file__))
 STATE_FILE = os.path.join(WORK_DIR, "tuner_state_linux.json")
@@ -29,12 +31,18 @@ AI_STRESS_SCRIPT = os.path.join(WORK_DIR, "ai_stress.py")
 AI_STRESS_RESULT = os.path.join(WORK_DIR, "ai_stress_result_linux.json")
 TELEMETRY_CSV = os.path.join(WORK_DIR, "telemetry_log_linux.csv")
 AI_HARDEN_STEP_MV = 6
-AI_HARDEN_MAX_ROUNDS = 8
+AI_HARDEN_MAX_ROUNDS = 12      # Phase 1 rarely fails before the preset floor -> room to walk back
 THERMAL_CONFIRM_SAMPLES = 4    # a single bogus sensor sample must not abort the run
+# Same goals as the Windows tuner (autotuner.py GOAL_PROFILES) – keep both in sync.
+GOAL_PROFILES = {
+    "gamer": {"label": "Performance", "pl_mode": "up", "pl_max_pct": 10, "pl_floor_pct": 0, "pl_max_loss": 0.0},
+    "balanced": {"label": "Balanced", "pl_mode": "down", "pl_max_pct": 0, "pl_floor_pct": -10, "pl_max_loss": 0.01},
+    "efficiency": {"label": "Efficiency", "pl_mode": "down", "pl_max_pct": 0, "pl_floor_pct": -20, "pl_max_loss": 0.02},
+}
 
 SAFETY_PROFILES = {
     "rock_solid": {
-        "label": "Rock-Solid (Games + AI)",
+        "label": "Stable",
         "uv_guard_mv": 24,
         "vram_guard_mhz": 25,
         "min_slope_per_25mhz": 3.2,
@@ -45,7 +53,7 @@ SAFETY_PROFILES = {
         "ai_margin_mv": 4
     },
     "balanced": {
-        "label": "Balanced Sweet-Spot (AI-verified)",
+        "label": "Standard",
         "uv_guard_mv": 14,
         "vram_guard_mhz": 15,
         "min_slope_per_25mhz": 2.8,
@@ -56,7 +64,7 @@ SAFETY_PROFILES = {
         "ai_margin_mv": 3
     },
     "aggressive": {
-        "label": "Max Silicon Limit (Benchmark)",
+        "label": "Aggressive",
         "uv_guard_mv": 6,
         "vram_guard_mhz": 10,
         "min_slope_per_25mhz": 2.0,
@@ -93,7 +101,10 @@ uniform float u_bias;
 void main() {
     uint idx = gl_GlobalInvocationID.x;
     uint lid = gl_LocalInvocationID.x;
-    uint partner = idx ^ 512u;
+    // v3.5.7 race fix (GitLab issue #1, reported by Kad-ffs): idx ^ 512 lay in ANOTHER workgroup that writes data[] in
+    // the same dispatch -> read/write race -> false \"bit-flips\" on healthy GPUs. idx ^ 128 stays inside this 256-wide
+    // workgroup, and every read happens before barrier(), every write after it.
+    uint partner = idx ^ 128u;
     vec4 v = data[idx];
     vec4 p = data[partner];
     s_tile[lid] = v + p * 0.0001f;
@@ -136,13 +147,25 @@ void main() {
 
 
 class RDNA4LinuxAutoTuner:
-    def __init__(self, safety_mode="rock_solid", power_limit=0, log_fan=False, ai_python=None, persist=True, experimental_legacy=False, stop_event=None):
+    def __init__(self, safety_mode="rock_solid", power_limit=0, log_fan=False, ai_python=None, persist=True, experimental_legacy=False, stop_event=None,
+                 power_mode=None, goal_mode="balanced", use_clock_cap=False, smart_mode=True, assume_yes=False, boost_limit_stock=False, vram_only_min=0):
+        self.boost_limit_stock = bool(boost_limit_stock)
+        self.vram_only_min = int(vram_only_min or 0)
         self.bridge = RDNA4LinuxSysfsBridge()
+        self.power_mode = power_mode or ("manual" if int(power_limit) else "off")
+        self.goal_mode = goal_mode if goal_mode in GOAL_PROFILES else "balanced"
+        self.goal_cfg = GOAL_PROFILES[self.goal_mode]
+        self.use_clock_cap = bool(use_clock_cap)
+        self.smart_mode = bool(smart_mode)
+        self.assume_yes = bool(assume_yes)
+        self.clock_cap = None
+        self.cap_mhz = 0
+        self.pl_result = None
         self.experimental_legacy = bool(experimental_legacy)
         self.stop_event = stop_event or threading.Event()
         signal.signal(signal.SIGINT, lambda *_: self.stop_event.set())
         signal.signal(signal.SIGTERM, lambda *_: self.stop_event.set())
-        self.power_limit = int(power_limit)
+        self.power_limit = int(power_limit) if self.power_mode == "manual" else 0
         self.log_fan = bool(log_fan)
         self.ai_python_arg = ai_python
         self.persist = bool(persist)
@@ -213,18 +236,16 @@ class RDNA4LinuxAutoTuner:
             pass
 
     def ai_python(self):
-        """A Python interpreter that can import a GPU-enabled PyTorch (ROCm). --ai-python or RDNA4_AI_PYTHON override."""
-        for py in (self.ai_python_arg, os.environ.get("RDNA4_AI_PYTHON"), sys.executable, "python3"):
-            if not py:
-                continue
-            try:
-                r = subprocess.run([py, "-c", "import torch,sys; sys.exit(0 if torch.cuda.is_available() else 1)"],
-                                   capture_output=True, timeout=60)
-                if r.returncode == 0:
-                    return py
-            except Exception:
-                pass
-        return None
+        """Python with a ROCm build of PyTorch – anywhere (ai_python_finder, same search as Windows); --ai-python or
+        RDNA4_AI_PYTHON override. Verified once, then cached in ai_python.txt."""
+        if getattr(self, "_ai_py", 0) != 0:
+            return self._ai_py
+        import ai_python_finder
+        py, info = ai_python_finder.find(WORK_DIR, explicit=self.ai_python_arg, log=self.log,
+                                         extra_roots=[os.path.dirname(WORK_DIR), os.path.dirname(os.path.dirname(WORK_DIR))])
+        self.log(f"AI soak Python: {py} ({info})" if py else f"AI soak: {info}")
+        self._ai_py = py
+        return py
 
     def run_ai_stress(self, py, seconds):
         """Real AI workload (ROCm PyTorch). Returns ('pass'|'fail'|'skip'|'thermal', text)."""
@@ -306,6 +327,7 @@ class RDNA4LinuxAutoTuner:
             self.log("[!] AI stress test unavailable (no Python with GPU-enabled PyTorch; use --ai-python /path/to/venv/bin/python). "
                      "Using the built-in soak for the same duration instead.")
         self.state["ai_verified"] = False
+        self.state["hardening_failed"] = False
         for rnd in range(1, AI_HARDEN_MAX_ROUNDS + 1):
             self.state["current_uv_mv"], self.state["current_vram_mhz"] = uv, vram
             self.state["phase"] = "ai_hardening"
@@ -338,14 +360,94 @@ class RDNA4LinuxAutoTuner:
             self.bridge.reset()
             self._apply_power_limit()
             time.sleep(4.0)
-            uv = min(0, uv + AI_HARDEN_STEP_MV)
-            if rnd >= 2 or any(k in reason for k in ("Speicherfehler", "Übertragungsfehler")):
+            # Same back-off as the Windows tuner: big steps while far from the edge, then finer.
+            early = rnd <= 3 or any(k in reason.lower() for k in ("zyklus 0", "cycle 0", "burn-in"))
+            uv = min(0, uv + (14 if early else 10))
+            hard = bool(kernel_err) or any(k in reason for k in ("abgestürzt", "hängt", "Laufzeitfehler", "Exit-Code"))
+            if hard or any(k in reason for k in ("Speicherfehler", "Übertragungsfehler")) or uv == 0:
                 vram = max(base_vram, vram - 15)
             self.log(f" -> Backing off to {uv} mV | {vram} MHz")
             if uv == 0 and vram == base_vram:
                 break
         self.log("[!] No AI-stable point found within the back-off budget -> keeping factory voltage and VRAM clock.")
+        self.state["hardening_failed"] = True
         return 0, base_vram
+
+    # ------------------------------------------------------------------------------------------------
+    # Smart engine platform contract (see smart_engine.REQUIRED_PLATFORM_METHODS) – mirrors autotuner.py.
+    # ------------------------------------------------------------------------------------------------
+    def vram_search_offset(self, base):
+        """VRAM search span: preset offset, never above the driver's maximum (RX 6000/7000 have much lower limits)."""
+        off = int(self.profile_cfg.get("vram_max_offset_mhz", VRAM_MAX_OFFSET_MHZ))
+        dmax = int((getattr(self, "drv_limits", {}) or {}).get("vram_max") or 0)
+        if dmax > 0:
+            off = max(0, min(off, dmax - int(base)))
+        return off
+
+    def smart_apply(self, uv, vram, cap):
+        r = self.bridge.set_uv(uv)
+        ok = "error" not in r
+        if vram is not None:
+            ok = ok and "error" not in self.bridge.set_vram(vram)   # a rejected clock must never be "tested"
+        if cap is not None:
+            self.bridge.set_clock_cap(cap)
+        return ok
+
+    def smart_reset(self):
+        self.bridge.reset()
+        time.sleep(1.0)
+        self._apply_power_limit()
+
+    def smart_status(self):
+        t = self.bridge.get_telemetry()
+        if "error" in t:
+            return {}
+        try:
+            self.note_telemetry(t)
+        except Exception:
+            pass
+        return {"power_w": t.get("power_w"), "gpu_mhz": t.get("gpu_mhz"), "hotspot_c": t.get("hotspot_c")}
+
+    def smart_driver_reset_since(self, t0):
+        return bool(self.check_dmesg_amdgpu_errors())
+
+    def smart_clock_cap_info(self):
+        return self.bridge.clock_cap_info()
+
+    def smart_set_power(self, pct):
+        if int(pct) == 0:
+            res = self.bridge.set_power_limit(0)
+        else:
+            res = self.bridge.set_power_limit(int(pct))
+        if "error" in res:
+            return False
+        self.power_limit = int(pct)
+        return True
+
+    def smart_measure(self, seconds):
+        ok, clk, pwr, gf = self.run_egl_validation_pass(int(seconds), mode="combined_burnin")
+        return {"ok": bool(ok) and gf > 0, "gflops": gf, "power_w": pwr, "clock_mhz": clk}
+
+    def smart_ai_soak(self, seconds):
+        py = self.ai_python() if os.path.exists(AI_STRESS_SCRIPT) else None
+        if not py:
+            return ("skip", "")
+        return self.run_ai_stress(py, seconds)
+
+    def smart_cooldown(self, target_c, max_wait_s):
+        t0 = time.time()
+        while time.time() - t0 < max_wait_s:
+            hs = (self.bridge.get_telemetry() or {}).get("hotspot_c") or 0
+            if 0 < hs <= target_c:
+                return
+            time.sleep(1.5)
+
+    def smart_progress(self, remaining_s, stage):
+        now = time.time()
+        if now - getattr(self, "_last_prog_print", 0) > 15:
+            self._last_prog_print = now
+            m, sec = divmod(int(remaining_s) + 20, 60)
+            print(f"    ... about {m} min {sec:02d} s left ({stage})", flush=True)
 
     def _apply_power_limit(self):
         if self.power_limit != 0:
@@ -720,22 +822,63 @@ class RDNA4LinuxAutoTuner:
             egl.eglTerminate(dpy)
 
     def install_systemd_persistence(self, uv_mv, vram_mhz, summary_line):
+        """Boot service with crash canary + self-healing (same rules as the Windows logon task):
+        if the kernel log of the previous boot shows an amdgpu GPU reset / ring timeout, the values are made
+        safer (+10 mV, -15 MHz VRAM) before applying, logged to watchdog_linux.log."""
         self.bridge.apply_tuning(uv_mv, vram_mhz)
+        if self.clock_cap is not None:
+            self.bridge.set_clock_cap(self.clock_cap)
         gpu_name = self.state.get("gpu_name", "AMD Radeon RDNA 4 GPU")
-        bridge_script = os.path.join(WORK_DIR, "linux_sysfs_bridge.py")
-        power_line = f'ExecStart=/usr/bin/python3 "{bridge_script}" --set-power {self.power_limit}\n' if self.power_limit != 0 else ""
         if not self.persist:
             self.log("Persistence disabled (--no-persist): values are active until the next reboot.")
             return
-
+        vals = {"uv_mv": int(uv_mv), "vram_mhz": int(vram_mhz), "base_vram_mhz": int(self.state.get("base_vram_mhz", 2500)),
+                "power_pct": int(self.power_limit), "clock_cap": self.clock_cap, "heal_mv": 10, "heal_vram_mhz": 15, "heals": 0}
+        vals_path = os.path.join(WORK_DIR, "sweetspot_values_linux.json")
+        with open(vals_path, "w", encoding="utf-8") as f:
+            json.dump(vals, f, indent=2)
+        apply_py = os.path.join(WORK_DIR, "apply_sweetspot_linux.py")
+        with open(apply_py, "w", encoding="utf-8") as f:
+            f.write(f'''#!/usr/bin/env python3
+"""Boot apply for the RDNA 4 Sweet-Spot Tuner (generated): canary + self-healing, then apply via linux_sysfs_bridge."""
+import json, os, subprocess, sys, time
+sys.path.insert(0, {WORK_DIR!r})
+from linux_sysfs_bridge import RDNA4LinuxSysfsBridge
+D = {WORK_DIR!r}
+vals_path, canary, log = os.path.join(D, "sweetspot_values_linux.json"), os.path.join(D, "boot_canary_linux.lock"), os.path.join(D, "watchdog_linux.log")
+def note(m):
+    open(log, "a").write(time.strftime("[%Y-%m-%dT%H:%M:%S] ") + m + "\\n")
+b = RDNA4LinuxSysfsBridge()
+if os.path.exists(canary):
+    b.reset(); os.remove(canary); note("Previous boot crashed right after applying -> factory values this time."); sys.exit(1)
+v = json.load(open(vals_path))
+try:
+    k = subprocess.run(["journalctl", "-k", "-b", "-1", "--no-pager", "-q"], capture_output=True, text=True, timeout=20).stdout.lower()
+    if any(x in k for x in ("gpu reset", "ring gfx", "job timed out", "gpu recovery")) and (v["uv_mv"] < 0 or v["vram_mhz"] > v["base_vram_mhz"]):
+        old = f"{{v['uv_mv']}} mV / {{v['vram_mhz']}} MHz"
+        v["uv_mv"] = min(0, v["uv_mv"] + v["heal_mv"]); v["vram_mhz"] = max(v["base_vram_mhz"], v["vram_mhz"] - v["heal_vram_mhz"]); v["heals"] += 1
+        note(f"amdgpu reset in the last boot -> safer values: {{old}} -> {{v['uv_mv']}} mV / {{v['vram_mhz']}} MHz")
+        json.dump(v, open(vals_path, "w"), indent=2)
+except Exception as e:
+    note(f"kernel log check failed: {{e}}")
+open(canary, "w").write("1")
+b.reset()
+if v["power_pct"]:
+    b.set_power_limit(v["power_pct"])
+b.apply_tuning(v["uv_mv"], v["vram_mhz"])
+if v.get("clock_cap") is not None:
+    b.set_clock_cap(v["clock_cap"])
+time.sleep(15)
+os.remove(canary)
+''')
+        os.chmod(apply_py, 0o755)
         service_content = f"""[Unit]
-Description=AMD RDNA 4 Sweet-Spot GPU Undervolt & VRAM Profile ({gpu_name})
+Description=AMD RDNA 4 Sweet-Spot GPU profile with crash canary + self-healing ({gpu_name})
 After=multi-user.target
 
 [Service]
 Type=oneshot
-{power_line}ExecStart=/usr/bin/python3 "{bridge_script}" --set-uv {uv_mv}
-ExecStart=/usr/bin/python3 "{bridge_script}" --set-vram {vram_mhz} 1
+ExecStart=/usr/bin/python3 "{apply_py}"
 RemainAfterExit=yes
 
 [Install]
@@ -769,6 +912,55 @@ WantedBy=multi-user.target
             self.bridge.reset()
             raise KeyboardInterrupt("Aborted by user")
 
+    def run_check(self, mode="stock", uv=0, vram=None, power=0, minutes=10):
+        """Stability check without tuning (v3.5.8, Kad-ffs' stock/manual validation): 'stock' factory values or 'custom'
+        own values (--uv/--vram/--pl). Nothing is searched; the GPU is reset to factory afterwards (the systemd service
+        re-applies tuned values at the next boot). Returns True / False / None."""
+        if os.geteuid() != 0:
+            print("[ERROR] Please run with sudo.")
+            return None
+        if not smart_engine.tool_path(WORK_DIR):
+            self.log("[ERROR] The test engine rdna4_stress is missing next to the program.")
+            return None
+        label = "factory settings" if mode == "stock" else "your own values"
+        self.log("=" * 72)
+        self.log(f" STABILITY CHECK – {label} ({int(minutes)} min, no tuning)")
+        self.log("=" * 72)
+        self.bridge.reset()
+        tele = self.bridge.get_telemetry()
+        if "error" in tele:
+            self.log(f"[ERROR] {tele['error']}")
+            return None
+        gpu_name = tele.get("gpu_name", "AMD Radeon GPU")
+        if re.search(r"RX\s*[67]\d{3}", str(gpu_name), re.I) and not self.experimental_legacy:
+            self.log(f"[!] {gpu_name}: re-run with --experimental-legacy.")
+            return None
+        lim = tele.get("limits") or {}
+        base = int(lim.get("mclk_cur") or 0) or tele.get("vram_mhz", 2500)
+        if mode == "stock":
+            uv, vram, power = 0, None, 0
+        if vram is not None and int(vram) == base:
+            vram = None
+        eng = smart_engine.SmartEngine(self, WORK_DIR, self.safety_mode, vram_oc=vram is not None, use_clock_cap=False,
+                                       base_vram=base, gpu_name=gpu_name)
+        try:
+            res = eng.validate(int(uv or 0), vram, int(power or 0), None, minutes, label)
+        finally:
+            self.bridge.reset()
+        ok = res.get("ok")
+        self.log("=" * 72)
+        if ok:
+            self.log(f" RESULT: STABLE – {label}: no wrong result in {int(minutes)} min ({res.get('rounds')} rounds).")
+        elif ok is False:
+            self.log(f" RESULT: NOT STABLE – {label}: {res.get('why')}.")
+            if mode == "stock":
+                self.log("   Errors already at FACTORY settings – not caused by tuning (other OC tool, driver, hardware).")
+        else:
+            self.log(f" RESULT: check not finished ({res.get('why')}).")
+        self.log("   GPU reset to factory values; tuned values come back at the next boot (systemd service).")
+        self.log("=" * 72)
+        return ok
+
     def run(self):
         if os.geteuid() != 0:
             print("[ERROR] Please run with sudo: sudo python3 autotuner_linux.py [--preset rock_solid|balanced|aggressive]")
@@ -781,12 +973,18 @@ WantedBy=multi-user.target
         uv_floor = self.profile_cfg["max_uv_floor_mv"]
 
         self.log("=" * 72)
-        self.log(" AMD RDNA 4 SWEET-SPOT STUDIO v3.4 (LINUX 1mV/5MHz FUNNEL + HOT-VRAM GUARD)")
+        smart_planned = bool(self.smart_mode and smart_engine.tool_path(WORK_DIR))
+        self.log(" AMD RDNA 4 SWEET-SPOT TUNER (LINUX) " + ("(SMART SEARCH: ERROR-COUNTING rdna4_stress ENGINE)" if smart_planned else "(CLASSIC 1mV/5MHz FUNNEL)"))
         self.log(f" Hardware Mode : {'Experimental RDNA 2/3 (sysfs OD)' if self.experimental_legacy else 'RDNA 4 (RX 9000)'}")
         self.log(f" Safety Preset : {self.profile_cfg['label']}")
-        self.log(f" Funnel Steps  : UV (15 -> 5 -> 2 -> 1 mV) | VRAM (25 -> 10 -> 5 MHz)")
+        self.log(" Search        : UV 20 mV staircase -> 2 mV bisection | VRAM 25 -> 5 MHz | power limit by goal" if smart_planned
+                 else " Funnel Steps  : UV (15 -> 5 -> 2 -> 1 mV) | VRAM (25 -> 10 -> 5 MHz)")
         self.log("=" * 72)
 
+        try:
+            preflight.cli_prompt(self.assume_yes)
+        except Exception as e:
+            self.log(f"[Pre-flight] skipped: {e}")
         res = self.bridge.reset()
         if "error" in res:
             self.log(f"[ERROR] {res['error']}")
@@ -803,9 +1001,19 @@ WantedBy=multi-user.target
 
         gpu_name = tele.get("gpu_name", "AMD Radeon RDNA 4 GPU")
         self.state["gpu_name"] = gpu_name
-        base_vram = tele.get("vram_mhz", 2500)
-        if base_vram < 1000:
+        # RDNA 2/3 only with --experimental-legacy (same gate as the Windows app's "Experimental: RX 6000 / 7000")
+        if re.search(r"RX\s*[67]\d{3}", str(gpu_name), re.I) and not self.experimental_legacy:
+            self.log(f"[!] {gpu_name} is an RX 6000/7000 card (RDNA 2/3). Re-run with --experimental-legacy to tune it (experimental).")
+            return False
+        lim = tele.get("limits") or {}
+        self.drv_limits = lim
+        # stock memory clock from pp_od_clk_voltage (idle hwmon reads ~100 MHz); the old 2500 fallback was a
+        # Windows "effective" number and wrong on Linux (real clock, e.g. 1000 on RX 6800 XT, 1249 on RX 7900 XTX)
+        base_vram = int(lim.get("mclk_cur") or 0) or tele.get("vram_mhz", 2500)
+        if base_vram < 300:
             base_vram = 2500
+        self.log(f"Detected GPU: {gpu_name} | stock memory clock {base_vram} MHz (driver range {lim.get('vram_min')}..{lim.get('vram_max')}) | "
+                 f"voltage offset range {lim.get('vo_min')}..{lim.get('vo_max')} mV")
 
         self.state["base_vram_mhz"] = base_vram
         self.state["current_vram_mhz"] = base_vram
@@ -823,6 +1031,44 @@ WantedBy=multi-user.target
 
         prev_sustained_clk = base_clk
         prev_gflops = base_gflops
+
+        # SMART ENGINE (rdna4_stress) – identical to the Windows tuner; classic funnel below is the fallback.
+        smart_used = False
+        if self.smart_mode and smart_engine.tool_path(WORK_DIR):
+            eng = smart_engine.SmartEngine(
+                self, WORK_DIR, self.safety_mode, vram_oc=True, use_clock_cap=self.use_clock_cap, base_vram=base_vram,
+                vram_max_offset=self.vram_search_offset(base_vram), uv_floor=uv_floor,
+                gpu_name=gpu_name, power_mode=self.power_mode, goal_cfg=self.goal_cfg, manual_power=self.power_limit)
+            eng.boost_limit_stock = bool(getattr(self, 'boost_limit_stock', False))
+            eng.vram_only_min = int(getattr(self, 'vram_only_min', 0) or 0)
+            resd = eng.search()
+            if self.stop_event.is_set():
+                self.bridge.reset()
+                self.log("[STOP] Tuning aborted by user - GPU reset to factory defaults.")
+                return False
+            reason = (eng.result or {}).get("reason")
+            if resd:
+                smart_used = True
+                self.clock_cap, self.cap_mhz = resd.get("cap"), int(resd.get("cap_mhz") or 0)
+                self.pl_result = eng.pl_result
+                self.state["ai_verified"] = bool(eng.cfg.get("ai_s"))
+                self.state["best_stable_uv_mv"] = resd["uv"]
+                self.state["best_stable_vram_mhz"] = resd["vram"]
+                self.state["phase"] = "completed"
+            elif reason in ("not_stable", "factory_unstable"):
+                self.bridge.reset()
+                self.state["phase"] = "failed"
+                self.save_state()
+                self.log(" RESULT: " + ("wrong results already at FACTORY settings – nothing was tuned." if reason == "factory_unstable"
+                                       else "NOT STABLE – no undervolt survived the hardening.")
+                         + " Factory values are active; nothing is persisted.")
+                return False
+            else:
+                self.log("Classic search is used instead (stress tool unavailable).")
+                self.bridge.reset()
+                self._apply_power_limit()
+        elif self.smart_mode:
+            self.log("[!] rdna4_stress not found – using the classic search (build it with ./build_linux.sh).")
         fine_uv_steps = [2, 1]
         fine_uv_idx = -1
 
@@ -870,12 +1116,13 @@ WantedBy=multi-user.target
             prev_gflops = max(prev_gflops, step_gflops)
             self.state["best_stable_uv_mv"] = next_uv
 
-        time.sleep(1.5)
-        ok_ft, _, _, ft_bw = self.run_egl_validation_pass(4, mode="vram_ecc")
-        if ok_ft and ft_bw > 0:
-            self.state["peak_bw_gbps"] = min(ft_bw, round(base_bw_gbps + 1.5, 2))
+        if not smart_used:
+            time.sleep(1.5)
+            ok_ft, _, _, ft_bw = self.run_egl_validation_pass(4, mode="vram_ecc")
+            if ok_ft and ft_bw > 0:
+                self.state["peak_bw_gbps"] = min(ft_bw, round(base_bw_gbps + 1.5, 2))
 
-        max_vram = self.state["base_vram_mhz"] + VRAM_MAX_OFFSET_MHZ
+        max_vram = self.state["base_vram_mhz"] + self.vram_search_offset(self.state["base_vram_mhz"])   # never above the driver maximum
         fine_vram_steps = [10, 5]
         fine_vram_idx = -1
         consecutive_stalls = 0
@@ -948,12 +1195,21 @@ WantedBy=multi-user.target
 
         final_uv = self.state["best_stable_uv_mv"]
         final_vram = self.state["best_stable_vram_mhz"]
-        self.log("Phase 3a: AI hardening - candidate values must survive a long real AI workload...")
-        final_uv, final_vram = self.ai_hardening(final_uv, final_vram)
+        if not smart_used:
+            self.log("Phase 3a: AI hardening - candidate values must survive a long real AI workload...")
+            final_uv, final_vram = self.ai_hardening(final_uv, final_vram)
+        if not smart_used and self.state.get("hardening_failed"):
+            self.bridge.reset()
+            self.state["phase"] = "failed"
+            self.save_state()
+            self.log(" RESULT: NOT STABLE – no undervolt survived the AI hardening. Factory values are active; nothing is persisted.")
+            return False
         self.state["phase"] = "completed"
         self.state["best_stable_uv_mv"] = final_uv
         self.state["best_stable_vram_mhz"] = final_vram
         self.bridge.apply_tuning(final_uv, final_vram)
+        if self.clock_cap is not None:
+            self.bridge.set_clock_cap(self.clock_cap)
         self.save_state()
 
         self.log("Phase 3b: Measuring final Hot-GPU 1:1 Compute & Differential GDDR6 ECC Verification...")
@@ -963,7 +1219,8 @@ WantedBy=multi-user.target
         expected_bw = self.state["peak_bw_gbps"] - ((vram_guard / 25.0) * 5.8)
         hot_backoff_tries = 0
         while (
-            hot_backoff_tries < 3
+            not smart_used
+            and hot_backoff_tries < 3
             and final_vram > self.state["base_vram_mhz"] + 150
             and (self.last_vram_jitter > max_warm_spread or final_bw < expected_bw - 4.5)
         ):
@@ -996,19 +1253,56 @@ WantedBy=multi-user.target
         self.install_systemd_persistence(final_uv, final_vram, summary)
         self.log("=" * 72)
         self.log(f" SUCCESS! Applied {final_uv} mV | {final_vram} MHz | {summary}")
-        self.log(f" AI verified: {'YES - survived the full AI soak' if self.state.get('ai_verified') else 'no ROCm PyTorch found - verified with the built-in soak instead'}")
+        if self.clock_cap is not None:
+            self.log(f" Boost clock : {self.cap_mhz:+d} MHz cap (light-load spike protection)")
+        if self.pl_result:
+            r = self.pl_result
+            self.log(f" Power limit : {r['pct']:+d} % (auto, {self.goal_mode}) - {r['pwr0']} W -> {r['pwr']} W, speed {r['loss']:+.1f} %")
+        if smart_used:
+            self.log(" Verified by : rdna4_stress – zero wrong results (compute, FP16 matrix, ray tracing, VRAM patterns, transients)")
+        self.log(f" AI verified: {'YES - survived the AI soak' if self.state.get('ai_verified') else 'no (optional ROCm/PyTorch AI soak not used)'}")
         self.log("=" * 72)
         return True
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="AMD RDNA 4 Autonomous Sweet-Spot Studio (Linux)")
-    parser.add_argument("--preset", choices=["rock_solid", "balanced", "aggressive"], default="rock_solid", help="Stability preset")
-    parser.add_argument("--power-limit", type=int, default=0, help="Power limit in percent relative to default, e.g. -5 (applied before tuning)")
+    parser.add_argument("--preset", choices=["stable", "standard", "aggressive", "rock_solid", "balanced"], default="stable",
+                        help="Stability preset: stable (zero errors, largest reserve) | standard | aggressive")
+    parser.add_argument("--goal", choices=["performance", "balanced", "efficiency"], default="balanced", help="Goal for the automatic power limit")
+    parser.add_argument("--power", choices=["auto", "off", "manual"], default=None, help="Power limit mode (default: auto, or manual if --power-limit is given)")
+    parser.add_argument("--power-limit", type=int, default=0, help="Manual power limit in percent relative to default, e.g. -5")
+    parser.add_argument("--clock-cap", action="store_true", help="Niche option: trim the highest boost clock (Stable -100 / Standard -50 MHz) – only if games crash in menus/cutscenes")
+    parser.add_argument("--no-clock-cap", action="store_true", help=argparse.SUPPRESS)   # old flag, now the default
+    parser.add_argument("--classic", action="store_true", help="Use the classic EGL funnel instead of the rdna4_stress engine")
+    parser.add_argument("--yes", action="store_true", help="Close interfering programs without asking")
     parser.add_argument("--log-fan", action="store_true", help="Append fan speed to result lines and write telemetry_log_linux.csv")
     parser.add_argument("--experimental-legacy", action="store_true", help="Allow experimental RDNA 2/3 (RX 6000/7000) OverDrive tuning via sysfs")
     parser.add_argument("--ai-python", default=None, help="Python interpreter with ROCm PyTorch for the AI soak (e.g. ~/ComfyUI/venv/bin/python)")
     parser.add_argument("--no-persist", action="store_true", help="Do not install the systemd service")
+    parser.add_argument("--no-boost-above-stock", action="store_true", help="Tuned card never boosts above its stock clock")
+    parser.add_argument("--vram-only", type=int, metavar="MIN", default=0, help="Tune and test ONLY the VRAM (core/power stay at factory), then MIN minutes VRAM test")
+    parser.add_argument("--vram-test", type=int, metavar="MIN", default=0, help="Only test the VRAM at the current settings for MIN minutes (no tuning)")
+    parser.add_argument("--check", choices=["stock", "custom"], default=None,
+                        help="Stability check without tuning: 'stock' = factory settings, 'custom' = own values (--uv/--vram/--pl)")
+    parser.add_argument("--uv", type=int, default=0, help="Voltage offset in mV for --check custom, e.g. -60")
+    parser.add_argument("--vram", type=int, default=None, help="Memory clock in MHz for --check custom (empty = factory)")
+    parser.add_argument("--pl", type=int, default=0, help="Power limit in percent for --check custom")
+    parser.add_argument("--minutes", type=int, default=10, help="Duration of --check in minutes (default 10)")
     args = parser.parse_args()
-    RDNA4LinuxAutoTuner(safety_mode=args.preset, power_limit=args.power_limit, log_fan=args.log_fan,
-                        ai_python=args.ai_python, persist=not args.no_persist, experimental_legacy=args.experimental_legacy).run()
+    if args.check:
+        preset = {"stable": "rock_solid", "standard": "balanced"}.get(args.preset, args.preset)
+        t = RDNA4LinuxAutoTuner(safety_mode=preset, persist=False, experimental_legacy=args.experimental_legacy,
+                                ai_python=args.ai_python, assume_yes=args.yes)
+        r = t.run_check(args.check, args.uv, args.vram, args.pl, args.minutes)
+        sys.exit(0 if r else (2 if r is False else 1))
+    if args.vram_test:
+        t = RDNA4LinuxAutoTuner(persist=False)
+        sys.exit(0 if smart_engine.manual_vram_test(WORK_DIR, args.vram_test, t.log, t.smart_driver_reset_since) else 2)
+    preset = {"stable": "rock_solid", "standard": "balanced"}.get(args.preset, args.preset)
+    goal = {"performance": "gamer"}.get(args.goal, args.goal)
+    power_mode = args.power or ("manual" if args.power_limit else "auto")
+    RDNA4LinuxAutoTuner(safety_mode=preset, power_limit=args.power_limit, log_fan=args.log_fan,
+                        ai_python=args.ai_python, persist=not args.no_persist, experimental_legacy=args.experimental_legacy,
+                        power_mode=power_mode, goal_mode=goal, use_clock_cap=args.clock_cap and not args.no_clock_cap,
+                        smart_mode=not args.classic, assume_yes=args.yes, boost_limit_stock=args.no_boost_above_stock, vram_only_min=args.vram_only).run()

@@ -1,0 +1,60 @@
+#version 460
+// RDNA4 Sweet-Spot Tuner – ALU / LDS stress with mirror verification (MIT).
+// mode 0: every invocation computes K(group, lane) and stores it.
+// mode 1: workgroup g recomputes the block of workgroup (g*perm+offset)%groups and compares bit-exactly.
+// A different CU/SIMD usually recomputes the block, so a marginal voltage shows up as a mismatch long before a crash.
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) buffer Out { uvec2 res[]; };
+layout(std430, binding = 1) buffer Err { uint errors; uint first; uint checks; uint spare; };
+layout(push_constant) uniform PC { uint seed; uint iters; uint mode; uint groups; uint perm; uint offset; uint p6; uint p7; } pc;
+shared uint lds[256];
+
+uint rotl(uint v, uint r) { return (v << r) | (v >> (32u - r)); }
+
+uvec2 kernel(uint g, uint lid) {
+    uint id = g * 256u + lid;
+    uint x = id * 0x9E3779B9u ^ pc.seed;
+    uint y = x ^ 0x85EBCA6Bu;
+    uint z = x * 0xC2B2AE35u + 1u;
+    uint w = ~x;
+    precise float f0 = float(x & 0xFFFFu) * (1.0 / 65536.0) + 1.0;
+    precise float f1 = float(y & 0xFFFFu) * (1.0 / 65536.0) + 1.0;
+    precise float f2 = float(z & 0xFFFFu) * (1.0 / 65536.0) + 1.0;
+    precise float f3 = float(w & 0xFFFFu) * (1.0 / 65536.0) + 1.0;
+    uint h = x;
+    for (uint i = 0u; i < pc.iters; ++i) {
+        x = x * 1664525u + 1013904223u;
+        y ^= y << 13; y ^= y >> 17; y ^= y << 5;
+        z = z * 0x2C9277B5u + 0xAC564B05u;
+        w = (w ^ (w >> 7)) * 0x9E3779B1u;
+        f0 = fract(fma(f0, 1.6180339, f1)) + 1.0;
+        f1 = fract(fma(f1, 1.4142135, f2)) + 1.0;
+        f2 = fract(fma(f2, 1.7320508, f3)) + 1.0;
+        f3 = fract(fma(f3, 1.2599210, f0)) + 1.0;
+        h = (h ^ (floatBitsToUint(f0) + x + rotl(y, 7u))) * 0x01000193u ^ (z + w);
+        if ((i & 31u) == 31u) {               // LDS round trip: uniform control flow, deterministic per block
+            lds[lid] = h;
+            barrier();
+            h ^= lds[(lid * 37u + 11u) & 255u];
+            barrier();
+        }
+    }
+    return uvec2(h ^ floatBitsToUint(f2), x ^ y ^ floatBitsToUint(f3) ^ floatBitsToUint(f1));
+}
+
+void main() {
+    uint g = gl_WorkGroupID.x;
+    uint lid = gl_LocalInvocationID.x;
+    if (pc.mode == 0u) {
+        res[g * 256u + lid] = kernel(g, lid);
+    } else {
+        uint g2 = (g * pc.perm + pc.offset) % pc.groups;
+        uvec2 r = kernel(g2, lid);
+        uint idx = g2 * 256u + lid;
+        if (any(notEqual(res[idx], r))) {
+            uint e = atomicAdd(errors, 1u);
+            if (e == 0u) first = idx;
+        }
+        if (lid == 0u) atomicAdd(checks, 1u);
+    }
+}

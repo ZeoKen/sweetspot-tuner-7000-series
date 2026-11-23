@@ -1,0 +1,51 @@
+#version 460
+// RDNA4 Sweet-Spot Tuner – transcendental-unit stress (exp, log, rcp, rsqrt, sqrt, sin, cos, tanh) with mirror
+// verification (MIT). Same buffers / push constants / modes as alu.comp.
+// Why: diagnosis 2026-11-22 on an RX 9070 XT at -113 mV – a plain FP16 4096x4096 matmul never failed (6730 runs),
+// but tanh(S @ S) and tanh-chains failed in 1-2 % of runs with real, random wrong values (up to 1.13 off). The
+// matrix cores were fine; the transcendental path (v_exp/v_log/v_rcp/v_rsq/v_sin on RDNA 3/4's TRANS unit) was not.
+// alu.comp is FMA/integer only and never touched that unit.
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) buffer Out { uvec2 res[]; };
+layout(std430, binding = 1) buffer Err { uint errors; uint first; uint checks; uint spare; };
+layout(push_constant) uniform PC { uint seed; uint iters; uint mode; uint groups; uint perm; uint offset; uint p6; uint p7; } pc;
+
+uvec2 kernel(uint g, uint lid) {
+    uint id = g * 256u + lid;
+    uint x = id * 0x9E3779B9u ^ pc.seed;
+    precise float a = float(x & 0xFFFFu) * (1.0 / 65536.0) + 0.25;
+    precise float b = float((x >> 16) & 0xFFFFu) * (1.0 / 65536.0) + 0.5;
+    precise float c = float(x & 0xFFu) * (1.0 / 256.0) + 1.0;
+    uint h = x;
+    for (uint i = 0u; i < pc.iters; ++i) {
+        precise float e = exp2(a - 0.75);                 // v_exp_f32
+        precise float l = log2(b + 1.5);                  // v_log_f32
+        precise float r = inversesqrt(c + 0.5);           // v_rsq_f32
+        precise float q = 1.0 / (e + l);                  // v_rcp_f32
+        precise float s = sin(a * 3.1) + cos(b * 2.3);    // v_sin_f32 / v_cos_f32
+        precise float t = tanh(s * 0.9 - r);              // exp + rcp, like PyTorch's tanh
+        precise float w = sqrt(l + 2.0);                  // v_sqrt_f32
+        a = fract(e * 1.37 + t * 0.25 + q) + 0.25;
+        b = fract(l * 1.11 + w * 0.5 + s * 0.125) + 0.5;
+        c = fract(r * 2.71 + t) + 1.0;
+        h = (h ^ floatBitsToUint(t) ^ (floatBitsToUint(q) >> 3)) * 0x01000193u + floatBitsToUint(w);
+    }
+    return uvec2(h ^ floatBitsToUint(a), floatBitsToUint(b) ^ floatBitsToUint(c));
+}
+
+void main() {
+    uint g = gl_WorkGroupID.x;
+    uint lid = gl_LocalInvocationID.x;
+    if (pc.mode == 0u) {
+        res[g * 256u + lid] = kernel(g, lid);
+    } else {
+        uint g2 = (g * pc.perm + pc.offset) % pc.groups;
+        uvec2 r = kernel(g2, lid);
+        uint idx = g2 * 256u + lid;
+        if (any(notEqual(res[idx], r))) {
+            uint e = atomicAdd(errors, 1u);
+            if (e == 0u) first = idx;
+        }
+        if (lid == 0u) atomicAdd(checks, 1u);
+    }
+}
