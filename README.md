@@ -60,6 +60,7 @@ Every phase is tested **hot** – before *and during* the tests: before the volt
 * **Crash canary:** a crash within 15 s after applying → the next start uses factory values.
 * **Self-healing:** if Windows (event 4101) or Linux (amdgpu reset in the kernel log) reports a driver reset, the next start applies safer values (+10 mV, −15 MHz VRAM) and tells you. Logged in `watchdog.log`.
 * **Reset to factory** removes everything with one click.
+* **Your last result** is shown again when you reopen the app (until you press "Undo – back to factory"). The before/after numbers are measured back to back at the same temperature.
 * A **card profile** remembers your GPU's edge, so the next run (e.g. after a driver update) starts closer and finishes faster.
 
 ---

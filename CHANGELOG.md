@@ -13,6 +13,8 @@
 
 **Honest before/after numbers: factory and tuned are measured back to back at the same temperature.** The factory value was measured at the start on a cool card (48–55 °C), the tuned value at the end on a hot one – a hot chip draws more power, so the result could show "265 → 270 W" right after the power-limit step had measured 296 → 269 W. Now the final step measures factory and tuned directly after each other at the same temperature (about 20 s longer). Windows and Linux.
 
+**The app shows your last result again after a restart** (the result card disappeared when the window was closed). "Undo – back to factory" removes it. The result is stored in `tuner_state.json`.
+
 **Power-limit steps are measured twice and averaged** – the 6 s cross-load reading scatters by about ±15 W (owner log 14:24: −5 % read 297 W, −10 % 265 W, −1 % 278 W, −2 % 287 W), so a single reading could pick a meaningless limit.
 
 Owner's Standard / Balanced run with v3.5.11 incl. the same-temperature comparison (14:09): −53 mV, 2713 MHz Fast Timing, power limit −1 %. The final soak raised the core −68 → −63 → −58 → −53 mV (gfx errors under the combined memory + graphics load at 2713 MHz), then AI soak, suite and cold boost were clean. Same temperature: factory 8330 GFLOPS at 267 W → tuned 8401 GFLOPS at 250 W (−17 W, +0.9 % compute, +7.7 % efficiency), memory bandwidth 602 → 647 GB/s (+7.4 %).

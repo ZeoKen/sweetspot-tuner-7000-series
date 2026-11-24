@@ -2407,6 +2407,10 @@ Remove-Item $canary -Force -ErrorAction SilentlyContinue
                 self.result_plain = {"uv": final_uv, "vram": final_vram if self.vram_oc else None, "pwr0": base_pwr, "pwr1": final_pwr,
                                      "clk0": base_clk, "clk1": final_clk, "eff_gain": eff_gain_pct,
                                      "ai": bool(self.state.get("ai_verified")), "autostart": bool(getattr(self, "autostart", False))}
+                # v3.5.11: keep the result card for the next app start ("your last result")
+                self.state["result_plain"] = {**self.result_plain, "date": datetime.now().strftime("%Y-%m-%d %H:%M"),
+                                              "preset": self.safety_mode}
+                self.save_state()
                 self._progress_val = 1.0
                 if self.stop_event.is_set():
                     self.call_bridge(["--reset"], quiet=True)

@@ -280,6 +280,24 @@ class SweetSpotApp:
         self.root.deiconify()
         light_titlebar(self.root)
         self.refresh_status()
+        self.show_last_result()
+
+    def _state_path(self):
+        return os.path.join(WORK_DIR, "tuner_state.json")
+
+    def show_last_result(self):
+        """v3.5.11: after a restart of the app the result card of the last finished run is shown again (it was gone as
+        soon as the window was closed). Only while that result is active – "Undo" removes it."""
+        try:
+            with open(self._state_path(), encoding="utf-8") as f:
+                st = json.load(f)
+        except Exception:
+            return
+        r = st.get("result_plain")
+        if st.get("phase") != "completed" or not isinstance(r, dict) or r.get("check"):
+            return
+        self.show_result(r, st, last=True)
+        self.set_phase("completed")
 
     # ------------------------------------------------------------------ building blocks
     def card(self, parent, title=None, hint=None, **pack):
@@ -1213,8 +1231,11 @@ class SweetSpotApp:
         self.root.wait_window(win)
         return result["go"]
 
-    def show_result(self):
-        r = getattr(self.tuner, "result_plain", None) or {}
+    def show_result(self, r=None, st=None, last=False):
+        if r is None:
+            r = getattr(self.tuner, "result_plain", None) or {}
+        if st is None:
+            st = getattr(self.tuner, "state", {}) or {}
         p0, p1 = r.get("pwr0") or 0, r.get("pwr1") or 0
         saved = int(round(p0 - p1)) if p0 and p1 else 0
         if saved > 2:
@@ -1224,19 +1245,22 @@ class SweetSpotApp:
         else:
             title = "Done – your card is tuned"
             sub = "The tested settings are active."
+        if last:
+            title = title.replace("Done – ", "Your result – ")
+            sub = f"Last run {r.get('date', '')}. " + sub
         self.set_headline(title, sub)
         lines = [f"Voltage: {r.get('uv', '?')} mV below factory"]
-        base_v = int((getattr(self.tuner, "state", {}) or {}).get("base_vram_mhz") or 0)
+        base_v = int(st.get("base_vram_mhz") or 0)
         if r.get("vram") and int(r["vram"]) != base_v:
             lines.append(f"Graphics memory: {r['vram']} MHz (factory {base_v} MHz)")
         elif r.get("vram"):
             lines.append("Graphics memory: factory clock (a higher clock was not error-free when hot)")
-        if (getattr(self.tuner, "state", {}) or {}).get("fast_timing_disabled"):
+        if st.get("fast_timing_disabled"):
             lines.append("Fast memory timing was switched off – it was not stable when the memory got hot.")
         if r.get("eff_gain"):
             lines.append(f"Work per watt: {r['eff_gain']:+.1f} %")
         lines.append("Tested error-free in game-like, AI-like and memory tests" + (" plus a real AI test." if r.get("ai") else "."))
-        lines.append("Applied automatically at every Windows start." if self.t_auto.get() else
+        lines.append("Applied automatically at every Windows start." if (r.get("autostart", True) if last else self.t_auto.get()) else
                      "Not applied after a restart (\"Apply when Windows starts\" is off).")
         lines.append("If anything ever crashes: press \"Undo\" or simply run the tuner again.")
         self.info_title.config(text="Your result")
@@ -1308,6 +1332,17 @@ class SweetSpotApp:
             for task in ("RDNA4_SweetSpot_AutoApply", "RX9070XT_SweetSpot_AutoApply"):
                 subprocess.run(f'schtasks /Delete /TN "{task}" /F', shell=True, capture_output=True, creationflags=CREATE_NO_WINDOW)
             self.set_phase(None)
+            try:                                   # v3.5.11: the stored result card is no longer active
+                with open(self._state_path(), encoding="utf-8") as f:
+                    st = json.load(f)
+                st.pop("result_plain", None)
+                st["phase"] = "reset"
+                with open(self._state_path(), "w", encoding="utf-8") as f:
+                    json.dump(st, f, indent=2)
+            except Exception:
+                pass
+            if hasattr(self, "info_card"):
+                self.info_card.pack_forget()
             self.write_log("[OK] GPU reset to factory values. Logon tasks removed.")
             self.set_headline("Back to factory settings", "Your card runs exactly as it came from the factory. Nothing is applied at Windows start.")
         except Exception as e:
