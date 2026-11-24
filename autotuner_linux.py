@@ -462,8 +462,11 @@ class RDNA4LinuxAutoTuner:
                 ["dmesg", "--since", "20 seconds ago"],
                 capture_output=True, text=True, timeout=5
             )
-            keywords = ["GPU reset", "amdgpu: Job timed out", "ring gfx", "page fault", "Hardware error"]
-            return any(k.lower() in res.stdout.lower() for k in keywords)
+            keywords = ["gpu reset", "job timed out", "ring gfx", "page fault", "hardware error"]
+            # v3.5.9: corrected machine-check / PCIe AER messages ("[Hardware Error]: Corrected error ...") are harmless
+            # and must not fail a test (same fix as the Windows WHEA filter).
+            lines = [l.lower() for l in res.stdout.splitlines()]
+            return any(any(k in l for k in keywords) and "corrected" not in l for l in lines)
         except Exception:
             return False
 

@@ -37,7 +37,7 @@ def find_gpu_heavy_processes():
     return found
 
 
-def run_vram_preflight(log_fn=None, warn_mb=1500):
+def run_vram_preflight(log_fn=None, warn_mb=2500):
     """Fuehrt vor Phase 0 eine VRAM-Pruefung durch und gibt freien Speicher-Status zurueck."""
     gc.collect()
     used_mb = get_vram_usage_mb()
@@ -46,7 +46,9 @@ def run_vram_preflight(log_fn=None, warn_mb=1500):
         if used_mb >= 0:
             log_fn(f"[Pre-Flight] Dedicated VRAM currently in use: {used_mb} MB")
             if used_mb > warn_mb:
-                log_fn(f"[!] High VRAM usage detected ({used_mb} MB > {warn_mb} MB). Close browsers/AI tools for cleanest results.")
+                log_fn(f"[!] High VRAM usage ({used_mb} MB > {warn_mb} MB). Close browsers/AI tools for the cleanest results.")
+            else:   # v3.5.9: 1.5-2 GB is normal for Windows desktop + high-res/high-refresh monitors (Reddit) - no warning
+                log_fn("    (normal for the Windows desktop - no need to close anything)")
         if heavy:
             log_fn(f"[!] Background GPU/AI processes detected: {', '.join(heavy)}")
     return {"used_mb": used_mb, "heavy_procs": heavy}

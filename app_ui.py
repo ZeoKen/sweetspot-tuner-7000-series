@@ -18,7 +18,7 @@ import smart_engine
 CREATE_NO_WINDOW = 0x08000000
 
 APP_NAME = "RDNA 4 Sweet-Spot Tuner"
-APP_VERSION = "v3.5.8"
+APP_VERSION = "v3.5.9"
 APP_AUTHOR = "Patrik Mozejko (SpawnItems)"
 APP_COPYRIGHT = "© 2026 Patrik Mozejko · MIT License"
 GITLAB_REPO_URL = "https://gitlab.com/spawnitems-group/sweetspot-tuner"
@@ -985,8 +985,8 @@ class SweetSpotApp:
     def _fmt_eta(self, sec):
         if sec is None:
             return ""
-        if sec <= 0:
-            return "wrapping up…"
+        if sec <= 0:   # v3.5.9: was "wrapping up…" – misleading when retries take longer (Reddit: "stuck at 99 %")
+            return "still testing – extra checks take longer"
         mins, rem = divmod(int(sec), 60)
         return f"~{mins}m {rem:02d}s" if mins else f"~{rem}s"
 

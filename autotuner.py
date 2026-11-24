@@ -516,16 +516,55 @@ class RDNA4AutoTuner:
         self.state["history"].append(line)
         self.save_state()
 
-    def check_windows_tdr_or_whea_errors(self, since_seconds=20):
+    # Only events that really mean "the GPU driver crashed / the hardware failed" count:
+    #   - Display 4101 ("display driver amdkmdag stopped responding and has recovered" = TDR)
+    #   - errors (level 1-2) of the AMD kernel driver (amdkmdag / amduw)
+    #   - FATAL WHEA errors (level 1-2)
+    # v3.5.9 (Reddit, kaiserdx 2026-11-24): the old filter matched every event of the providers "Display" and "WHEA",
+    # incl. CORRECTED hardware errors (WHEA 17/19/47, level 3 = warning – e.g. PCIe link corrections, common on some
+    # boards/risers, harmless) and display hot-plug messages (monitors switched off). On such a PC EVERY test "failed"
+    # even at 0 mV / factory memory clock, the stress tool was declared unusable, and the result was "NOT STABLE".
+    _TDR_FILTER = ("($_.Id -eq 4101 -and $_.ProviderName -eq 'Display') -or "
+                   "($_.ProviderName -match 'amdkmdag|amduw' -and $_.Level -in 1,2) -or "
+                   "($_.ProviderName -match 'WHEA' -and $_.Level -in 1,2)")
+
+    def _win_events(self, since_seconds, where):
         ps_cmd = (
-            f"Get-WinEvent -FilterHashtable @{{LogName='System'; StartTime=(Get-Date).AddSeconds(-{since_seconds})}} "
-            f"-ErrorAction SilentlyContinue | Where-Object {{ $_.Id -eq 4101 -or $_.ProviderName -match 'amduw|Display|WHEA' }} | Measure-Object | Select-Object -ExpandProperty Count"
+            f"$e = @(Get-WinEvent -FilterHashtable @{{LogName='System'; StartTime=(Get-Date).AddSeconds(-{int(since_seconds)})}} "
+            f"-ErrorAction SilentlyContinue | Where-Object {{ {where} }}); $e.Count; "
+            "$e | Select-Object -First 3 | ForEach-Object { $_.ProviderName + ' ' + $_.Id + ' (level ' + $_.Level + ')' }"
         )
+        res = subprocess.run(["powershell", "-NoProfile", "-Command", ps_cmd], capture_output=True, text=True, timeout=12,
+                             creationflags=CREATE_NO_WINDOW)
+        lines = [l.strip() for l in (res.stdout or "").splitlines() if l.strip()]
+        return (int(lines[0]) if lines and lines[0].isdigit() else 0), lines[1:]
+
+    def check_windows_tdr_or_whea_errors(self, since_seconds=20):
         try:
-            res = subprocess.run(["powershell", "-NoProfile", "-Command", ps_cmd], capture_output=True, text=True, timeout=10, creationflags=CREATE_NO_WINDOW)
-            return int(res.stdout.strip() or "0") > 0
+            n, what = self._win_events(since_seconds, self._TDR_FILTER)
         except Exception:
             return False
+        if n > 0:
+            key = "; ".join(what)
+            if key and key != getattr(self, "_last_tdr_seen", ""):
+                self._last_tdr_seen = key
+                self.log(f" [i] Windows event log: {key} -> counted as driver reset / hardware error.")
+        return n > 0
+
+    def preflight_event_log(self):
+        """Before tuning: real driver resets in the last 30 min (card already unstable?) and harmless noise that is ignored."""
+        try:
+            n, what = self._win_events(1800, self._TDR_FILTER)
+            noise, nw = self._win_events(1800, "($_.ProviderName -match 'Display|WHEA|amdkmdag|amduw') -and -not ("
+                                         + self._TDR_FILTER + ")")
+        except Exception:
+            return
+        if n:
+            self.log(f"[!] Windows logged {n} real driver reset(s) / hardware error(s) in the last 30 min BEFORE tuning "
+                     f"({'; '.join(what)}). If they happened at factory settings, run More options -> Stability check -> Factory.")
+        if noise:
+            self.log(f"[i] {noise} harmless Windows events in the last 30 min (corrected hardware errors / display messages, "
+                     f"e.g. {'; '.join(nw[:2])}) – ignored, they are not driver resets.")
 
     def call_bridge(self, args, quiet=False):
         res = self._call_bridge(args, quiet)
@@ -1496,7 +1535,7 @@ $healed = $false
 try {
     $since = [datetime]::Parse($v.last_apply)
     $ev = @(Get-WinEvent -FilterHashtable @{LogName='System'; StartTime=$since} -ErrorAction SilentlyContinue |
-            Where-Object { $_.Id -eq 4101 -or $_.ProviderName -match 'amdkmdag|amduw' })
+            Where-Object { ($_.Id -eq 4101 -and $_.ProviderName -eq 'Display') -or ($_.ProviderName -match 'amdkmdag|amduw' -and $_.Level -in 1,2) })
     if ($ev.Count -gt 0 -and ($v.uv_mv -lt 0 -or ($v.vram_oc -and $v.vram_mhz -gt $v.base_vram_mhz))) {
         $old = "$($v.uv_mv) mV / $($v.vram_mhz) MHz"
         $v.uv_mv = [math]::Min(0, $v.uv_mv + $v.heal_mv)
@@ -1840,6 +1879,7 @@ Remove-Item $canary -Force -ErrorAction SilentlyContinue
             self.log("Removed previous auto-apply logon tasks (a crash-reboot during tuning now always boots with factory values).")
             self.log("Phase 0: Detecting RDNA 4 hardware & measuring stock compute + VRAM bandwidth...")
             run_vram_preflight(log_fn=self.log)
+            self.preflight_event_log()
             if self.keep_fan:
                 fan = self.call_bridge(["--get-fan"], quiet=True)
                 if "error" not in fan and fan.get("curve"):

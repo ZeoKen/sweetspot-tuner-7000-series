@@ -206,7 +206,9 @@ class SmartEngine:
                 rem += self.est.get(s, 0)
             elif s == self.stage:
                 spent = time.time() - self.stage_t0
-                rem += max(self.est.get(s, 0) * 0.1, self.est.get(s, 0) - spent)
+                est = self.est.get(s, 0)
+                # v3.5.9: a stage that overruns its estimate (retries, back-off) keeps a moving rest instead of 0
+                rem += max(est - spent, 0.25 * spent)      # continuous: from 80 % of the estimate on, +25 % of the time spent
                 after = True
         return rem
 
@@ -934,7 +936,10 @@ class SmartEngine:
                 return None
             self.log(f" [!] Round {rnd} failed: {why}")
             c = self.cfg
-            self.est["harden"] += c["confirm_runs"] * (c["confirm_s"] + 5) + c["cold_boost_s"] + 20
+            # v3.5.9: a repeated round also preheats again and runs the AI probe/soak – count it, otherwise the
+            # remaining time hits 0 and the app showed "wrapping up" for 20+ minutes (Reddit, jamexman)
+            self.est["harden"] += (c["confirm_runs"] * (c["confirm_s"] + 5) + c["cold_boost_s"] + 45 + c["preheat_s"] * 0.6
+                                   + ((c["ai_s"] + 60) if c["ai_s"] else 0))
             if mem and self.vram_oc and vram > self.base_vram:
                 vram = max(self.base_vram, vram - 15)
                 self.log(f" -> memory errors: VRAM back to {vram} MHz")
@@ -1166,7 +1171,14 @@ class SmartEngine:
         b2 = self.search_uv(start, refine=True)
         if b2 is None:
             b2 = b
-        if b2 != b:
+        if b2 < b:
+            # v3.5.9 (Reddit, staticm00nlight: -108 mV with -17 % PL crashed the Stellar Blade demo): with a lower power
+            # limit the test load runs at lower clocks, so the edge LOOKS deeper. In a game the card still boosts to full
+            # clock in light scenes at that voltage. The re-check may only move the edge UP (safer), never down.
+            self.log(f"    -> re-check reached {b2} mV with the final memory clock / power limit – keeping the edge found "
+                     f"at full power ({b} mV): a lower power limit must not buy a deeper undervolt (games boost higher).")
+            b2 = b
+        elif b2 != b:
             self.log(f"    -> edge moved {b} -> {b2} mV with the final memory clock / power limit.")
         self.save_profile(uv_limit=b2, uv_engine=ENGINE_VERSION)
         final_uv = min(0, b2 + int(cfg["uv_guard"]))
@@ -1184,7 +1196,7 @@ class SmartEngine:
             final_uv = min(0, final_uv + add)
             self.log(f"No AI soak available: +{add} mV extra over the FP16 matrix edge = {final_uv} mV (on the author's card "
                      "PyTorch found errors 12 mV above that edge; with ROCm + PyTorch the edge is measured instead).")
-            pre = min(30, max(0, int(learned) - 4))
+            pre = min(30, max(0, int(learned or 0) - 4))   # v3.5.9: first run without card profile -> learned is None (Reddit crash)
             pre_used = pre
             if pre:
                 final_uv = min(0, final_uv + pre)

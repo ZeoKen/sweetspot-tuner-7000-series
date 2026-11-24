@@ -8,7 +8,7 @@ Automatic undervolt, VRAM clock and power-limit tuning for **AMD Radeon RX 9070 
 
 ---
 
-## How it finds stable values (v3.5.8)
+## How it finds stable values (v3.5.8, hotfix v3.5.9)
 
 Most tuners wait for a crash. This one **counts wrong results**. Its own test engine `rdna4_stress` (Vulkan, ships with the tuner) computes things whose result is known bit for bit and checks every result on a different part of the GPU. The first wrong bit marks the edge – usually seconds after a value becomes unstable, long before a game would crash.
 
@@ -65,7 +65,7 @@ Every phase is tested **hot** – before *and during* the tests: before the volt
 ---
 
 ## Quick start (Windows)
-1. Download the release ZIP from **Releases** and extract it (keep `rdna4_stress.exe` and `rdna4_adlx_bridge.exe` next to the tuner).
+1. Download the release ZIP from **Releases** and extract the whole folder (keep `_internal`, `rdna4_stress.exe` and `rdna4_adlx_bridge.exe` next to the tuner). Compare the checksums with `SHA256SUMS.txt` in the release; every release links a VirusTotal scan.
 2. Run `RX9070XT_SweetSpot_Tuner.exe` **as administrator**.
 3. Choose **Goal** and **Stability**, click **Start tuning**. Stable takes about 20 minutes, Standard about 12, Aggressive about 9. The progress bar is time-planned and runs smoothly to 100 %.
 
@@ -77,7 +77,8 @@ sudo python3 autotuner_linux.py --preset stable --goal balanced
 Needs `amdgpu.ppfeaturemask=0xffffffff`. Options: `--preset stable|standard|aggressive`, `--goal performance|balanced|efficiency`, `--power auto|off|manual --power-limit N`, `--no-clock-cap`, `--classic`, `--yes`, `--no-persist`, `--experimental-legacy`.
 
 ## Building from source
-* **Windows:** `Build_Windows.bat` (Visual Studio Build Tools for the two small C++ helpers, Python + PyInstaller for the app). Without MSVC the prebuilt helpers are kept.
+* **Windows:** `Build_Windows.bat` (Visual Studio Build Tools for the two small C++ helpers, Python + PyInstaller for the app). Without MSVC the prebuilt helpers are kept. Since v3.5.9 the app is built as a folder (`RX9070XT_SweetSpot_Tuner.exe` + `_internal`), never UPX-packed, with version information – self-extracting one-file exes are a common false-positive trigger for antivirus heuristics. Optional code signing: a local `sign_config.bat` (not in git) that sets `SIGN_CMD`.
+* **Antivirus warning?** Some scanners (e.g. Malwarebytes "Malware.AI") flag new, unsigned tools that need admin rights and change GPU settings. The source is public, the release has SHA-256 checksums and a VirusTotal link, and you can run the app straight from source: `python app_ui.py` as administrator (or `Start_Tuner.bat` in the source folder).
 * **Linux:** `build_linux.sh`.
 * **Shaders** (only when you change `shaders/*.comp`): `python shaders/compile_shaders.py` (needs `glslangValidator`) regenerates `rdna4_stress_spirv.h`.
 * **Offline engine test** (no GPU needed): `python3 tests/run_sim.py stable` simulates a card and runs the full search.

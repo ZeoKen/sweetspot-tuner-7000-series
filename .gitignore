@@ -26,3 +26,9 @@ apply_sweetspot_linux.py
 watchdog*.log
 card_profile.json
 boot_canary*.lock
+
+# v3.5.9 one-folder build output and local signing config (never commit certificate data)
+_internal/
+version_info.txt
+sign_config.bat
+*.pfx
