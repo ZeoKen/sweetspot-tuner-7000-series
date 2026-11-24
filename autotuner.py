@@ -75,20 +75,24 @@ GOAL_PROFILES = {
         "pl_max_pct": 10,
         "pl_floor_pct": 0,
         "pl_max_loss": 0.0,
+        # v3.5.12 goal optimizer (smart_engine.search_power): metric + measured grid power limit x max-clock offset
+        "objective": "perf", "pl_grid": [0, 5, 10], "clock_grid": [0, 100, 200],
     },
     "balanced": {
         "label": "Balanced",
         "pl_mode": "down",
         "pl_max_pct": 0,
         "pl_floor_pct": -10,
-        "pl_max_loss": 0.01,
+        "pl_max_loss": 0.03,
+        "objective": "edp", "pl_grid": [0, -5, -10, -15], "clock_grid": [0, -100],
     },
     "efficiency": {
         "label": "Efficiency",
         "pl_mode": "down",
         "pl_max_pct": 0,
         "pl_floor_pct": -20,
-        "pl_max_loss": 0.02,
+        "pl_max_loss": 0.10,
+        "objective": "eff", "pl_grid": [0, -10, -20, -30], "clock_grid": [0, -200, -400],
     },
 }
 
@@ -1490,7 +1494,7 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
      - Max Frequency (MHz)    : {vram_mhz} MHz {"(5MHz Funnel + Hot-Burn-In ECC Verified)" if self.vram_oc else "(factory - not tuned)"}
   3. Power Tuning             : Enabled
      - Power Limit (%)        : {self.power_limit} %
-  4. Max Frequency Offset     : {f"{self.cap_mhz:+d} MHz (boost-clock cap)" if self.clock_cap is not None else "0 (driver default)"}
+  4. Max Frequency Offset     : {f"{self.cap_mhz:+d} MHz" if self.clock_cap is not None else "0 (driver default)"}
 ====================================================================
 """
         with open(CHEATSHEET_PATH, "w", encoding="utf-8") as f:
@@ -2440,7 +2444,7 @@ Remove-Item $canary -Force -ErrorAction SilentlyContinue
                     r = self.pl_result or {}
                     pl_line = (f"{self.power_limit:+d} % (auto, {self.goal_mode})" + (f" - {r['pwr0']} W -> {r['pwr']} W, compute {r['loss']:+.1f} %" if r.get("pwr") else ""))
                 self.log(f"   * Power Limit    : {pl_line}")
-                self.log(f"   * Boost Clock    : " + (f"{self.cap_mhz:+d} MHz cap (light-load spike protection)" if self.clock_cap is not None else "driver default"))
+                self.log(f"   * Max Clock      : " + ((f"{self.cap_mhz:+d} MHz offset (" + ("more clock for Max FPS" if self.cap_mhz > 0 else "goal optimizer / light-load spike protection") + ")") if self.clock_cap is not None and self.cap_mhz else "driver default"))
                 if smart_used:
                     self.log(f"   * Verified by    : rdna4_stress – zero wrong results (compute, FP16 matrix, ray tracing, VRAM patterns, transients)")
                 self.log(f"   * Real Telemetry : {summary}")

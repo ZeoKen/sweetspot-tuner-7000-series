@@ -8,7 +8,7 @@ Automatic undervolt, VRAM clock and power-limit tuning for **AMD Radeon RX 9070 
 
 ---
 
-## How it finds stable values (v3.5.11)
+## How it finds stable values (v3.5.12)
 
 Most tuners wait for a crash. This one **counts wrong results**. Its own test engine `rdna4_stress` (Vulkan, ships with the tuner) computes things whose result is known bit for bit and checks every result on a different part of the GPU. The first wrong bit marks the edge – usually seconds after a value becomes unstable, long before a game would crash.
 
@@ -36,8 +36,8 @@ Every phase is tested **hot** – before *and during* the tests: before the volt
 2. **Self-check at factory settings:** the tests must be error-free before anything is changed.
 3. **Boost-clock cap** (optional, off by default – More options → "Trim the top boost clock"): trims the highest light-load boost bin for the rare game that crashes in menus/cutscenes.
 4. **Voltage:** 20 mV steps until the first wrong result, then bisection to 2 mV, a 3× longer confirmation, then the **focused FP16 matrix tests** (AI cycles, matrix cores, GEMM – hot) in 5 mV steps until clean. On the author's card these find the real edge ~30 mV above the point where the general screen still passed.
-5. **VRAM clock (on the hot card, core held near its final value – the memory edge depends on the core voltage):** 25 MHz steps with pattern errors + bandwidth knee (bandwidth timed on the GPU, every drop measured twice), then 5 MHz, preset reserve (Stable −50 / Standard −25 / Aggressive −10 MHz), confirmed at near-full memory, then a **hot VRAM soak** (1-minute blocks): any wrong word or a bandwidth drop > 1 % (error-correction retries) → 25 MHz lower until clean. If the memory had to be searched with the core at factory voltage (the undervolted core failed the graphics load between the memory patterns), the **final voltage + memory combination gets its own hot soak** before the hardening (v3.5.10). If the soak shows wrong results **even at the factory memory clock**, the undervolt is to blame: the core voltage goes up in 5 mV steps until the soak is clean, and the final voltage never goes below that; the memory is then searched again with that voltage. A graphics-only error right above the factory memory clock is re-tested with 10 mV more core voltage, so an undervolt at its edge no longer gets the memory stuck at factory (v3.5.11).
-6. **Power limit** (Auto): chosen by your **Goal** – *Performance* raises it while it adds speed, *Balanced* / *Efficiency* lower it while the speed loss stays within 1 % / 2 % and performance-per-watt improves (5 % steps, then 1 %; −5 % alone never ends the search – an undervolted card can sit just below it).
+5. **VRAM clock (on the hot card, core held near its final value – the memory edge depends on the core voltage):** 25 MHz steps with pattern errors + bandwidth knee (bandwidth timed on the GPU, every drop measured twice), then 5 MHz, preset reserve (Stable −50 / Standard −25 / Aggressive −10 MHz), confirmed at near-full memory, then a **hot VRAM soak** (1-minute blocks): any wrong word or a bandwidth drop > 1 % (error-correction retries) → 25 MHz lower until clean. If the memory had to be searched with the core at factory voltage (the undervolted core failed the graphics load between the memory patterns), the **final voltage + memory combination gets its own hot soak** before the hardening (v3.5.10). If the soak shows wrong results **even at the factory memory clock**, the undervolt is to blame: the core voltage goes up in 5 mV steps until the soak is clean, and the final voltage never goes below that; the memory is then searched again with that voltage. Wrong results only in the graphics load (memory patterns clean) come from the undervolted core, not the memory – at any memory clock, in the bisection, the full-fill check and the hot soak: the same clock is re-tested with 10 mV more core voltage (Performance up to 2×, Balanced / Efficiency 1×), and the final voltage only keeps that floor if the memory ends overclocked (v3.5.12). The core is held 16 mV above the first-pass edge + reserve during the memory search.
+6. **Goal optimizer – power limit + max clock** (Auto, v3.5.12): the tuner measures speed and power on a small grid of power limit × max-clock offset under a realistic cross load (core + VRAM, 2 × 6 s per point). It keeps only the Pareto-optimal points (nothing else is faster *and* uses less power) and picks the best one for your **Goal**. Each goal uses its own metric: *Max FPS* = maximum speed, *Balanced* = best energy-delay product (speed² per watt, the standard metric for DVFS tuning), *Quiet & cool* = best speed per watt (least energy per frame). Points within the measurement noise go to the lower-power option (Balanced: the faster one). A changed max clock is re-checked by step 7 (voltage edge, may only move up) and by the hardening incl. cold boost.
 7. **Voltage re-check** at the final memory clock and power limit – all three values are tuned together.
 8. **AI probe** (only with optional ROCm + PyTorch): PyTorch's small FP16 matrix multiply – the one AI kernel that fails first under undervolt – runs ~400×/s near the edge and in every hardening round. A measured AI edge gets a small reserve (Stable +10 / Standard +5 / Aggressive +0 mV). **Without ROCm** the result gets +20 / +12 / +5 mV more over the FP16 matrix edge (calibrated on the author's card, where PyTorch still failed 12 mV above it), and if no error was found down to the preset floor at all, +35 / +25 / +10 mV.
 9. **Preset reserve + hardening:** optional AI soak first (fail-fast), full test suite hot (Stable: 2 × 4 min), cold boost test. One wrong result → back off and repeat (twice as far in the first two rounds); the card profile remembers how much extra margin your card needed. If nothing stays error-free: **NOT STABLE**, factory values, nothing is saved.
@@ -49,11 +49,13 @@ Every phase is tested **hot** – before *and during* the tests: before the volt
 | **Standard** | +12 mV, −25 MHz VRAM, 2 min hot VRAM soak | 2 min + cold boost (+ AI) | recommended sweet spot |
 | **Maximum** (Aggressive) | +5 mV, −10 MHz VRAM, 2 min hot VRAM soak | 1 min + cold boost | benchmarks – rare instability is possible |
 
-| Goal | Power limit (Auto) |
-|---|---|
-| **Max FPS** (Performance) | 0 … +10 % while it adds speed |
-| **Balanced** | down to −10 %, max 1 % slower |
-| **Quiet & cool** (Efficiency) | down to −20 %, max 2 % slower |
+| Goal | Picks the point with … | Power limit tried | Max clock tried | Speed |
+|---|---|---|---|---|
+| **Max FPS** (Performance) | maximum speed | 0, +5, +10 % | 0, +100, +200 MHz (only without the preset's clock cap / "boost limit = stock") | faster, more power |
+| **Balanced** | best speed² per watt | 0, −5, −10, −15 % | 0, −100 MHz | max 3 % slower |
+| **Quiet & cool** (Efficiency) | best speed per watt | 0, −10, −20, −30 % | 0, −200, −400 MHz | max 10 % slower, much less power/heat/noise |
+
+Author's RX 9070 XT (v3.5.12, Standard, AI soak on): **Max FPS** picked +200 MHz → +2.4 % speed in the mixed load (−58 mV, 2793 MHz); **Quiet & cool** picked −30 % / −300 MHz → **266 → 177 W (−33 %) at −4.9 % compute**, +43 % efficiency (same temperature, back to back). Real numbers depend on the card and the game.
 
 ### After tuning – safety nets
 * Values are re-applied silently at every logon (Windows task / Linux systemd service).
@@ -62,6 +64,7 @@ Every phase is tested **hot** – before *and during* the tests: before the volt
 * **Reset to factory** removes everything with one click.
 * **Your last result** is shown again when you reopen the app (until you press "Undo – back to factory"). The before/after numbers are measured back to back at the same temperature.
 * A **card profile** remembers your GPU's edge, so the next run (e.g. after a driver update) starts closer and finishes faster.
+* **Black-screen memory (v3.5.12):** before every test the values under test are noted in the card profile and removed afterwards. If a run ends *inside* a test (black screen, hard hang, restart), the next run treats those values as unsafe: the memory search stops 25 MHz below that clock (and the preset reserve comes on top), or the voltage search stays 10 mV above that voltage. Delete `card_profile.json` to forget it.
 
 ---
 

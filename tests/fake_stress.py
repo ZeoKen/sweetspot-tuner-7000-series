@@ -31,6 +31,10 @@ gfx_core = os.environ.get("SIM_GFX_CORE")
 gfx_hit = bool(gfx_core and t == "vram" and sec < 60 and vram and vram > 2500 and uv < int(gfx_core))
 ref_core = os.environ.get("SIM_REF_CORE")   # the VRAM reference at the factory clock fails while the core is below this
 if ref_core and t == "vram" and sec < 60 and (vram or 2500) <= 2500 and uv < int(ref_core): gfx_hit = True
+# SIM_GFX_SOAK_CORE (v3.5.12): the long hot VRAM soak above the factory clock fails ONLY in the graphics load while the
+# core is below this voltage (tsoltan's v3.5.11 log: minute 2 "gfx 32" at 2563 MHz, memory patterns clean)
+gfx_soak = os.environ.get("SIM_GFX_SOAK_CORE")
+if gfx_soak and t == "vram" and sec >= 60 and vram and 2500 < vram <= vedge and uv < int(gfx_soak): gfx_hit = True
 if gfx_hit: fail = True
 res = {"ok": not fail, "errors": 3 if fail else 0, "rt": "ok", "parts": ({"gfx": 3} if gfx_hit else {"vram" if (vram and vram > vedge) else "boost": 3 if fail else 0}),
        "vram_gbps": bw, "vram_gb": 12.0, "info": {"gpu":"SIM","cus":64,"vram_total_gb":16,"vram_budget_gb":15,"vram_used_gb":1,"ray_query":True}}

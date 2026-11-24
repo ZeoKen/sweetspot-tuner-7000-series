@@ -35,9 +35,12 @@ AI_HARDEN_MAX_ROUNDS = 12      # Phase 1 rarely fails before the preset floor ->
 THERMAL_CONFIRM_SAMPLES = 4    # a single bogus sensor sample must not abort the run
 # Same goals as the Windows tuner (autotuner.py GOAL_PROFILES) – keep both in sync.
 GOAL_PROFILES = {
-    "gamer": {"label": "Performance", "pl_mode": "up", "pl_max_pct": 10, "pl_floor_pct": 0, "pl_max_loss": 0.0},
-    "balanced": {"label": "Balanced", "pl_mode": "down", "pl_max_pct": 0, "pl_floor_pct": -10, "pl_max_loss": 0.01},
-    "efficiency": {"label": "Efficiency", "pl_mode": "down", "pl_max_pct": 0, "pl_floor_pct": -20, "pl_max_loss": 0.02},
+    "gamer": {"label": "Performance", "pl_mode": "up", "pl_max_pct": 10, "pl_floor_pct": 0, "pl_max_loss": 0.0,
+              "objective": "perf", "pl_grid": [0, 5, 10], "clock_grid": [0, 100, 200]},
+    "balanced": {"label": "Balanced", "pl_mode": "down", "pl_max_pct": 0, "pl_floor_pct": -10, "pl_max_loss": 0.03,
+                 "objective": "edp", "pl_grid": [0, -5, -10, -15], "clock_grid": [0, -100]},
+    "efficiency": {"label": "Efficiency", "pl_mode": "down", "pl_max_pct": 0, "pl_floor_pct": -20, "pl_max_loss": 0.10,
+                   "objective": "eff", "pl_grid": [0, -10, -20, -30], "clock_grid": [0, -200, -400]},
 }
 
 SAFETY_PROFILES = {
@@ -1294,7 +1297,7 @@ WantedBy=multi-user.target
         self.log("=" * 72)
         self.log(f" SUCCESS! Applied {final_uv} mV | {final_vram} MHz | {summary}")
         if self.clock_cap is not None:
-            self.log(f" Boost clock : {self.cap_mhz:+d} MHz cap (light-load spike protection)")
+            self.log(f" Max clock   : {self.cap_mhz:+d} MHz offset (" + ("more clock for Max FPS" if self.cap_mhz > 0 else "goal optimizer / light-load spike protection") + ")")
         if self.pl_result:
             r = self.pl_result
             self.log(f" Power limit : {r['pct']:+d} % (auto, {self.goal_mode}) - {r['pwr0']} W -> {r['pwr']} W, speed {r['loss']:+.1f} %")

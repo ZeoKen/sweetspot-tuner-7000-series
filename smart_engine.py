@@ -71,7 +71,7 @@ def stage_estimates(cfg, vram_oc, power_mode):
             "clock_cap": 2,
             "voltage": c["preheat_s"] * 0.6 + 8 * (c["screen_s"] + o) + 3 * c["screen_s"] + o,
             "vram": (c["preheat_s"] * 0.6 + 13 * (VRAM_STEP_S + o) + 2 * (20 + o) + c["vram_soak_min"] * 64) if vram_oc else 0,
-            "power": (12 + 3 * (6 + 3) + 7 * (6 + 3)) if power_mode == "auto" else 0,
+            "power": (20 + 10 * (2 * 6 + 3)) if power_mode == "auto" else 0,    # v3.5.12 goal optimizer: ~8 grid + 2 refine points
             "refine": 5 * (c["screen_s"] + o) + 3 * c["screen_s"] + o + (25 if c["ai_s"] else 0),
             "harden": c["preheat_s"] * 0.3 + c["confirm_runs"] * (c["confirm_s"] + 5) + 15 + c["cold_boost_s"] + o + (c["ai_s"] + 10 + 40 if c["ai_s"] else 0)}   # + AI probe (15-60 s)
 
@@ -233,6 +233,50 @@ class SmartEngine:
         return self.p.smart_apply(self.uv, self.vram if self.vram_oc else None, self.cap)
 
     def run(self, test, seconds, extra=None, label=None, hot=True):
+        """v3.5.12 (Reddit, Fphreaky: "screen goes blank and only a restart salvages things" at the first memory step past
+        the edge): some cards do not report wrong results past their memory / voltage edge – the driver dies and Windows
+        cannot recover (black screen, reboot). Then the next run hung at exactly the same step again. A marker with the
+        values under test is written to the card profile before every test and removed after it; a marker left over at
+        the next start = that test killed the system (see hang_guard())."""
+        mark = (self.vram_oc and self.vram and self.vram > self.base_vram) or (self.uv or 0) < 0
+        if mark:
+            self.save_profile(probe={"uv": int(self.uv or 0), "vram": int(self.vram or 0) if self.vram_oc else 0,
+                                     "test": test, "t": time.strftime("%Y-%m-%d %H:%M")})
+        try:
+            return self._run(test, seconds, extra, label, hot)
+        finally:
+            if mark:
+                self.save_profile(probe=None)
+
+    def hang_guard(self):
+        """Previous run ended INSIDE a test (black screen / hard hang / power-off): stay clear of that value for good."""
+        prof = self.load_profile()
+        pr = prof.get("probe")
+        hang = dict(prof.get("hang") or {})
+        if pr:
+            v, u = int(pr.get("vram") or 0), int(pr.get("uv") or 0)
+            self.log(f"[!] The last tuning run ended in the middle of a test ({pr.get('test')} at {u} mV | {v or 'factory'} MHz, "
+                     f"{pr.get('t')}) – most likely a black screen / hard hang that needed a restart. These values are now "
+                     "treated as unsafe on this card.")
+            if v and v > self.base_vram:
+                hang["vram"] = min(int(hang.get("vram") or 99999), v)
+            elif u < 0:
+                hang["uv"] = max(int(hang.get("uv") or -999), u)
+            self.save_profile(probe=None, hang=hang)
+        if hang.get("vram"):
+            cap = int(hang["vram"]) - 25
+            if cap < self.vram_max:
+                self.vram_max = max(self.base_vram, cap)
+                self.log(f"    -> memory search stops at {self.vram_max} MHz ({hang['vram']} MHz hung this system before; "
+                         "delete card_profile.json to forget it).")
+        if hang.get("uv"):
+            floor = min(0, int(hang["uv"]) + 10)
+            if floor > self.uv_floor:
+                self.uv_floor = floor
+                self.log(f"    -> voltage search stops at {self.uv_floor} mV ({hang['uv']} mV hung this system before; "
+                         "delete card_profile.json to forget it).")
+
+    def _run(self, test, seconds, extra=None, label=None, hot=True):
         """Run rdna4_stress and watch the GPU meanwhile. Returns a dict with 'verdict':
         pass | fail (wrong results) | crash (device lost / hang / driver reset) | thermal | unusable."""
         args = [self.tool, "--test", test, "--seconds", f"{seconds:g}", "--quiet"]
@@ -667,6 +711,23 @@ class SmartEngine:
            core can fail there), 2. Fast Timing off. Returns (passing reference run, core mV for the search) or None."""
         parts = r.get("parts") or {}
         self.log(f"[!] VRAM test at the FACTORY memory clock failed ({self.short(r)}) – finding out why ...")
+        held = int(self.uv or 0)
+        if self.gfx_only(r) and held < 0:
+            # v3.5.12 (owner log 17:40: gfx 2 at -57 mV -> whole search at core 0 mV -> the final -75 mV needed 25 mV more
+            # in the soak anyway): graphics-only errors = the core is a bit too low; try +10 / +20 mV before 0 mV
+            for add in (10, 20):
+                c = min(0, held + add)
+                self.apply(c, self.base_vram)
+                r0 = self.run("vram", VRAM_STEP_S, ["--fill", 50])
+                self.log(f"    -> core at {c} mV: {self.short(r0)}")
+                if r0["verdict"] == "pass":
+                    self.log(f"    -> clean with {add} mV more core voltage: the undervolt was at its edge, not the memory. "
+                             f"VRAM search continues with the core at {c} mV (the final voltage will not go below it if the "
+                             "memory ends overclocked).")
+                    self.vram_core_min = max(getattr(self, "vram_core_min", -999), c)
+                    return r0, c
+                if c == 0:
+                    break
         self.apply(0, self.base_vram)
         r1 = self.run("vram", VRAM_STEP_S, ["--fill", 50])
         self.log(f"    -> core at factory voltage: {self.short(r1)}")
@@ -711,6 +772,44 @@ class SmartEngine:
                 break                                   # one hit is enough – next step
         return bad
 
+    def core_floor(self, vram):
+        """Lowest allowed final core voltage. vram_core_min (graphics-only errors during the memory search) only binds
+        when the memory is actually overclocked – at the factory memory clock that combination never runs."""
+        f = getattr(self, "core_soak_min", None)
+        g = getattr(self, "vram_core_min", None)
+        if g is not None and vram and vram > self.base_vram:
+            f = g if f is None else max(f, g)
+        return f
+
+    def max_core_raises(self):
+        """+10 mV steps the memory search may add to the core hold for graphics-only errors. Every step raises the floor
+        of the final voltage (more memory clock, less undervolt): Performance goal 2 steps, Balanced / Efficiency 1 –
+        there the undervolt is worth more than the last memory megahertz."""
+        return 2 if (self.goal or {}).get("pl_mode") == "up" else 1
+
+    @staticmethod
+    def gfx_only(r):
+        parts = r.get("parts") or {}
+        return r.get("verdict") == "fail" and bool(parts.get("gfx")) and not parts.get("vram")
+
+    def gfx_core_retry(self, r, core, vram, secs, fill):
+        """v3.5.12 (Reddit, tsoltan): wrong results ONLY in the graphics load between the memory patterns (memory patterns
+        clean) come from the undervolted core, not from the memory – at ANY memory clock, also in the bisection, the
+        full-fill confirmation and the hot soak. Same memory clock with 10 mV more core voltage (Performance at most twice, Balanced / Efficiency once per run):
+        clean -> keep the higher core hold; the final voltage never goes below it. Returns (result, core)."""
+        if not (self.gfx_only(r) and core < 0 and getattr(self, "_core_raises", 0) < self.max_core_raises()) or self.stopped():
+            return r, core
+        self._core_raises = getattr(self, "_core_raises", 0) + 1
+        core = min(0, core + 10)
+        self.apply(core, vram)
+        r = self.run("vram", secs, ["--fill", fill])
+        self.log(f"VRAM {vram} MHz with the core at {core} mV: {'[OK] ' if r['verdict'] == 'pass' else '[X] '}{self.short(r)}"
+                 + (" -> the undervolt was to blame, not the memory: core held at this voltage from now on, the final "
+                    "voltage will not go below it." if r["verdict"] == "pass" else ""))
+        if r["verdict"] == "pass":
+            self.vram_core_min = max(getattr(self, "vram_core_min", -999), core)
+        return r, core
+
     def search_vram(self, core_override=None):
         if not self.vram_oc:
             self.log("VRAM search skipped (VRAM overclock off).")
@@ -719,7 +818,11 @@ class SmartEngine:
         # core -80 mV -> 2553 MHz); the errors came from the graphics load at the higher memory clock ("gfx"), i.e. the
         # undervolted core x memory clock combination. Hold the core where the RESULT will roughly be (edge + preset
         # reserve + 8 mV) – the final combination is verified in the hardening anyway.
-        core = min(0, self.uv + int(self.cfg["uv_guard"]) + 8) if core_override is None else int(core_override)
+        # v3.5.12 (Reddit, tsoltan, 3 runs): the first-pass edge overshot the refined edge by 16 / 6 / 11 mV, so "+8" left
+        # the core only 4 mV above its real edge (-95 -> -79, held at -75) – the graphics load between the memory patterns
+        # failed and the memory was blamed. +16 covers the measured overshoot; gfx_core_retry() handles the rest.
+        core = min(0, self.uv + int(self.cfg["uv_guard"]) + 16) if core_override is None else int(core_override)
+        self._bw_steps = 0
         self.log(f"VRAM search: 25 MHz steps with on-GPU pattern test + bandwidth (core held at {core} mV – near the "
                  "final value + headroom)...")
         self.apply(core, self.base_vram)
@@ -753,23 +856,9 @@ class SmartEngine:
             gfx_only = r["verdict"] == "fail" and (r.get("parts") or {}).get("gfx") and not (r.get("parts") or {}).get("vram")
             self.log(f"VRAM {f} MHz: {'[OK] ' if r['verdict'] == 'pass' else '[X] '}{self.short(r)}"
                      + (" – in the graphics load at this memory clock (core voltage x memory clock)" if gfx_only else ""))
-            if gfx_only and core < 0 and f <= self.base_vram + 50 and getattr(self, "_core_raises", 0) < 2:
-                # only right above the factory clock (memory would get stuck at factory); a gfx error after several clean
-                # steps is a real edge of the core x memory combination and keeps the deeper voltage
-                # v3.5.11 (Reddit, tsoltan: VRAM stuck at factory with 32 gfx-only errors at 2543 MHz, the memory patterns
-                # were clean): the core hold comes from the first-pass edge – if that overshot, the core sits right at
-                # its real edge and the graphics load between the patterns fails. Same clock with 10 mV more core:
-                # clean -> the core was to blame, keep the higher hold (and never go below it at the end).
-                self._core_raises = getattr(self, "_core_raises", 0) + 1
-                core = min(0, core + 10)
-                self.apply(core, f)
-                r = self.run("vram", VRAM_STEP_S, ["--fill", 50])
+            if gfx_only:
+                r, core = self.gfx_core_retry(r, core, f, VRAM_STEP_S, 50)
                 bw = r.get("vram_gbps", 0)
-                self.log(f"VRAM {f} MHz with the core at {core} mV: {'[OK] ' if r['verdict'] == 'pass' else '[X] '}{self.short(r)}"
-                         + (" -> the undervolt was to blame, not the memory: core held at this voltage from now on, the "
-                            "final voltage will not go below it." if r["verdict"] == "pass" else ""))
-                if r["verdict"] == "pass":
-                    self.core_soak_min = max(getattr(self, "core_soak_min", -999), core)
             if r["verdict"] != "pass":
                 bad = f
                 break
@@ -800,7 +889,11 @@ class SmartEngine:
                     continue
                 r = self.run("vram", VRAM_STEP_S, ["--fill", 50])
                 bw = r.get("vram_gbps", 0)
-                self.log(f"VRAM {mid} MHz: {'[OK] ' if r['verdict'] == 'pass' else '[X] '}{self.short(r)}")
+                self.log(f"VRAM {mid} MHz: {'[OK] ' if r['verdict'] == 'pass' else '[X] '}{self.short(r)}"
+                         + (" – in the graphics load (core voltage x memory clock)" if self.gfx_only(r) else ""))
+                if self.gfx_only(r):
+                    r, core = self.gfx_core_retry(r, core, mid, VRAM_STEP_S, 50)
+                    bw = r.get("vram_gbps", 0)
                 if r["verdict"] == "pass" and bw >= best_bw - tol:
                     lo = mid
                     best_bw = max(best_bw, bw)
@@ -814,6 +907,8 @@ class SmartEngine:
         for _ in range(4):
             self.apply(core, final)
             r = self.run("vram", 20, ["--fill", self.cfg["vram_fill"]])
+            if self.gfx_only(r):
+                r, core = self.gfx_core_retry(r, core, final, 20, self.cfg["vram_fill"])
             if r["verdict"] == "pass":
                 self.log(f"[OK] {final} MHz confirmed at {r.get('vram_gb', 0):.1f} GB filled ({self.short(r)}).")
                 confirmed = True
@@ -825,7 +920,9 @@ class SmartEngine:
             final = self.base_vram
         elif final > self.base_vram:
             self._soak_base_fail = False
+            self._soak_core = core
             final = self.vram_hot_soak(core, final)
+            core = self._soak_core                     # v3.5.12: the soak may have raised the core (gfx-only errors)
             if self._soak_base_fail and core < 0:
                 new_core = self.core_guard_soak(core)
                 if core_override is None and not self.stopped():
@@ -856,12 +953,36 @@ class SmartEngine:
                     return vram
                 if r["verdict"] != "pass":
                     why = self.short(r)
+                    # v3.5.12 (Reddit, tsoltan: minute 2 "gfx 32" only at 2563 MHz -> memory lowered to 2538 MHz although
+                    # the memory patterns were clean): graphics-only errors -> 10 mV more core, same memory clock, soak
+                    # again (Performance at most twice, Balanced / Efficiency once per run). Not in combo_soak (one verdict at fixed values) and not at the factory
+                    # memory clock (core_guard_soak handles that case).
+                    if self.gfx_only(r) and core < 0 and vram > self.base_vram and getattr(self, "_core_raises", 0) < self.max_core_raises() \
+                            and not getattr(self, "_soak_no_step", False):
+                        self._core_raises = getattr(self, "_core_raises", 0) + 1
+                        core = min(0, core + 10)
+                        self._soak_core = core
+                        self.vram_core_min = max(getattr(self, "vram_core_min", -999), core)
+                        self.log(f"    -> wrong results only in the graphics load (memory patterns clean) – the undervolt, "
+                                 f"not the memory: core {core - 10} -> {core} mV, same {vram} MHz, soak again.")
+                        why = "retry"
                     break
                 if bw:
                     bws.append(bw)
                 if len(bws) >= 2 and (bws[0] - bw) / bws[0] * 100 > VRAM_SOAK_DROP_PCT:
                     why = f"bandwidth fell {bws[0]:.1f} -> {bw:.1f} GB/s while hot (GDDR6 error-correction retries)"
+                    # v3.5.12 (Reddit, The_Divine_One: Stable preset walked from ~2750 MHz all the way back to stock "from
+                    # the moment ECC hit"): real error-correction retries stop 25-50 MHz lower. A drop that keeps coming
+                    # back is heat / clock drift, not memory errors – and no wrong result was seen at all. At most 2 steps.
+                    self._bw_steps = getattr(self, "_bw_steps", 0) + 1
+                    if self._bw_steps > 2:
+                        self.log(f"    -> {why} – but already 2 steps lower for bandwidth alone with zero wrong results: "
+                                 "this is heat / clock drift, not memory errors. Keeping this clock.")
+                        why = ""
+                        bws = bws[:1]
                     break
+            if why == "retry":
+                continue
             if not why:
                 self.log(f"[OK] {vram} MHz clean and stable while hot ({min(bws or [0]):.1f}–{max(bws or [0]):.1f} GB/s).")
                 # v3.5.11: remember the deepest core voltage this combined load has passed with (see search(): a final
@@ -1109,112 +1230,208 @@ class SmartEngine:
         prof = self.load_profile()
         self.save_profile(diag_seen=int(prof.get("diag_seen", 0)) + 1, diag_hit=int(prof.get("diag_hit", 0)) + (1 if hits else 0))
 
+    # ------------------------------------------------------------------------------------------ goal optimizer
+    def goal_plan(self):
+        """v3.5.12 (owner: "Max FPS, Balanced und Quiet & cool sollen sich spürbar unterscheiden, Core-Takt mit einbinden").
+        Each goal optimizes its own metric over a measured grid of power limit x max-clock offset:
+          Max FPS     – maximum speed (objective "perf"): power limit up, + clock offset if the preset allows it
+          Balanced    – best energy-delay product (objective "edp": speed² per watt), at most 3 % slower
+          Quiet & cool – best speed per watt = least energy per frame (objective "eff"), at most 10 % slower
+        EDP / ED²P are the standard metrics for DVFS tuning: they weigh speed against power instead of a fixed loss budget."""
+        g = dict(self.goal or {})
+        up = g.get("pl_mode") == "up"
+        g.setdefault("objective", "perf" if up else ("eff" if float(g.get("pl_max_loss", 0.01)) >= 0.02 else "edp"))
+        g.setdefault("pl_grid", [0, 5, 10] if up else [0, -5, -10, int(g.get("pl_floor_pct", -10))])
+        g.setdefault("clock_grid", [0])
+        g.setdefault("pl_max_loss", 0.0 if up else 0.03)
+        return g
+
+    def clock_value(self, off):
+        """Driver value for a max-frequency offset in MHz (offset mode on RDNA 4, absolute max clock on RDNA 2/3)."""
+        info = self._clk_info
+        if info.get("mode") == "offset":
+            return max(int(info.get("min", off)), min(int(info.get("max", off)), off))
+        val = int(info.get("default", 0)) + off
+        return max(int(info.get("min", val)), min(int(info.get("max", val)), val))
+
     def search_power(self):
-        """Goal-aware power limit. Performance: raise it while it still adds speed. Balanced / Efficiency: lower it
-        as long as the speed loss stays inside the goal's budget AND performance-per-watt keeps improving;
-        coarse 5 % steps, then 1 % steps at the edge. Measured under a realistic cross load (core + VRAM)."""
-        g = self.goal
+        """Goal optimizer (v3.5.12): measures speed and power over a small grid of power limit x max-clock offset under the
+        realistic cross load (core + VRAM, 2 x 6 s per point), keeps the Pareto-optimal points (nothing else is faster AND
+        uses less power) and picks the best one for the goal's metric. Near-ties (inside the measurement noise) go to the
+        quieter point (less power) – or, for Balanced, the faster one. All final values are re-checked afterwards: voltage
+        edge at the final clock / power limit (step 4, may only move up) and the hardening incl. cold boost."""
+        g = self.goal_plan()
         if self.power_mode != "auto":
             self.log("Power limit: " + ("driver default (off)." if self.power_mode == "off" else f"{self.power:+d} % (manual)."))
             return
-        self.p.smart_set_power(0)
-        time.sleep(1.0)
-        self.p.smart_measure(8)                                   # warm-up: clocks and temperature settle
-        refs = [m for m in (self.p.smart_measure(6) for _ in range(2)) if m.get("ok") and m.get("gflops")]
-        if not refs:
-            self.log("[!] Power limit: reference measurement failed – staying at 0 %.")
-            if getattr(self.p, "measure_hung", False):
-                self.p.smart_reset()
-                time.sleep(2.0)
-                self.apply()
-            return
-        ref_gf = sum(m["gflops"] for m in refs) / len(refs)
-        ref_pw = sum(m["power_w"] for m in refs) / len(refs)
-        ref_clk = max(m.get("clock_mhz", 0) for m in refs)
-        self.log(f"    -> reference at 0 %: {ref_gf:.1f} GFLOPS | {ref_clk} MHz at {ref_pw:.0f} W")
+        obj = g["objective"]
+        max_loss = float(g["pl_max_loss"])
+        # clock offsets: the preset's spike-protection cap is an upper bound; positive offsets (more clock) only when the
+        # preset has no cap and "boost limit = stock" is off – a higher clock is re-verified by step 4 and the hardening
+        self._clk_info = self.p.smart_clock_cap_info() or {}
+        base_off = int(self.cap_mhz or 0) if self.cap is not None else 0
+        offs = [base_off]
+        if self._clk_info.get("supported"):
+            allow_up = base_off == 0 and not getattr(self, "boost_limit_stock", False)
+            hi = int(self._clk_info.get("max", 0)) if self._clk_info.get("mode") == "offset" else 300
+            for o in g["clock_grid"]:
+                o = int(o)
+                if o > 0 and (not allow_up or o > hi):
+                    continue
+                o = min(o, base_off) if o <= 0 else o
+                if o not in offs:
+                    offs.append(o)
+        offs = [offs[0]] + sorted(offs[1:], key=lambda o: abs(o - base_off))
+        names = {"perf": "maximum speed", "edp": "best speed² per watt (energy-delay product)", "eff": "best speed per watt"}
+        self.log(f"Goal optimizer ({g['label']}): {names.get(obj, obj)}"
+                 + (f", at most {max_loss * 100:.0f} % slower" if max_loss else "")
+                 + f" – power limit {', '.join('%+d %%' % p for p in g['pl_grid'])} x max clock "
+                 + ", ".join("%+d MHz" % o for o in offs) + "...")
 
-        def probe(pct):
+        def setp(pct, off):
             if not self.p.smart_set_power(pct):
                 return None
+            if self._clk_info.get("supported") and (off != base_off or self.cap is not None):
+                self.cap, self.cap_mhz = self.clock_value(off), off
+            self.apply()
             time.sleep(1.0)
-            m = self.p.smart_measure(6)
-            if m.get("ok") and not m.get("hung"):
-                # v3.5.11 (owner log 14:24: -5 % read 297 W, -10 % 265 W, -1 % 278 W, -2 % 287 W – the 6 s cross-load
-                # reading scatters by ±15 W): average two readings per step so noise does not pick the limit
-                m2 = self.p.smart_measure(6)
-                if m2.get("ok") and m2.get("gflops"):
-                    m = {**m, "gflops": (m["gflops"] + m2["gflops"]) / 2, "power_w": (m["power_w"] + m2["power_w"]) / 2,
-                         "clock_mhz": max(m.get("clock_mhz", 0), m2.get("clock_mhz", 0))}
-            if not m.get("ok") or self.p.smart_driver_reset_since(time.time() - 20):
-                self.p.smart_reset()
-                time.sleep(2.0)
-                self.apply()
-                return False
-            return m
+            return True
 
-        best, best_m = 0, {"gflops": ref_gf, "power_w": ref_pw, "clock_mhz": ref_clk}
-        if g["pl_mode"] == "up":
-            self.log(f"Power limit ({g['label']}): testing up to +{g['pl_max_pct']} % for extra speed...")
-            for pct in range(5, int(g["pl_max_pct"]) + 1, 5):
-                m = probe(pct)
-                if not m:
-                    break
-                gain = m["gflops"] >= best_m["gflops"] * 1.004 or m.get("clock_mhz", 0) >= best_m.get("clock_mhz", 0) + 15
-                self.log(f"    -> {pct:+d} %: {m['gflops']:.1f} GFLOPS | {m.get('clock_mhz', 0)} MHz at {m['power_w']:.0f} W"
-                         + (" [GAIN]" if gain else " – no extra speed"))
-                if not gain:
-                    break
-                best, best_m = pct, m
-        else:
-            need = ref_gf * (1.0 - g["pl_max_loss"])
-            best_eff = ref_gf / max(1.0, ref_pw)
-            self.log(f"Power limit ({g['label']}): lowest limit down to {g['pl_floor_pct']} % keeping >= "
-                     f"{100 - g['pl_max_loss'] * 100:.0f} % speed and improving performance per watt...")
-            fail_at = None
-            for pct in range(-5, int(g["pl_floor_pct"]) - 1, -5):
+        def measure():
+            ms = []
+            for _ in range(2):           # v3.5.11: the 6 s cross-load reading scatters by about ±15 W -> average two
+                m = self.p.smart_measure(6)
+                if not m.get("ok") or m.get("hung") or self.p.smart_driver_reset_since(time.time() - 20):
+                    self.p.smart_reset()
+                    time.sleep(2.0)
+                    return False
+                if m.get("gflops"):
+                    ms.append(m)
+            if not ms:
+                return False
+            return {"gflops": sum(m["gflops"] for m in ms) / len(ms), "power_w": sum(m["power_w"] for m in ms) / len(ms),
+                    "clock_mhz": max(m.get("clock_mhz", 0) for m in ms)}
+
+        setp(0, base_off)
+        self.p.smart_measure(8)                                   # warm-up: clocks and temperature settle
+        ref = measure()
+        if not ref:
+            self.log("[!] Goal optimizer: reference measurement failed – staying at 0 % / factory clock limit.")
+            self.p.smart_set_power(0)
+            self.apply()
+            return
+        self.log(f"    -> reference 0 % | {base_off:+d} MHz: {ref['gflops']:.1f} GFLOPS | {ref['clock_mhz']} MHz at {ref['power_w']:.0f} W")
+        pts = {(0, base_off): ref}
+
+        def score(m):
+            gf, pw = m["gflops"], max(1.0, m["power_w"])
+            return gf if obj == "perf" else (gf * gf / pw if obj == "edp" else gf / pw)
+
+        for off in offs:
+            best_here = None
+            for pct in g["pl_grid"]:
                 if self.stopped():
-                    return
-                m = probe(pct)
-                if not m:
-                    fail_at = pct
                     break
-                eff = m["gflops"] / max(1.0, m["power_w"])
-                if pct == -5 and ref_pw - m["power_w"] < 5 and int(g["pl_floor_pct"]) < -5:
-                    # v3.5.9 (owner log 2026-11-24 10:57: -5 % saved 3 W, the run before -10 % saved 15 W): -5 % can sit
-                    # just above the card's draw – look one step further before giving up instead of keeping 0 % at once
-                    self.log(f"    -> -5 %: only {ref_pw - m['power_w']:.0f} W less – checking {int(g['pl_floor_pct']) if int(g['pl_floor_pct']) >= -10 else -10} % too...")
+                if (pct, off) in pts:
+                    best_here = pts[(pct, off)]
                     continue
-                if pct == -10 and ref_pw - m["power_w"] < 5 and best == 0:
-                    self.log(f"    -> -10 %: only {ref_pw - m['power_w']:.0f} W less – the undervolted card is below the limit anyway; keeping 0 %.")
-                    fail_at = None
+                if setp(pct, off) is None:
+                    continue                                      # power limit outside the driver's range
+                m = measure()
+                if not m:
+                    self.log(f"    -> {pct:+d} % | {off:+d} MHz: driver reset / no reading – not usable")
+                    self.apply()
                     break
-                ok_speed, ok_eff = m["gflops"] >= need, eff >= best_eff * 0.995
-                self.log(f"    -> {pct:+d} %: {m['gflops']:.1f} GFLOPS at {m['power_w']:.0f} W "
-                         f"({(m['gflops'] / ref_gf - 1) * 100:+.1f} %, {eff:.2f} GF/W)"
-                         + (" [OK]" if ok_speed and ok_eff else (" – too slow" if not ok_speed else " – no efficiency gain")))
-                if not ok_speed:
-                    fail_at = pct
-                    break
-                if ok_eff or m["power_w"] < best_m["power_w"] - 6:
-                    best, best_m, best_eff = pct, m, max(best_eff, eff)
-            if fail_at is not None and not self.stopped():
-                for pct in range(best - 1, fail_at, -1):          # 1 % steps at the edge
-                    m = probe(pct)
-                    if not m:
-                        break
-                    eff = m["gflops"] / max(1.0, m["power_w"])
-                    ok = m["gflops"] >= need and eff >= best_eff * 0.995
-                    self.log(f"    -> {pct:+d} %: {m['gflops']:.1f} GFLOPS at {m['power_w']:.0f} W ({eff:.2f} GF/W)"
-                             + (" [OK]" if ok else " – stop"))
-                    if not ok:
-                        break
-                    best, best_m, best_eff = pct, m, max(best_eff, eff)
-        self.p.smart_set_power(best)
-        self.power = best
-        loss = (best_m["gflops"] / ref_gf - 1) * 100
-        self.pl_result = {"pct": best, "pwr0": int(ref_pw), "pwr": int(min(best_m["power_w"], ref_pw) if best < 0 else best_m["power_w"]),
-                          "loss": round(loss, 1)}
-        self.log(f"[OK] Power limit {best:+d} %: {ref_pw:.0f} W -> {self.pl_result['pwr']} W, speed {loss:+.1f} %.")
+                pts[(pct, off)] = m
+                loss = 1 - m["gflops"] / ref["gflops"]
+                self.log(f"    -> {pct:+d} % | {off:+d} MHz: {m['gflops']:.1f} GFLOPS | {m['clock_mhz']} MHz at {m['power_w']:.0f} W "
+                         f"({-loss * 100:+.1f} % speed, {m['gflops'] / max(1.0, m['power_w']):.2f} GF/W)")
+                if obj == "perf":
+                    if best_here and m["gflops"] < best_here["gflops"] * 1.003:
+                        break                                     # more power limit adds nothing at this clock
+                elif loss > max_loss + 0.02:
+                    break                                         # any lower limit is only slower
+                if not best_here or score(m) > score(best_here):
+                    best_here = m
+            if obj == "perf" and off > base_off and best_here and \
+                    max(m["gflops"] for k, m in pts.items() if k[1] != off) >= best_here["gflops"] * 0.999:
+                break                                             # a higher clock gave nothing – do not go further up
+
+        # Pareto filter + goal metric + noise-aware tie-break
+        feas = {k: m for k, m in pts.items() if obj == "perf" or 1 - m["gflops"] / ref["gflops"] <= max_loss + 0.003}
+        front = {k: m for k, m in feas.items() if not any(o is not m and o["gflops"] >= m["gflops"] * 1.002
+                                                         and o["power_w"] <= m["power_w"] - 3 for o in feas.values())}
+        top = max(score(m) for m in front.values())
+        tol = 0.004 if obj == "perf" else 0.01
+        near = [k for k, m in front.items() if score(m) >= top * (1 - tol)]
+        if obj == "edp":
+            pick = max(near, key=lambda k: front[k]["gflops"])
+        else:
+            pick = min(near, key=lambda k: front[k]["power_w"])  # Max FPS / Quiet: equal speed -> less power
+        # Refinement along the clock axis (owner logs 2026-11-24 18:42 / 19:09): the coarse grid left gains on the table –
+        # Quiet & cool: -200 MHz -5.7 % at 216 W, -400 MHz -11.7 % at 167 W (just over the 10 % limit, 44 vs 37 GF/W);
+        # Max FPS: +200 MHz still gave +1.7 % over +100 MHz. Speed-per-watt goals have their optimum AT the speed limit,
+        # so bisect the offset towards it (2 extra points); Max FPS tries one more +100 MHz step while it still pays.
+        if self._clk_info.get("supported") and not self.stopped():
+            pct0, off0 = pick
+            hi = int(self._clk_info.get("max", 0)) if self._clk_info.get("mode") == "offset" else 300
+            if obj in ("eff", "edp"):
+                better = [k for k, m in pts.items() if k[1] < off0 and k not in feas and score(m) > score(pts[pick])]
+                if better:
+                    lo_off, hi_off = off0, max(k[1] for k in better)          # lo_off feasible, hi_off too slow
+                    for _ in range(2):
+                        mid = int(round((lo_off + hi_off) / 2 / 25.0) * 25)
+                        if mid in (lo_off, hi_off) or self.stopped():
+                            break
+                        if (pct0, mid) in pts:
+                            m = pts[(pct0, mid)]                 # already measured in the grid
+                        else:
+                            if setp(pct0, mid) is None:
+                                break
+                            m = measure()
+                            if not m:
+                                self.apply()
+                                break
+                            pts[(pct0, mid)] = m
+                        loss = 1 - m["gflops"] / ref["gflops"]
+                        ok = loss <= max_loss + 0.003
+                        self.log(f"    -> refine {pct0:+d} % | {mid:+d} MHz: {m['gflops']:.1f} GFLOPS at {m['power_w']:.0f} W "
+                                 f"({-loss * 100:+.1f} % speed, {m['gflops'] / max(1.0, m['power_w']):.2f} GF/W)"
+                                 + (" [OK]" if ok else " – too slow"))
+                        if ok:
+                            lo_off = mid
+                            if score(m) > score(pts[pick]):
+                                pick = (pct0, mid)
+                        else:
+                            hi_off = mid
+            elif obj == "perf" and off0 > 0 and off0 == max(k[1] for k in pts) and off0 + 100 <= min(hi, 300):
+                prev = [m["gflops"] for k, m in pts.items() if k[1] < off0]
+                if prev and pts[pick]["gflops"] >= max(prev) * 1.01:
+                    nxt = off0 + 100
+                    if setp(pct0, nxt) is not None:
+                        m = measure()
+                        if m:
+                            pts[(pct0, nxt)] = m
+                            gain = m["gflops"] >= pts[pick]["gflops"] * 1.004
+                            self.log(f"    -> extend {pct0:+d} % | {nxt:+d} MHz: {m['gflops']:.1f} GFLOPS | {m['clock_mhz']} MHz at "
+                                     f"{m['power_w']:.0f} W" + (" [GAIN]" if gain else " – no extra speed"))
+                            if gain:
+                                pick = (pct0, nxt)
+                        else:
+                            self.apply()
+        pct, off = pick
+        best_m = pts[pick]
+        self.p.smart_set_power(pct)
+        if self._clk_info.get("supported") and (off != base_off or self.cap is not None):
+            self.cap, self.cap_mhz = self.clock_value(off), off
+        self.apply()
+        self.power = pct
+        loss = (best_m["gflops"] / ref["gflops"] - 1) * 100
+        self.pl_result = {"pct": pct, "pwr0": int(ref["power_w"]), "pwr": int(best_m["power_w"]), "loss": round(loss, 1),
+                          "clock_off": off, "objective": obj, "points": len(pts)}
+        self.log(f"[OK] {g['label']}: power limit {pct:+d} %, max clock {off:+d} MHz – {ref['power_w']:.0f} W -> "
+                 f"{best_m['power_w']:.0f} W, speed {loss:+.1f} %, {best_m['gflops'] / max(1.0, best_m['power_w']):.2f} GF/W "
+                 f"(was {ref['gflops'] / max(1.0, ref['power_w']):.2f}; {len(pts)} points measured, {len(front)} Pareto-optimal).")
 
     # ------------------------------------------------------------------------------------------ main entry
     def search(self):
@@ -1222,6 +1439,7 @@ class SmartEngine:
         if not self.tool:
             self.result = {"reason": "no_tool"}
             return None
+        self.hang_guard()
         self.plan()
         self.enter("selfcheck")
         ok = self.selfcheck()
@@ -1271,16 +1489,16 @@ class SmartEngine:
                 self.core_soak_min = max(getattr(self, "core_soak_min", -999), hold)
             self.vram = vram
         # 4. power limit (goal-aware) at the current values (+10 mV core headroom)
-        self.apply(max(min(0, b + 10), getattr(self, "core_soak_min", -999)), vram)
+        self.apply(max(min(0, b + 10), self.core_floor(vram) or -999), vram)
         self.enter("power")
-        self.log("Step 3/4: power limit...")
+        self.log("Step 3/4: power limit + max clock for the goal...")
         self.search_power()
         if self.stopped():
             self.result = {"reason": "stopped"}
             return None
         # 5. refine the voltage at the final memory clock and power limit
         self.enter("refine")
-        self.log("Step 4/4: re-checking the voltage edge at the final VRAM clock and power limit (2 mV steps)...")
+        self.log("Step 4/4: re-checking the voltage edge at the final VRAM clock, power limit and max clock (2 mV steps)...")
         start = min(0, b + 8)
         b2 = self.search_uv(start, refine=True)
         if b2 is None:
@@ -1326,7 +1544,7 @@ class SmartEngine:
             self.log(f"[!] No wrong result down to the preset floor ({self.uv_floor} mV) and no AI soak available -> "
                      f"+{extra} mV extra reserve = {final_uv} mV. On the author's card AI apps produced wrong results "
                      "~35 mV above the floor. With the optional ROCm + PyTorch probe the edge is measured and only a small reserve is needed.")
-        floor_core = getattr(self, "core_soak_min", None)
+        floor_core = self.core_floor(vram)
         if floor_core is not None and final_uv < floor_core:
             self.log(f"Combined memory + graphics load needed at least {floor_core} mV -> final voltage {final_uv} -> {floor_core} mV.")
             final_uv = floor_core

@@ -18,7 +18,7 @@ import smart_engine
 CREATE_NO_WINDOW = 0x08000000
 
 APP_NAME = "RDNA 4 Sweet-Spot Tuner"
-APP_VERSION = "v3.5.11"
+APP_VERSION = "v3.5.12"
 APP_AUTHOR = "Patrik Mozejko (SpawnItems)"
 APP_COPYRIGHT = "© 2026 Patrik Mozejko · MIT License"
 GITLAB_REPO_URL = "https://gitlab.com/spawnitems-group/sweetspot-tuner"
@@ -51,9 +51,9 @@ F_VALUE = ("Bahnschrift", 16, "bold")
 F_MONO = ("Cascadia Mono", 9)
 
 GOALS = [
-    ("gamer", "Max FPS", "As fast as possible. The card may use a bit more power."),
-    ("balanced", "Balanced", "Recommended. Same speed, less power and heat."),
-    ("efficiency", "Quiet & cool", "Lowest power, heat and fan noise – at most 2 % slower."),
+    ("gamer", "Max FPS", "Fastest result: higher power limit and – with Maximum – a higher max clock. Uses more power."),
+    ("balanced", "Balanced", "Recommended. Best speed per watt with at most 3 % less speed (energy-delay optimum)."),
+    ("efficiency", "Quiet & cool", "Least energy per frame: much less power, heat and fan noise – up to 10 % slower."),
 ]
 PRESETS = [
     ("rock_solid", "Safest", "Biggest safety margin. Best if you game or run AI apps every day."),
