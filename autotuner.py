@@ -1155,6 +1155,25 @@ class RDNA4AutoTuner:
                 return
             time.sleep(1.5)
 
+    def ab_compute(self, final_uv, final_vram):
+        """v3.5.11 (owner logs 2026-11-24: factory measured at the START on a 48-55 °C card, tuned at the END on a hot card
+        -> "265 -> 270 W, +1.3 %" although the power-limit step had just measured 296 -> 269 W). Measure factory and tuned
+        back to back at the same temperature, so the result compares like with like."""
+        self.call_bridge(["--reset"], quiet=True)          # factory values (the fan curve is re-applied by call_bridge)
+        time.sleep(0.8)
+        self.cooldown_gate(target_c=64.0, max_wait_sec=15)
+        _, s_clk, s_pwr, s_gf = self.run_gpu_validation_pass(6, mode="core_uv")
+        self.call_bridge(["--set-uv", final_uv])
+        self.call_bridge(["--set-vram", final_vram, self.ft])
+        if self.clock_cap is not None:
+            self.call_bridge(["--set-clock", self.clock_cap], quiet=True)
+        self.reapply_power()
+        time.sleep(0.8)
+        self.cooldown_gate(target_c=64.0, max_wait_sec=15)
+        _, f_clk, f_pwr, f_gf = self.run_gpu_validation_pass(6, mode="core_uv")
+        self.log(f"    -> same-temperature comparison: factory {s_gf} GFLOPS at {s_pwr} W | tuned {f_gf} GFLOPS at {f_pwr} W")
+        return (s_clk, s_pwr, s_gf), (f_clk, f_pwr, f_gf)
+
     def reapply_power(self):
         """A driver reset also resets the power limit - put the chosen limit back."""
         if self.power_limit != 0:
@@ -1653,7 +1672,24 @@ Remove-Item $canary -Force -ErrorAction SilentlyContinue
         return True
 
     def smart_measure(self, seconds):
-        ok, clk, pwr, gf = self.run_gpu_validation_pass(int(seconds), mode="combined_burnin")
+        # v3.5.11 (owner 2026-11-24 12:27: hung for 12+ min at "Step 3/4: power limit" with -75 mV / 2858 MHz, card idle
+        # at 55 W): the in-process graphics measurement has no timeout – a driver hang blocked the whole tuner. Run it in
+        # a worker thread with a deadline; a hang counts as "not stable" and the engine resets the card.
+        box = {}
+
+        def work():
+            try:
+                box["r"] = self.run_gpu_validation_pass(int(seconds), mode="combined_burnin")
+            except Exception as e:
+                box["e"] = e
+        th = threading.Thread(target=work, daemon=True)
+        th.start()
+        th.join(float(seconds) + 45.0)
+        if th.is_alive() or "r" not in box:
+            self.log("[!] The power measurement did not finish (driver hang / reset) – counted as NOT stable at these values.")
+            self.measure_hung = True
+            return {"ok": False, "gflops": 0, "power_w": 0, "clock_mhz": 0, "hung": True}
+        ok, clk, pwr, gf = box["r"]
         return {"ok": bool(ok) and gf > 0, "gflops": gf, "power_w": pwr, "clock_mhz": clk}
 
     def smart_ai_soak(self, seconds):
@@ -2304,7 +2340,10 @@ Remove-Item $canary -Force -ErrorAction SilentlyContinue
                 time.sleep(0.8)
                 self.cooldown_gate(target_c=64.0, max_wait_sec=15)
                 self.log("Phase 3b: Measuring final Hot-GPU 1:1 Compute & Thermal GDDR6 ECC Verification...")
-                _, final_clk, final_pwr, final_gflops = self.run_gpu_validation_pass(6, mode="core_uv")
+                (s_clk, s_pwr, s_gf), (final_clk, final_pwr, final_gflops) = self.ab_compute(final_uv, final_vram)
+                if s_gf > 0 and s_pwr > 0:                # compare with factory at the SAME temperature (v3.5.11)
+                    base_clk, base_pwr, base_gflops = s_clk, s_pwr, s_gf
+                    base_eff = round(base_gflops / max(1.0, base_pwr), 2)
                 _, _, _, final_bw_gbps = self.run_gpu_validation_pass(4, mode="vram_ecc")
 
                 # CRITICAL POST-BURN-IN THERMAL ECC CHECK:
@@ -2411,6 +2450,17 @@ Remove-Item $canary -Force -ErrorAction SilentlyContinue
 
         except Exception:
             self.log(f"[FATAL CRASH]\n{traceback.format_exc()}")
+            # v3.5.11 (Reddit, tsoltan): after a crash the last TEST value (raw edge, no reserve) stayed applied.
+            # Reset like every other failure exit – not smart_reset(), which re-applies the searched power limit.
+            try:
+                res = self.call_bridge(["--reset"], quiet=True)
+                if isinstance(res, dict) and "error" in res:
+                    self.log("[!] Could not reset the card automatically – press 'Undo – back to factory' "
+                             "(or 'Reset' in AMD Adrenalin) before you play.")
+                else:
+                    self.log("Card reset to factory values after the crash – nothing from this run is applied.")
+            except Exception:
+                self.log("[!] Could not reset the card automatically – press 'Undo – back to factory' (or 'Reset' in AMD Adrenalin).")
             self.open_log_on_failure()
             return False
 

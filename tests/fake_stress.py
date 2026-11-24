@@ -10,6 +10,9 @@ p_fail = 0.0
 if uv < edge: p_fail = min(1.0, 0.25 + (edge - uv) * 0.2)
 elif uv < edge + 3: p_fail = 0.08
 if t in ("vram","suite","selfcheck") and vram and vram > vedge: p_fail = max(p_fail, 0.9)
+# SIM_VRAM_CORE_EDGE (v3.5.11): the long hot VRAM soak fails with the core below this voltage – even at the factory clock
+core_edge = os.environ.get("SIM_VRAM_CORE_EDGE")
+if core_edge and t == "vram" and sec >= 60 and uv < int(core_edge): p_fail = 1.0
 time.sleep(0.02)
 fail = random.random() < p_fail
 mat = "disabled" if "--no-mat" in a else ("fp16" if "--mat-f16" in a else "wmma")
@@ -23,7 +26,13 @@ if t == "vram" and sec >= 60 and vram and vram > hot_edge:
     n = int(open(hs).read()) if os.path.exists(hs) else 0
     open(hs, "w").write(str(n + 1))
     if n >= 1: bw *= 0.98          # GPU-timed read pass: well below 1 % noise
-res = {"ok": not fail, "errors": 3 if fail else 0, "rt": "ok", "parts": {"vram" if (vram and vram > vedge) else "boost": 3 if fail else 0},
+# SIM_GFX_CORE (v3.5.11): short VRAM steps above the factory clock fail in the graphics load while the core is below this voltage
+gfx_core = os.environ.get("SIM_GFX_CORE")
+gfx_hit = bool(gfx_core and t == "vram" and sec < 60 and vram and vram > 2500 and uv < int(gfx_core))
+ref_core = os.environ.get("SIM_REF_CORE")   # the VRAM reference at the factory clock fails while the core is below this
+if ref_core and t == "vram" and sec < 60 and (vram or 2500) <= 2500 and uv < int(ref_core): gfx_hit = True
+if gfx_hit: fail = True
+res = {"ok": not fail, "errors": 3 if fail else 0, "rt": "ok", "parts": ({"gfx": 3} if gfx_hit else {"vram" if (vram and vram > vedge) else "boost": 3 if fail else 0}),
        "vram_gbps": bw, "vram_gb": 12.0, "info": {"gpu":"SIM","cus":64,"vram_total_gb":16,"vram_budget_gb":15,"vram_used_gb":1,"ray_query":True}}
 res["mat"] = mat
 res["gemm"] = "disabled" if "--no-gemm" in a else ("unsupported" if os.environ.get("SIM_NO_GEMM") == "1" else "ok")

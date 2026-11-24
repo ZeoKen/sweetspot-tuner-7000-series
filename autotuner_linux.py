@@ -414,6 +414,23 @@ class RDNA4LinuxAutoTuner:
     def smart_clock_cap_info(self):
         return self.bridge.clock_cap_info()
 
+    def ab_compute(self, final_uv, final_vram):
+        """v3.5.11 (owner logs 2026-11-24: factory measured at the START on a 48-55 °C card, tuned at the END on a hot card
+        -> "265 -> 270 W, +1.3 %" although the power-limit step had just measured 296 -> 269 W). Measure factory and tuned
+        back to back at the same temperature, so the result compares like with like."""
+        self.bridge.reset()
+        time.sleep(0.8)
+        _, s_clk, s_pwr, s_gf = self.run_egl_validation_pass(6, mode="core_uv")
+        self.bridge.apply_tuning(final_uv, final_vram)
+        if self.clock_cap is not None:
+            self.bridge.set_clock_cap(self.clock_cap)
+        if int(getattr(self, "power_limit", 0) or 0) != 0:
+            self.bridge.set_power_limit(int(self.power_limit))
+        time.sleep(0.8)
+        _, f_clk, f_pwr, f_gf = self.run_egl_validation_pass(6, mode="core_uv")
+        self.log(f"    -> same-temperature comparison: factory {s_gf} GFLOPS at {s_pwr} W | tuned {f_gf} GFLOPS at {f_pwr} W")
+        return (s_clk, s_pwr, s_gf), (f_clk, f_pwr, f_gf)
+
     def smart_set_power(self, pct):
         if int(pct) == 0:
             res = self.bridge.set_power_limit(0)
@@ -425,7 +442,24 @@ class RDNA4LinuxAutoTuner:
         return True
 
     def smart_measure(self, seconds):
-        ok, clk, pwr, gf = self.run_egl_validation_pass(int(seconds), mode="combined_burnin")
+        # v3.5.11 (owner 2026-11-24 12:27: hung for 12+ min at "Step 3/4: power limit" with -75 mV / 2858 MHz, card idle
+        # at 55 W): the in-process graphics measurement has no timeout – a driver hang blocked the whole tuner. Run it in
+        # a worker thread with a deadline; a hang counts as "not stable" and the engine resets the card.
+        box = {}
+
+        def work():
+            try:
+                box["r"] = self.run_egl_validation_pass(int(seconds), mode="combined_burnin")
+            except Exception as e:
+                box["e"] = e
+        th = threading.Thread(target=work, daemon=True)
+        th.start()
+        th.join(float(seconds) + 45.0)
+        if th.is_alive() or "r" not in box:
+            self.log("[!] The power measurement did not finish (driver hang / reset) – counted as NOT stable at these values.")
+            self.measure_hung = True
+            return {"ok": False, "gflops": 0, "power_w": 0, "clock_mhz": 0, "hung": True}
+        ok, clk, pwr, gf = box["r"]
         return {"ok": bool(ok) and gf > 0, "gflops": gf, "power_w": pwr, "clock_mhz": clk}
 
     def smart_ai_soak(self, seconds):
@@ -1216,7 +1250,10 @@ WantedBy=multi-user.target
         self.save_state()
 
         self.log("Phase 3b: Measuring final Hot-GPU 1:1 Compute & Differential GDDR6 ECC Verification...")
-        _, final_clk, final_pwr, final_gflops = self.run_egl_validation_pass(6, mode="core_uv")
+        (s_clk, s_pwr, s_gf), (final_clk, final_pwr, final_gflops) = self.ab_compute(final_uv, final_vram)
+        if s_gf > 0 and s_pwr > 0:                        # compare with factory at the SAME temperature (v3.5.11)
+            base_clk, base_pwr, base_gflops = s_clk, s_pwr, s_gf
+            base_eff = round(base_gflops / max(1.0, base_pwr), 2)
         _, _, _, final_bw = self.run_egl_validation_pass(4, mode="vram_ecc")
 
         expected_bw = self.state["peak_bw_gbps"] - ((vram_guard / 25.0) * 5.8)
@@ -1305,7 +1342,22 @@ if __name__ == "__main__":
     preset = {"stable": "rock_solid", "standard": "balanced"}.get(args.preset, args.preset)
     goal = {"performance": "gamer"}.get(args.goal, args.goal)
     power_mode = args.power or ("manual" if args.power_limit else "auto")
-    RDNA4LinuxAutoTuner(safety_mode=preset, power_limit=args.power_limit, log_fan=args.log_fan,
-                        ai_python=args.ai_python, persist=not args.no_persist, experimental_legacy=args.experimental_legacy,
-                        power_mode=power_mode, goal_mode=goal, use_clock_cap=args.clock_cap and not args.no_clock_cap,
-                        smart_mode=not args.classic, assume_yes=args.yes, boost_limit_stock=args.no_boost_above_stock, vram_only_min=args.vram_only).run()
+    t = RDNA4LinuxAutoTuner(safety_mode=preset, power_limit=args.power_limit, log_fan=args.log_fan,
+                            ai_python=args.ai_python, persist=not args.no_persist, experimental_legacy=args.experimental_legacy,
+                            power_mode=power_mode, goal_mode=goal, use_clock_cap=args.clock_cap and not args.no_clock_cap,
+                            smart_mode=not args.classic, assume_yes=args.yes, boost_limit_stock=args.no_boost_above_stock, vram_only_min=args.vram_only)
+    try:
+        t.run()
+    except KeyboardInterrupt:
+        raise
+    except Exception:
+        # v3.5.11 (Reddit, tsoltan): never leave the last TEST value applied after a crash
+        import traceback
+        t.log(f"[FATAL CRASH]\n{traceback.format_exc()}")
+        try:
+            res = t.bridge.reset()
+            t.log("[!] Could not reset the card – reset it manually." if isinstance(res, dict) and "error" in res
+                  else "Card reset to factory values after the crash – nothing from this run is applied.")
+        except Exception:
+            t.log("[!] Could not reset the card – reset it manually.")
+        sys.exit(1)

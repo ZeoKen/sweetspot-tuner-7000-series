@@ -415,7 +415,7 @@ class SmartEngine:
             self.cfg["ai_s"] = 0
             why = ("ROCm/PyTorch not installed" if not text else text) if v == "skip" else f"{v}: {text}"
             self.log("Optional AI soak not used (" + why + ").")
-            if v == "skip" and text:
+            if v == "skip" and "busy" in (text or ""):   # v3.5.11 (Reddit, tsoltan): only when a port is really busy
                 # v3.5.6 log 18:03: the AI Studio / ComfyUI was running -> soak skipped, but the log said "not installed"
                 self.log("[!] An AI app is using the GPU – close the AI Studio / ComfyUI and re-run: without the AI soak "
                          "the result is NOT verified for AI work (on the author's card the AI edge was ~25 mV higher).")
@@ -711,7 +711,7 @@ class SmartEngine:
                 break                                   # one hit is enough – next step
         return bad
 
-    def search_vram(self):
+    def search_vram(self, core_override=None):
         if not self.vram_oc:
             self.log("VRAM search skipped (VRAM overclock off).")
             return self.base_vram
@@ -719,7 +719,7 @@ class SmartEngine:
         # core -80 mV -> 2553 MHz); the errors came from the graphics load at the higher memory clock ("gfx"), i.e. the
         # undervolted core x memory clock combination. Hold the core where the RESULT will roughly be (edge + preset
         # reserve + 8 mV) – the final combination is verified in the hardening anyway.
-        core = min(0, self.uv + int(self.cfg["uv_guard"]) + 8)
+        core = min(0, self.uv + int(self.cfg["uv_guard"]) + 8) if core_override is None else int(core_override)
         self.log(f"VRAM search: 25 MHz steps with on-GPU pattern test + bandwidth (core held at {core} mV – near the "
                  "final value + headroom)...")
         self.apply(core, self.base_vram)
@@ -753,6 +753,23 @@ class SmartEngine:
             gfx_only = r["verdict"] == "fail" and (r.get("parts") or {}).get("gfx") and not (r.get("parts") or {}).get("vram")
             self.log(f"VRAM {f} MHz: {'[OK] ' if r['verdict'] == 'pass' else '[X] '}{self.short(r)}"
                      + (" – in the graphics load at this memory clock (core voltage x memory clock)" if gfx_only else ""))
+            if gfx_only and core < 0 and f <= self.base_vram + 50 and getattr(self, "_core_raises", 0) < 2:
+                # only right above the factory clock (memory would get stuck at factory); a gfx error after several clean
+                # steps is a real edge of the core x memory combination and keeps the deeper voltage
+                # v3.5.11 (Reddit, tsoltan: VRAM stuck at factory with 32 gfx-only errors at 2543 MHz, the memory patterns
+                # were clean): the core hold comes from the first-pass edge – if that overshot, the core sits right at
+                # its real edge and the graphics load between the patterns fails. Same clock with 10 mV more core:
+                # clean -> the core was to blame, keep the higher hold (and never go below it at the end).
+                self._core_raises = getattr(self, "_core_raises", 0) + 1
+                core = min(0, core + 10)
+                self.apply(core, f)
+                r = self.run("vram", VRAM_STEP_S, ["--fill", 50])
+                bw = r.get("vram_gbps", 0)
+                self.log(f"VRAM {f} MHz with the core at {core} mV: {'[OK] ' if r['verdict'] == 'pass' else '[X] '}{self.short(r)}"
+                         + (" -> the undervolt was to blame, not the memory: core held at this voltage from now on, the "
+                            "final voltage will not go below it." if r["verdict"] == "pass" else ""))
+                if r["verdict"] == "pass":
+                    self.core_soak_min = max(getattr(self, "core_soak_min", -999), core)
             if r["verdict"] != "pass":
                 bad = f
                 break
@@ -807,7 +824,17 @@ class SmartEngine:
             self.log("[!] VRAM overclock could not be confirmed at full fill -> factory memory clock.")
             final = self.base_vram
         elif final > self.base_vram:
+            self._soak_base_fail = False
             final = self.vram_hot_soak(core, final)
+            if self._soak_base_fail and core < 0:
+                new_core = self.core_guard_soak(core)
+                if core_override is None and not self.stopped():
+                    # v3.5.11 (owner: Maximum must not end worse than Standard): the memory edge found with the failing
+                    # core is no memory edge – search the memory again with the core voltage that passed the soak
+                    self.est["vram"] = self.est.get("vram", 0) + (time.time() - self.stage_t0)
+                    self.log(f"Repeating the VRAM search with the core at {new_core} mV (the errors came from the undervolt, "
+                             "not from the memory)...")
+                    return self.search_vram(core_override=new_core)
         self.save_profile(vram_edge=good, vram_bw=round(best_bw, 1))
         return final
 
@@ -837,6 +864,12 @@ class SmartEngine:
                     break
             if not why:
                 self.log(f"[OK] {vram} MHz clean and stable while hot ({min(bws or [0]):.1f}–{max(bws or [0]):.1f} GB/s).")
+                # v3.5.11: remember the deepest core voltage this combined load has passed with (see search(): a final
+                # voltage below it gets its own soak)
+                self.soaked_core = min(getattr(self, "soaked_core", 0), int(core))
+                return vram
+            if getattr(self, "_soak_no_step", False):  # combo_soak: one verdict at exactly these values
+                self._soak_fail = True
                 return vram
             if vram <= self.base_vram:
                 self._soak_base_fail = True           # errors even at the factory memory clock (see combo_soak)
@@ -847,6 +880,24 @@ class SmartEngine:
                 self.p.smart_reset()
         return vram
 
+    def core_guard_soak(self, core):
+        """v3.5.11 (owner log 2026-11-24 11:52, Aggressive): the hot VRAM soak failed at 2543 MHz AND at the factory
+        memory clock (gfx errors, core held at -77 mV) – the search simply went on, and the result became -74 mV. Errors at
+        the factory memory clock mean the UNDERVOLT fails under this combined load (memory traffic + graphics at the power
+        limit), not the memory. Raise the core in 5 mV steps until the soak at the factory memory clock is clean; the final
+        voltage will never be lower than that."""
+        self.log("[!] Wrong results in the hot VRAM soak even at the factory memory clock – the undervolt fails under this "
+                 "combined load, not the memory. Raising the core voltage until it is clean...")
+        while core < 0 and not self.stopped():
+            core = min(0, core + 5)
+            self._soak_base_fail = False
+            self.vram_hot_soak(core, self.base_vram)
+            if not self._soak_base_fail:
+                break
+        self.core_soak_min = core
+        self.log(f"    -> clean at {core} mV: the final voltage will not go below {core} mV.")
+        return core
+
     def combo_soak(self, uv, vram):
         """v3.5.9 (owner log 2026-11-24 10:52): the VRAM test failed at the FACTORY memory clock with the core held at
         -70 mV (errors in the graphics load between the memory patterns), so the VRAM search and its hot soak ran with
@@ -854,7 +905,24 @@ class SmartEngine:
         day before exactly this kind of combination (core -65 mV, 2793/2768 MHz) failed the hot soak in minute 2. Now the
         final combination gets the same hot VRAM soak: wrong results -> 25 MHz lower; wrong results even at the factory
         memory clock -> the core voltage is too low under this load -> +5 mV and the soak starts again."""
-        self.log(f"Hot VRAM soak at the FINAL values ({uv} mV | {vram} MHz) – the VRAM search ran with the core at 0 mV...")
+        self.log(f"Hot VRAM soak at the FINAL values ({uv} mV | {vram} MHz)...")
+        # v3.5.11: gfx errors under this combined load come from the core (they persist at the factory memory clock),
+        # so first raise the core (up to 3 x 5 mV) at the SAME memory clock before giving up memory speed.
+        for _ in range(3):
+            if self.stopped():
+                return uv, vram
+            self._soak_no_step, self._soak_fail = True, False
+            try:
+                self.vram_hot_soak(uv, vram)
+            finally:
+                self._soak_no_step = False
+            if not self._soak_fail:
+                return uv, vram
+            uv = min(0, uv + 5)
+            self.log(f"    -> wrong results at the final values: core voltage +5 mV -> {uv} mV (memory stays at {vram} MHz)")
+            if uv == 0:
+                break
+        # still failing: the old path – memory steps down; errors even at the factory clock raise the core further
         for _ in range(8):
             if self.stopped():
                 return uv, vram
@@ -1055,6 +1123,10 @@ class SmartEngine:
         refs = [m for m in (self.p.smart_measure(6) for _ in range(2)) if m.get("ok") and m.get("gflops")]
         if not refs:
             self.log("[!] Power limit: reference measurement failed – staying at 0 %.")
+            if getattr(self.p, "measure_hung", False):
+                self.p.smart_reset()
+                time.sleep(2.0)
+                self.apply()
             return
         ref_gf = sum(m["gflops"] for m in refs) / len(refs)
         ref_pw = sum(m["power_w"] for m in refs) / len(refs)
@@ -1066,7 +1138,14 @@ class SmartEngine:
                 return None
             time.sleep(1.0)
             m = self.p.smart_measure(6)
-            if not m.get("ok") or self.p.smart_driver_reset_since(time.time() - 12):
+            if m.get("ok") and not m.get("hung"):
+                # v3.5.11 (owner log 14:24: -5 % read 297 W, -10 % 265 W, -1 % 278 W, -2 % 287 W – the 6 s cross-load
+                # reading scatters by ±15 W): average two readings per step so noise does not pick the limit
+                m2 = self.p.smart_measure(6)
+                if m2.get("ok") and m2.get("gflops"):
+                    m = {**m, "gflops": (m["gflops"] + m2["gflops"]) / 2, "power_w": (m["power_w"] + m2["power_w"]) / 2,
+                         "clock_mhz": max(m.get("clock_mhz", 0), m2.get("clock_mhz", 0))}
+            if not m.get("ok") or self.p.smart_driver_reset_since(time.time() - 20):
                 self.p.smart_reset()
                 time.sleep(2.0)
                 self.apply()
@@ -1183,8 +1262,16 @@ class SmartEngine:
         if self.stopped():
             self.result = {"reason": "stopped"}
             return None
+        # v3.5.11 (owner log 12:22-12:27): the memory search ran with the core at 0 mV (fallback) and found 2858 MHz;
+        # the power step then applied -75 mV + 2858 MHz and the measurement hung the driver. Check that combination with
+        # the protected hot soak FIRST (subprocess with timeout), before any in-process measurement runs on it.
+        if getattr(self, "vram_core_fallback", False) and self.vram_oc and vram > self.base_vram:
+            hold, vram = self.combo_soak(min(0, b + 10), vram)
+            if hold > min(0, b + 10):
+                self.core_soak_min = max(getattr(self, "core_soak_min", -999), hold)
+            self.vram = vram
         # 4. power limit (goal-aware) at the current values (+10 mV core headroom)
-        self.apply(min(0, b + 10), vram)
+        self.apply(max(min(0, b + 10), getattr(self, "core_soak_min", -999)), vram)
         self.enter("power")
         self.log("Step 3/4: power limit...")
         self.search_power()
@@ -1202,8 +1289,9 @@ class SmartEngine:
             # v3.5.9 (Reddit, staticm00nlight: -108 mV with -17 % PL crashed the Stellar Blade demo): with a lower power
             # limit the test load runs at lower clocks, so the edge LOOKS deeper. In a game the card still boosts to full
             # clock in light scenes at that voltage. The re-check may only move the edge UP (safer), never down.
-            self.log(f"    -> re-check reached {b2} mV with the final memory clock / power limit – keeping the edge found "
-                     f"at full power ({b} mV): a lower power limit must not buy a deeper undervolt (games boost higher).")
+            self.log(f"    -> re-check reached {b2} mV with the final memory clock / power limit – keeping the first edge ({b} mV): "
+                     + ("a lower power limit must not buy a deeper undervolt (games boost higher)." if (self.power or 0) < 0
+                        else "the re-check may only make the result safer, never deeper."))
             b2 = b
         elif b2 != b:
             self.log(f"    -> edge moved {b} -> {b2} mV with the final memory clock / power limit.")
@@ -1238,9 +1326,18 @@ class SmartEngine:
             self.log(f"[!] No wrong result down to the preset floor ({self.uv_floor} mV) and no AI soak available -> "
                      f"+{extra} mV extra reserve = {final_uv} mV. On the author's card AI apps produced wrong results "
                      "~35 mV above the floor. With the optional ROCm + PyTorch probe the edge is measured and only a small reserve is needed.")
+        floor_core = getattr(self, "core_soak_min", None)
+        if floor_core is not None and final_uv < floor_core:
+            self.log(f"Combined memory + graphics load needed at least {floor_core} mV -> final voltage {final_uv} -> {floor_core} mV.")
+            final_uv = floor_core
         final_uv = self.ai_edge_probe(final_uv)
         self.limit_boost_to_stock(final_uv, vram)
-        combo = bool(getattr(self, "vram_core_fallback", False)) and self.vram_oc and vram > self.base_vram
+        # v3.5.11 (owner logs 11:12 Standard vs 12:45 Maximum): Standard ended at -67 mV although its hot VRAM soak only
+        # ran with the core at -65 mV; Maximum then showed that this card fails the same combined load at -67 mV. Any final
+        # voltage deeper than the deepest soaked core gets the soak at the final values too (also at the factory clock).
+        soaked = getattr(self, "soaked_core", None)
+        combo = (bool(getattr(self, "vram_core_fallback", False)) and self.vram_oc and vram > self.base_vram) or \
+            (soaked is not None and final_uv < soaked)
         self.enter("harden", extra_s=(int(self.cfg.get("vram_soak_min", 1)) + 1) * 64 if combo else 0)
         if combo:
             final_uv, vram = self.combo_soak(final_uv, vram)
