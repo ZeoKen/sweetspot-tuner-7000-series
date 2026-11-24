@@ -1,4 +1,10 @@
-## [v3.5.9] - 2026-11-24 (hotfix)
+## [v3.5.10] - 2026-11-24 (not published yet)
+From the owner's first v3.5.9 run (log 2026-11-24 10:46, Standard / Balanced, RX 9070 XT): −67 mV, 2793 MHz Fast Timing, power limit 0 %, compute +3.6 %, memory bandwidth +9.9 %, efficiency +0.6 % (8 W more).
+- **Hot VRAM soak at the FINAL values.** In that run the VRAM test failed at the factory memory clock with the core held at −70 mV (errors in the graphics load between the memory patterns), so the VRAM search and its hot soak ran with the core at 0 mV. The final −67 mV + 2793 MHz then only got the 120 s hardening suite – the day before, the same kind of combination (core −65 mV, 2793 / 2768 MHz) failed the hot soak in minute 2. Now the final combination gets the full hot VRAM soak: wrong results → 25 MHz lower; wrong results even at the factory memory clock → +5 mV core and the soak starts again.
+- **Power limit search no longer gives up after −5 %.** "−5 %: only 3 W less – keeping 0 %" – but the run before, −10 % saved 15 W at −0.8 % speed. −5 % can sit just above what the undervolted card draws; the search now checks −10 % before deciding.
+- **Progress shows 100 % when the run is done** (it stayed at "99 %" next to "Done").
+
+## [v3.5.9] - 2026-11-24 (hotfix, published 2026-11-24)
 **Fixed: crash on the first run without ROCm/PyTorch** (Reddit, demanufacture79: `TypeError: int() argument must be ... not 'NoneType'` in `smart_engine.py` line 1187). Without an AI judge the engine reads the extra millivolts that the hardening needed last time from the card profile – on the very first run there is no profile yet, so the value was `None` and the tuning stopped with a fatal crash. This hit practically every new user without ROCm. Now a missing value counts as 0. Checked with the offline simulation (no AI soak, no card profile): runs through to the result.
 
 **Fixed: the power limit could buy a deeper undervolt** (Reddit, staticm00nlight: −108 mV with −17 % power limit crashed the Stellar Blade demo). The last voltage re-check runs with the final power limit; with −17 % the test load runs at lower clocks, so the edge looks deeper – in a game the card still boosts to full clock in light scenes at that voltage. The re-check may now only move the edge up (safer), never below the edge found at full power. The log says when this happens.

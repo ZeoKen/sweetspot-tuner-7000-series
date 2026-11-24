@@ -9,7 +9,7 @@
 
 **Project:** RDNA 4 Sweet-Spot Tuner – free, open-source (MIT) undervolt / VRAM / power-limit / boost-cap tuner for AMD RX 9070 XT, RX 9070, RX 9060 XT (experimental RX 6000/7000). Windows GUI + Linux CLI, always built in parallel.
 **Working folder:** `E:\AI\01_RDNA4_SweetSpot_Tuner_v2` (`01_RDNA4_SweetSpot_Tuner_notinuse` is retired). **Not a git repo** – `Publish_GitLab.bat` copies sources into `Portable_Release/` (a git repo) and pushes to https://gitlab.com/spawnitems-group/sweetspot-tuner .
-**Current version:** `v3.5.8` – **published 2026-11-23** (GitLab release + website; Reddit post `REDDIT_POST_v3.5.8.md`, paste in Reddit's *Markdown editor*) (engine `smart_engine.ENGINE_VERSION = 1.7`, `rdna4_stress` `TOOL_VERSION = 1.8.2`). Owner's reference result (Standard, Balanced, hot): −62 mV · 2743 MHz Fast Timing · −10 % PL (or −72 mV without memory OC) (`app_ui.py` → `APP_VERSION`, `Publish_GitLab.bat` → `VER`, `CHANGELOG.md`; keep in sync).
+**Current version:** `v3.5.9` – **published 2026-11-24** (hotfix; GitLab release + website; release text = `RELEASE_NOTES_v3.5.9.md` + VirusTotal link + SHA-256; app is a folder: exe + `_internal`; v3.5.8 published 2026-11-23, Reddit post `REDDIT_POST_v3.5.8.md`, paste in Reddit's *Markdown editor*) (engine `smart_engine.ENGINE_VERSION = 1.7`, `rdna4_stress` `TOOL_VERSION = 1.8.2`). Owner's reference result (Standard, Balanced, hot): −62 mV · 2743 MHz Fast Timing · −10 % PL (or −72 mV without memory OC) (`app_ui.py` → `APP_VERSION`, `Publish_GitLab.bat` → `VER`, `CHANGELOG.md`; keep in sync).
 
 ## Architecture (v3.5)
 ```
@@ -342,4 +342,21 @@ The **RDNA 4 Sweet-Spot Tuner** is a free, open-source (MIT license), offline-fi
 - Build 10:08 verified on the device: exe 2 MB + `_internal` 24 MB, version resource (SpawnItems, 3.5.9, product name), requireAdministrator, no UPX, `rdna4_stress` 1.8.2; Stability check (factory, 3 min) with the new build: STABLE.
 - Owner chose a certificate with his real name (Certum "Open Source Code Signing": subject "Open Source Developer, <name>"). An alias cannot be part of a personal certificate; "SpawnItems" is shown via the signature description: `Build_Windows.bat` now signs with `/d "RDNA 4 Sweet-Spot Tuner (SpawnItems)" /du <GitLab URL>` (UAC prompt: program name = description, verified publisher = certificate name) and the exe version resource (CompanyName SpawnItems).
 - Open: ADLX SDK licence (proprietary sample code in `rdna4_adlx_bridge.exe`: object-code redistribution only with an EULA containing AMD's Schedule B terms) – the bridge needs its own licence notice; the app stays MIT.
+
+### 2026-11-24 10:35 – Claude – v3.5.9 published by the owner
+- GitLab release v3.5.9 (tag on `main`, commit e9f07df), website on v3.5.9 (download label + JSON-LD). ZIP SHA-256 4c70c8b9ae24a9cac9666983fa778aa999291b2d62ac4a39274777ce9d556103, VirusTotal: 0 detections (https://www.virustotal.com/gui/file/4c70c8b9ae24a9cac9666983fa778aa999291b2d62ac4a39274777ce9d556103); local Malwarebytes scan of the tuner folder: nothing found.
+- Next: Reddit replies (demanufacture79, kaiserdx, staticm00nlight, jamexman, wilhitman, Kad-ffs), report the v3.5.8 false positive to Malwarebytes / Microsoft if still needed, Certum Open Source certificate (owner orders; then `sign_config.bat`), ADLX bridge licence notice, Kad-ffs merge requests (order 2 -> 9 -> 6 -> 3, then 7/10 as options).
+- Reddit post body updated for v3.5.9: `REDDIT_POST_v3.5.9.md` (hotfix block on top with thanks to the reporters, VirusTotal link, "extract the whole ZIP", ~11 MB, re-tune hint for reduced power limit; rest = v3.5.8 text). Title cannot be edited on Reddit; paste in the Markdown editor.
+- New Reddit rejected the edit in its Markdown editor ("We weren't able to process the post body"). Fallback `REDDIT_POST_v3.5.9_safe.md`: same text, ASCII only (no emojis, no Unicode minus/dash/arrows). Preferred route: edit via old.reddit.com.
+
+### 2026-11-24 11:20 – Claude – v3.5.10 (not published) from the owner's first v3.5.9 run
+- Log 10:46 (Standard/Balanced): VRAM reference failed at 2518 MHz with core −70 mV (gfx 8) → `vram_reference_retry` → search + hot soak with core 0 mV → 2793 MHz; final −67 mV + 2793 MHz only got the hardening suite (120 s, passed). 2026-11-23 16:14: core −65 mV + 2793/2768 MHz failed the hot soak in minute 2 (gfx). New `vram_core_fallback` flag + `combo_soak(uv, vram)` (before `harden`, counted in `est["harden"]`): `vram_hot_soak` at the final core voltage; `_soak_base_fail` (errors at the factory memory clock) → +5 mV and again (max 8). Unit-tested with a stub (−67 → −62 → −57 mV).
+- Power limit (down goals): "−5 %: only X W less → keep 0 %" became "check −10 % too"; the 0 % shortcut now needs < 5 W saving at −10 %. Log: −5 % 289 W vs 292 W; the run before −10 % = 279 W (−0.8 % speed).
+- `app_ui.set_phase("completed")`: sets 100 % when the glide is not needed (the 50 ms ticker caps the label at 99 %; screenshot showed "99 %" next to "Done").
+- `APP_VERSION` / `Publish_GitLab.bat` VER v3.5.10, commit message, `RELEASE_NOTES_v3.5.10.md`. Sim balanced no-AI: unchanged result path, exit 0.
+- Website screenshot (`03_SpawnItems_Web_Portal/assets/tuner.webp`, 1200×880) to be replaced with a v3.5.10 screenshot after the next run; Reddit numbers wait for that run.
+
+### 2026-11-24 11:45 – Claude – owner's v3.5.10 run + publish prep
+- Log 11:12 (v3.5.10 build, Standard/Balanced): −67 mV (matrix edge −85 → refine −79 + 12), VRAM search with core −65 mV found the gfx edge at 2718/2703 → 2698 − 25 = 2673 MHz, hot soak clean; PL −5 % = 286 W [OK], −10 % too slow (−1.1 %), −6 % chosen (295 → 280 W); hardening + AI soak clean; final 8252 → 8514 GFLOPS (+3.2 %), 603 → 636 GB/s (+5.4 %), 30.34 → 32.13 GF/W (+5.9 %), 272 → 265 W. UI showed 100 % and "your card now uses 7 W less". (Core-fallback path and the −5 % shortcut were not triggered in this run.)
+- Website: numbers + screenshot from this run (see web context file). Reddit body: `REDDIT_POST_v3.5.10.md` (ASCII, paste rendered/rich text – new Reddit rejected the Markdown edit).
 

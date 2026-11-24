@@ -673,7 +673,8 @@ class SmartEngine:
         if r1["verdict"] == "pass":
             what = "graphics load between the memory patterns" if parts.get("gfx") and not parts.get("vram") else "memory test"
             self.log(f"    -> clean with the core at factory voltage: the UNDERVOLT failed in the {what}, not the memory. "
-                     "VRAM search continues with the core at 0 mV; the final combination is checked in the hardening.")
+                     "VRAM search continues with the core at 0 mV; the final combination gets its own hot VRAM soak.")
+            self.vram_core_fallback = True        # v3.5.9: soak again at the FINAL core voltage (combo_soak)
             return r1, 0
         if int(getattr(self.p, "ft", 0) or 0) and hasattr(self.p, "smart_set_fast_timing"):
             self.p.smart_set_fast_timing(False)
@@ -838,12 +839,34 @@ class SmartEngine:
                 self.log(f"[OK] {vram} MHz clean and stable while hot ({min(bws or [0]):.1f}–{max(bws or [0]):.1f} GB/s).")
                 return vram
             if vram <= self.base_vram:
+                self._soak_base_fail = True           # errors even at the factory memory clock (see combo_soak)
                 return self.base_vram
             vram = max(self.base_vram, vram - 25)
             self.log(f"    -> {why} -> VRAM back to {vram} MHz")
             if "crash" in why or "reset" in why:
                 self.p.smart_reset()
         return vram
+
+    def combo_soak(self, uv, vram):
+        """v3.5.9 (owner log 2026-11-24 10:52): the VRAM test failed at the FACTORY memory clock with the core held at
+        -70 mV (errors in the graphics load between the memory patterns), so the VRAM search and its hot soak ran with
+        the core at 0 mV and found 2793 MHz. The final -67 mV + 2793 MHz then only got the 120 s hardening suite – the
+        day before exactly this kind of combination (core -65 mV, 2793/2768 MHz) failed the hot soak in minute 2. Now the
+        final combination gets the same hot VRAM soak: wrong results -> 25 MHz lower; wrong results even at the factory
+        memory clock -> the core voltage is too low under this load -> +5 mV and the soak starts again."""
+        self.log(f"Hot VRAM soak at the FINAL values ({uv} mV | {vram} MHz) – the VRAM search ran with the core at 0 mV...")
+        for _ in range(8):
+            if self.stopped():
+                return uv, vram
+            self._soak_base_fail = False
+            v = self.vram_hot_soak(uv, vram)
+            if not self._soak_base_fail:
+                return uv, v
+            uv = min(0, uv + 5)
+            self.log(f"    -> wrong results even at the factory memory clock: core voltage too low under this load -> {uv} mV")
+            if uv == 0:
+                break
+        return uv, self.vram_hot_soak(uv, self.base_vram) if uv == 0 else self.base_vram
 
     def preheat(self, label, settings_apply=False):
         """Bring the card to its thermal plateau BEFORE a phase is judged (v3.5.8): graphics load at the board power limit
@@ -1077,9 +1100,13 @@ class SmartEngine:
                     fail_at = pct
                     break
                 eff = m["gflops"] / max(1.0, m["power_w"])
-                if pct == -5 and ref_pw - m["power_w"] < 5:
-                    # undervolted cards usually stay below the limit anyway: no measurable saving -> keep 0 %, save time
-                    self.log(f"    -> -5 %: only {ref_pw - m['power_w']:.0f} W less – the undervolted card is below the limit anyway; keeping 0 %.")
+                if pct == -5 and ref_pw - m["power_w"] < 5 and int(g["pl_floor_pct"]) < -5:
+                    # v3.5.9 (owner log 2026-11-24 10:57: -5 % saved 3 W, the run before -10 % saved 15 W): -5 % can sit
+                    # just above the card's draw – look one step further before giving up instead of keeping 0 % at once
+                    self.log(f"    -> -5 %: only {ref_pw - m['power_w']:.0f} W less – checking {int(g['pl_floor_pct']) if int(g['pl_floor_pct']) >= -10 else -10} % too...")
+                    continue
+                if pct == -10 and ref_pw - m["power_w"] < 5 and best == 0:
+                    self.log(f"    -> -10 %: only {ref_pw - m['power_w']:.0f} W less – the undervolted card is below the limit anyway; keeping 0 %.")
                     fail_at = None
                     break
                 ok_speed, ok_eff = m["gflops"] >= need, eff >= best_eff * 0.995
@@ -1213,7 +1240,10 @@ class SmartEngine:
                      "~35 mV above the floor. With the optional ROCm + PyTorch probe the edge is measured and only a small reserve is needed.")
         final_uv = self.ai_edge_probe(final_uv)
         self.limit_boost_to_stock(final_uv, vram)
-        self.enter("harden")
+        combo = bool(getattr(self, "vram_core_fallback", False)) and self.vram_oc and vram > self.base_vram
+        self.enter("harden", extra_s=(int(self.cfg.get("vram_soak_min", 1)) + 1) * 64 if combo else 0)
+        if combo:
+            final_uv, vram = self.combo_soak(final_uv, vram)
         start_hard = final_uv
         res = self.harden(final_uv, vram)
         if res is None:

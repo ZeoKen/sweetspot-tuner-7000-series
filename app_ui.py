@@ -18,7 +18,7 @@ import smart_engine
 CREATE_NO_WINDOW = 0x08000000
 
 APP_NAME = "RDNA 4 Sweet-Spot Tuner"
-APP_VERSION = "v3.5.9"
+APP_VERSION = "v3.5.10"
 APP_AUTHOR = "Patrik Mozejko (SpawnItems)"
 APP_COPYRIGHT = "© 2026 Patrik Mozejko · MIT License"
 GITLAB_REPO_URL = "https://gitlab.com/spawnitems-group/sweetspot-tuner"
@@ -967,6 +967,9 @@ class SweetSpotApp:
             self._eta_sec = 0
             if self._disp_prog < 0.999:
                 self._finish_progress()
+            else:   # v3.5.9: the 50 ms ticker caps the label at 99 % – a finished run showed "99 %" next to "Done"
+                self.progress.set(1.0)
+                self.progress_pct.config(text="100 %")
             if hasattr(self, "eta_lbl"):
                 self.eta_lbl.config(text="")
         elif active is None:
