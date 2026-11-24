@@ -1706,6 +1706,25 @@ Remove-Item $canary -Force -ErrorAction SilentlyContinue
             return ("skip", f"port {busy} busy (AI Studio / ComfyUI running)")
         return self.run_ai_stress(seconds)
 
+    def smart_fan_boost(self, on):
+        """v3.5.12: fans to (nearly) full speed for a repeated hardening round after a hotspot stop, then back.
+        Keeps the user's temperature points; zero-RPM off while boosted. Returns False if the bridge cannot do it."""
+        if on:
+            cur = self.fan_cfg if self.fan_cfg else self.call_bridge(["--get-fan"], quiet=True)
+            if not cur or "error" in cur or not cur.get("curve"):
+                return False
+            self._fan_before = cur
+            temps = sorted(int(t) for t, _ in cur["curve"])
+            speeds = [60, 80, 100, 100, 100, 100, 100, 100][:len(temps)]
+            r = self._call_bridge(["--set-fan", 0, ",".join(f"{t}:{s}" for t, s in zip(temps, speeds))], quiet=True)
+            return "error" not in r
+        before = getattr(self, "_fan_before", None)
+        if before:
+            self._call_bridge(["--set-fan", 1 if before.get("zero_rpm") else 0,
+                               ",".join(f"{int(t)}:{int(s)}" for t, s in before["curve"])], quiet=True)
+            self._fan_before = None
+        return True
+
     def smart_cooldown(self, target_c, max_wait_s):
         self.cooldown_gate(target_c=target_c, max_wait_sec=max_wait_s)
 
@@ -2046,13 +2065,16 @@ Remove-Item $canary -Force -ErrorAction SilentlyContinue
                     self.state["best_stable_vram_mhz"] = self.state["current_vram_mhz"] = res["vram"]
                     self.state["phase"] = "completed"
                     self.save_state()
-                elif reason in ("not_stable", "factory_unstable"):
+                elif reason in ("not_stable", "factory_unstable", "too_hot"):
                     self.call_bridge(["--reset"], quiet=True)
                     self.state["phase"] = "failed"
                     self.save_state()
                     self.log("=" * 72)
                     if reason == "factory_unstable":
                         self.log(" RESULT: the GPU produces wrong results already at FACTORY settings – nothing was tuned.")
+                    elif reason == "too_hot":
+                        self.log(f" RESULT: TOO HOT TO VERIFY – the hotspot reached the tuner's limit ({smart_engine.MAX_HOTSPOT_C:.0f} °C) in "
+                                 "the final check. Not an instability: improve airflow or choose Quiet & cool, then re-run.")
                     else:
                         self.log(" RESULT: NOT STABLE – no undervolt survived the hardening within the round budget.")
                     self.log("   Factory voltage, VRAM clock and power limit are active; nothing is applied at logon.")

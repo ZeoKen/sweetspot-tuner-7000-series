@@ -1095,12 +1095,14 @@ WantedBy=multi-user.target
                 self.state["best_stable_uv_mv"] = resd["uv"]
                 self.state["best_stable_vram_mhz"] = resd["vram"]
                 self.state["phase"] = "completed"
-            elif reason in ("not_stable", "factory_unstable"):
+            elif reason in ("not_stable", "factory_unstable", "too_hot"):
                 self.bridge.reset()
                 self.state["phase"] = "failed"
                 self.save_state()
                 self.log(" RESULT: " + ("wrong results already at FACTORY settings – nothing was tuned." if reason == "factory_unstable"
-                                       else "NOT STABLE – no undervolt survived the hardening.")
+                                       else (f"TOO HOT TO VERIFY – hotspot reached {smart_engine.MAX_HOTSPOT_C:.0f} °C in the final check "
+                                             "(cooling limit, not an instability; improve airflow or choose Quiet & cool)."
+                                             if reason == "too_hot" else "NOT STABLE – no undervolt survived the hardening."))
                          + " Factory values are active; nothing is persisted.")
                 return False
             else:

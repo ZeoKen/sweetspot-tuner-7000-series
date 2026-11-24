@@ -64,6 +64,7 @@ Author's RX 9070 XT (v3.5.12, Standard, AI soak on): **Max FPS** picked +200 MHz
 * **Reset to factory** removes everything with one click.
 * **Your last result** is shown again when you reopen the app (until you press "Undo – back to factory"). The before/after numbers are measured back to back at the same temperature.
 * A **card profile** remembers your GPU's edge, so the next run (e.g. after a driver update) starts closer and finishes faster.
+* **Too hot is not unstable (v3.5.13):** if the hotspot reaches the tuner's limit (94 °C) in the final check, the card cools down and the round is repeated with the fans at full speed (your curve is restored afterwards). Still too hot → "TOO HOT TO VERIFY" instead of "NOT STABLE" – improve airflow or pick Quiet & cool.
 * **Black-screen memory (v3.5.12):** before every test the values under test are noted in the card profile and removed afterwards. If a run ends *inside* a test (black screen, hard hang, restart), the next run treats those values as unsafe: the memory search stops 25 MHz below that clock (and the preset reserve comes on top), or the voltage search stays 10 mV above that voltage. Delete `card_profile.json` to forget it.
 
 ---

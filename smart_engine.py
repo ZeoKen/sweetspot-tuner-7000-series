@@ -1093,7 +1093,19 @@ class SmartEngine:
         """Order per round (fail-fast): AI soak (optional, the most sensitive judge in real runs) -> full suite x N ->
         cold boost. Early rounds back off twice as far: a failure right after the reserve means the edge was misjudged."""
         cfg = self.cfg
-        for rnd in range(1, cfg["rounds"] + 1):
+        self.too_hot = False
+        try:
+            return self._harden_rounds(uv, vram, cfg)
+        finally:
+            if getattr(self, "_fans_boosted", False) and hasattr(self.p, "smart_fan_boost"):
+                self.p.smart_fan_boost(False)
+                self._fans_boosted = False
+                self.log("    -> fan curve back to normal.")
+
+    def _harden_rounds(self, uv, vram, cfg):
+        rnd, extra = 0, 0
+        while rnd < cfg["rounds"] + extra:
+            rnd += 1
             if self.stopped():
                 return None
             self.apply(uv, vram)
@@ -1142,7 +1154,21 @@ class SmartEngine:
                 self.log(f"[OK] Hardening round {rnd} passed – zero errors under every load pattern.")
                 return uv, vram
             if verdict == "thermal":
-                self.log("[!] Hotspot limit reached during hardening – improve cooling, then re-run.")
+                # v3.5.12 (Reddit, scottieboy44: Balanced/Standard ended "NOT STABLE" only because the hotspot reached the
+                # limit in the hardening; Quiet & cool / Safest then passed): heat is a cooling limit, not an instability.
+                # Cool down, fans to full speed for this check, repeat the SAME round once (no back-off).
+                if not extra and hasattr(self.p, "smart_fan_boost") and self.p.smart_fan_boost(True):
+                    self._fans_boosted = self._fans_boosted_used = True
+                    extra = 1
+                    self.log(f"[!] Hotspot reached the tuner's limit ({MAX_HOTSPOT_C:.0f} °C) during hardening – a cooling limit, "
+                             "not an instability. Cooling down and repeating this round with the fans at full speed...")
+                    self.p.smart_cooldown(60.0, 90)
+                    continue
+                self.too_hot = True
+                self.log(f"[!] Hotspot reached the tuner's limit ({MAX_HOTSPOT_C:.0f} °C) during hardening"
+                         + (" even with the fans at full speed" if extra else "") + " – the values could not be verified. "
+                         "This is a cooling limit, not an instability: improve airflow, or pick Quiet & cool (less power, "
+                         "less heat), then re-run.")
                 return None
             if verdict == "aborted":
                 return None
@@ -1562,8 +1588,11 @@ class SmartEngine:
         start_hard = final_uv
         res = self.harden(final_uv, vram)
         if res is None:
-            self.result = {"reason": "stopped" if self.stopped() else "not_stable"}
+            self.result = {"reason": "stopped" if self.stopped() else ("too_hot" if getattr(self, "too_hot", False) else "not_stable")}
             return None
+        if getattr(self, "_fans_boosted_used", False):
+            self.log("[i] The hardening passed with the fans at full speed (the normal fan curve reached the hotspot limit). "
+                     "In long, heavy games keep an eye on the hotspot; better airflow or Quiet & cool gives more margin.")
         self.result = {"uv": res[0], "vram": res[1], "cap": self.cap, "cap_mhz": self.cap_mhz,
                        "edge_uv": b2, "rt": self.rt_ok, "power": self.power, "pl_result": self.pl_result}
         # learned extra = how far above "edge + reserve" the result had to be. If the hardening passed right away at a
