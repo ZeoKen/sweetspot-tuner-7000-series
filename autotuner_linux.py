@@ -253,12 +253,15 @@ class RDNA4LinuxAutoTuner:
         self._ai_py = py
         return py
 
-    def run_ai_stress(self, py, seconds):
-        """Real AI workload (ROCm PyTorch). Returns ('pass'|'fail'|'skip'|'thermal', text)."""
+    def run_ai_stress(self, py, seconds, native=None):
+        """Real AI workload (ROCm PyTorch, or the native AI test pack). Returns ('pass'|'fail'|'skip'|'thermal', text)."""
         try:
             if os.path.exists(AI_STRESS_RESULT):
                 os.remove(AI_STRESS_RESULT)
-            proc = subprocess.Popen([py, AI_STRESS_SCRIPT, "--seconds", str(int(seconds)), "--out", AI_STRESS_RESULT],
+            import ai_pack
+            cmd = ([native, "--pack", ai_pack.pack_dir(WORK_DIR), "--seconds", str(int(seconds)), "--out", AI_STRESS_RESULT]
+                   if native else [py, AI_STRESS_SCRIPT, "--seconds", str(int(seconds)), "--out", AI_STRESS_RESULT])
+            proc = subprocess.Popen(cmd,
                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         except Exception as e:
             return "skip", f"could not start: {e}"
@@ -470,9 +473,12 @@ class RDNA4LinuxAutoTuner:
 
     def smart_ai_soak(self, seconds):
         py = self.ai_python() if os.path.exists(AI_STRESS_SCRIPT) else None
-        if not py:
-            return ("skip", "")
-        return self.run_ai_stress(py, seconds)
+        if py:
+            return self.run_ai_stress(py, seconds)
+        import ai_pack
+        if ai_pack.ready(WORK_DIR, self.state.get("gpu_name")):          # v3.5.15: native AI test pack (experimental on Linux)
+            return self.run_ai_stress(None, seconds, native=ai_pack.probe_exe(WORK_DIR))
+        return ("skip", "no ROCm PyTorch and no AI test pack (./autotuner_linux.py --ai-pack-install)")
 
     def smart_cooldown(self, target_c, max_wait_s):
         t0 = time.time()
@@ -1343,7 +1349,25 @@ if __name__ == "__main__":
     parser.add_argument("--vram", type=int, default=None, help="Memory clock in MHz for --check custom (empty = factory)")
     parser.add_argument("--pl", type=int, default=0, help="Power limit in percent for --check custom")
     parser.add_argument("--minutes", type=int, default=10, help="Duration of --check in minutes (default 10)")
+    parser.add_argument("--ai-pack-install", metavar="GPU_NAME", nargs="?", const="auto", default=None,
+                        help="Download the AI test pack (AMD hipBLASLt, ~75 MB, experimental on Linux) and exit")
+    parser.add_argument("--ai-pack-remove", action="store_true", help="Delete the AI test pack and exit")
     args = parser.parse_args()
+    if args.ai_pack_install or args.ai_pack_remove:
+        import ai_pack
+        if args.ai_pack_remove:
+            print("AI test pack removed." if ai_pack.remove(WORK_DIR) else "Could not remove the AI test pack.")
+            sys.exit(0)
+        name = args.ai_pack_install
+        if name == "auto":
+            try:
+                name = open("/sys/class/drm/card1/device/product_name").read().strip()
+            except Exception:
+                name = ""
+            name = name or os.environ.get("RDNA4_GPU_NAME", "AMD Radeon RX 9070 XT")
+        ok, msg = ai_pack.install(WORK_DIR, name, progress=lambda f, s: print(f"\r{int(f * 100):3d} %  {s}" + " " * 8, end="", flush=True))
+        print("\n" + ("AI test pack ready: " if ok else "AI test pack failed: ") + msg)
+        sys.exit(0 if ok else 1)
     if args.check:
         preset = {"stable": "rock_solid", "standard": "balanced"}.get(args.preset, args.preset)
         t = RDNA4LinuxAutoTuner(safety_mode=preset, persist=False, experimental_legacy=args.experimental_legacy,

@@ -146,6 +146,15 @@ def is_admin():
         return False
 
 
+_GPU_NAME = {}
+
+
+def _gpu_name_cached():
+    if "n" not in _GPU_NAME:
+        _GPU_NAME["n"] = detect_radeon_gpu_name()
+    return _GPU_NAME["n"]
+
+
 def detect_radeon_gpu_name():
     try:
         cmd = "Get-CimInstance Win32_VideoController | Where-Object { $_.Name -match 'Radeon' } | Select-Object -First 1 -ExpandProperty Name"
@@ -1068,11 +1077,28 @@ class RDNA4AutoTuner:
                 pass
         return None
 
+    def ai_engine(self):
+        """Which AI test runs (v3.5.15): a ROCm PyTorch on the PC (most complete: + VAE convolution, VRAM patterns) or the
+        built-in AI test pack (ai_pack.py: AMD's hipBLASLt downloaded once by the user, run natively by rdna4_aiprobe –
+        the same FP16 matrix kernel that failed under undervolt). Returns ("torch", python) | ("native", exe) | (None, why)."""
+        if self.ai_python() and os.path.exists(AI_STRESS_SCRIPT):
+            return "torch", self.ai_python()
+        import ai_pack
+        if ai_pack.ready(WORK_DIR, _gpu_name_cached()):
+            return "native", ai_pack.probe_exe(WORK_DIR)
+        st = ai_pack.status(WORK_DIR)
+        if st["installed"] and not st["probe"]:
+            return None, "rdna4_aiprobe.exe missing next to the program"
+        if st["installed"]:
+            return None, f"the AI test pack is for {st['arch']}, not for this GPU – set it up again"
+        return None, "AI test not set up – press \"Set up AI test\" in the app (one-time ~75 MB download from AMD)"
+
     def run_ai_stress(self, seconds):
-        """Echter KI-Stresstest (ROCm-PyTorch). Rückgabe: ('pass'|'fail'|'skip'|'thermal', Text)."""
-        py = self.ai_python()
-        if not py or not os.path.exists(AI_STRESS_SCRIPT):
-            return "skip", "ROCm-Python oder ai_stress.py nicht gefunden"
+        """Echter KI-Stresstest (ROCm-PyTorch oder KI-Testpaket). Rückgabe: ('pass'|'fail'|'skip'|'thermal', Text)."""
+        kind, what = self.ai_engine()
+        if not kind:
+            return "skip", what
+        py = what
         try:
             if os.path.exists(AI_STRESS_RESULT):
                 os.remove(AI_STRESS_RESULT)
@@ -1080,7 +1106,11 @@ class RDNA4AutoTuner:
             pass
         t0 = time.time()
         try:
-            proc = subprocess.Popen([py, "-X", "utf8", AI_STRESS_SCRIPT, "--seconds", str(int(seconds)), "--out", AI_STRESS_RESULT],
+            import ai_pack
+            cmd = ([what, "--pack", ai_pack.pack_dir(WORK_DIR), "--seconds", str(int(seconds)), "--out", AI_STRESS_RESULT]
+                   if kind == "native" else
+                   [py, "-X", "utf8", AI_STRESS_SCRIPT, "--seconds", str(int(seconds)), "--out", AI_STRESS_RESULT])
+            proc = subprocess.Popen(cmd,
                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                     creationflags=0x08000000 if os.name == "nt" else 0)
         except Exception as e:
@@ -1120,7 +1150,9 @@ class RDNA4AutoTuner:
                 info = json.load(f)
         except Exception:
             pass
-        detail = (f"{info.get('cycles', 0)} cycles | {info.get('vram_gb', 0)} GB VRAM held | "
+        detail = (f"{info.get('cycles', 0)} runs of the 768 FP16 matrix (hipBLASLt, AI test pack) | {info.get('seconds', 0)} s"
+                  if kind == "native" else
+                  f"{info.get('cycles', 0)} cycles | {info.get('vram_gb', 0)} GB VRAM held | "
                   f"{info.get('checked_gb', 0)} GB re-verified | {info.get('seconds', 0)} s")
         if rc == 0 and info.get("ok"):
             return "pass", detail
@@ -1325,7 +1357,7 @@ class RDNA4AutoTuner:
         busy = self.gpu_busy_with_ai()
         if busy:
             self.log(f"[!] Port {busy} is in use (ComfyUI / Studio running). Close the AI Studio and re-run for a valid AI soak.")
-        ai_available = (self.ai_python() is not None and os.path.exists(AI_STRESS_SCRIPT) and not busy)
+        ai_available = (self.ai_engine()[0] is not None and not busy)
         if ai_available:
             # Gegenprobe auf Werkseinstellungen: schlägt der Test schon dort an, taugt er hier nicht als Richter.
             self.call_bridge(["--reset"])
@@ -1338,7 +1370,7 @@ class RDNA4AutoTuner:
                 ai_available = False
                 self.log("[!] AI stress test is not usable on this system right now -> using the built-in soak instead.")
         else:
-            self.log("AI stress test not available (no ROCm PyTorch found or GPU busy) -> using the built-in soak for the same duration.")
+            self.log(f"AI stress test not available ({'GPU busy' if busy else self.ai_engine()[1]}) -> using the built-in soak for the same duration.")
         self.state["ai_verified"] = False
         self.state["hardening_failed"] = False
         for rnd in range(1, AI_HARDEN_MAX_ROUNDS + 1):
@@ -1707,10 +1739,9 @@ Remove-Item $canary -Force -ErrorAction SilentlyContinue
         return {"ok": bool(ok) and gf > 0, "gflops": gf, "power_w": pwr, "clock_mhz": clk}
 
     def smart_ai_soak(self, seconds):
-        if self.ai_python() is None:
-            return ("skip", "no ROCm-PyTorch Python found (06_ComfyUI_Studio\\venv_rocm*) – set RDNA4_AI_PYTHON to use one")
-        if not os.path.exists(AI_STRESS_SCRIPT):
-            return ("skip", f"ai_stress.py missing next to the program ({AI_STRESS_SCRIPT})")
+        kind, why = self.ai_engine()
+        if not kind:
+            return ("skip", why)
         busy = self.gpu_busy_with_ai()
         if busy:
             return ("skip", f"port {busy} busy (AI Studio / ComfyUI running)")

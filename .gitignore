@@ -20,6 +20,10 @@ release/
 
 # local build output of build_linux.sh / generated logon files
 /rdna4_stress
+/rdna4_aiprobe
+# v3.5.15 AI test pack (downloaded from AMD by the app, never committed)
+ai_pack/
+ai_pack.download/
 sweetspot_values*.json
 apply_sweetspot.ps1
 apply_sweetspot_linux.py
