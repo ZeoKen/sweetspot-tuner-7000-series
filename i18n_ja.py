@@ -282,4 +282,10 @@ T = {
     'Ready · {gpu} (test engine missing – slower classic test)': '準備完了 · {gpu}（テストエンジンがありません – 遅い従来テスト）',
     'Ready · {gpu}': '準備完了 · {gpu}',
     'AI test': 'AI テスト',
+    # v3.5.16
+    'Downloads AMD\'s own AI math library (ROCm hipBLASLt, ~90 MB, one time) from AMD\'s server into the tuner folder. Then every run tests the exact FP16/FP8/INT8 matrix math that ComfyUI / Stable Diffusion use – the test that catches undervolts which are stable in games but give black or broken AI images. Nothing is installed in Windows; "Remove" deletes it again.': 'AMD 自身の AI 計算ライブラリ（ROCm hipBLASLt、約 90 MB、1 回だけ）を AMD のサーバーからチューナーのフォルダーにダウンロードします。以後、毎回の実行で ComfyUI / Stable Diffusion が使うのと同じ FP16/FP8/INT8 行列計算をテストします – ゲームでは安定していても、黒い画像や壊れた AI 画像になるアンダーボルトを見つけるテストです。Windows には何もインストールされません。「削除」で再び消せます。',
+    "Precise AI test: runs AMD's hipBLASLt FP16/FP8/INT8 matrix multiply (the kernel PyTorch uses) hundreds of times per second and compares every result bit for bit. On the author's card it was the only test that found the real AI limit. Without it the tuner uses its built-in FP16 tests plus an extra safety reserve.": '高精度 AI テスト：AMD hipBLASLt の FP16/FP8/INT8 行列乗算（PyTorch が使うカーネル）を毎秒数百回実行し、すべての結果をビット単位で比較します。作者のカードでは、本当の AI の限界を見つけた唯一のテストでした。これがない場合、チューナーは内蔵の FP16 テストに追加の安全マージンを加えて使います。',
+    "Checks that your settings are also safe for AI apps like ComfyUI and Stable Diffusion – games alone don't show these errors.\n\nNeeds a one-time download of AMD's AI library (90 MB) into the tuner folder. Nothing is installed in Windows.": '設定が ComfyUI や Stable Diffusion などの AI アプリでも安全かを確認します – ゲームだけではこのエラーは分かりません。\n\nAMD の AI ライブラリ（90 MB）をチューナーのフォルダーに 1 回だけダウンロードする必要があります。Windows には何もインストールされません。',
+    'Your ROCm PyTorch is used for the AI test. If you also set up the built-in AI test (90 MB), every run additionally checks FP8 and INT8.': 'AI テストにはお使いの ROCm PyTorch を使用します。内蔵 AI テスト（90 MB）も設定すると、毎回 FP8 と INT8 も追加でチェックします。',
+    "Tuned values run outside AMD's factory settings – AMD's warranty does not cover damage caused by that.": '調整後の値は AMD の工場出荷設定の範囲外で動作します。これによる損傷は AMD の保証対象外です。',
 }

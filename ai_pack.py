@@ -1,9 +1,9 @@
-"""AI test pack – the precise AI test for everybody, without Python, PyTorch or a ROCm install (v3.5.15).
+"""AI test pack – the precise AI test for everybody, without Python, PyTorch or a ROCm install (v3.5.15, FP8/INT8 since v3.5.16).
 
 The one kernel that computed wrong under undervolt in the 2026-11-22 diagnosis is PyTorch's small FP16 matrix multiply,
 which runs on AMD's hipBLASLt library. This module downloads exactly the parts of AMD's official ROCm wheels that this
-test needs (HIP runtime, hipBLASLt, the FP16 kernels for the user's GPU) from AMD's own package server into the tuner's
-"ai_pack" folder. Only the needed files are fetched (HTTP range requests into the wheel archives, ~70 MB instead of
+test needs (HIP runtime, hipBLASLt, the FP16 / FP8 / INT8 kernels for the user's GPU) from AMD's own package server into the tuner's
+"ai_pack" folder. Only the needed files are fetched (HTTP range requests into the wheel archives, ~85 MB instead of
 ~1.3 GB); every file is CRC-checked by zipfile. Nothing is installed system-wide; "Remove" deletes the folder.
 rdna4_aiprobe(.exe) then runs the test natively. Standard library only.
 
@@ -22,7 +22,7 @@ import zipfile
 
 ROCM_VERSION = "10.2.0"                                       # pinned: the same build every user gets (reproducible)
 INDEX = "https://stable.repo.amd.com/rocm/whl-next/"          # AMD's official ROCm wheel index (TheRock)
-PACK_FORMAT = 2                                               # 2: + origami.dll (owner test 2026-11-25: error 126)
+PACK_FORMAT = 3                                               # 2: + origami.dll; 3 (v3.5.16): + FP8 / INT8 kernels
 USER_AGENT = "RDNA4-SweetSpot-Tuner (AI test pack)"
 
 # GPU name -> LLVM target. RDNA 4 is the tuned family; RDNA 3 works with the same pack format (experimental).
@@ -148,8 +148,9 @@ def _selection(arch, windows):
         if not n.startswith(libdir):
             return False
         f = n[len(libdir):]
-        # FP16 in / FP16 out kernels (Type_HH) + the index, transform and helper files; all other data types are skipped
-        return ("_Type_" not in f) or f.startswith("TensileLibrary_HH_")
+        # FP16 in/out (HH), FP8 in / FP16 out (F8F8_HF8) and INT8 in / INT32 out (I8I8_II8) kernels + the index, transform
+        # and helper files; all other data types are skipped (v3.5.16: FP8/INT8 added, ComfyUI uses them on RDNA 4)
+        return ("_Type_" not in f) or f.startswith(("TensileLibrary_HH_", "TensileLibrary_F8F8_HF8_", "TensileLibrary_I8I8_II8_"))
     return [("rocm-sdk-core", core_pick), ("rocm-sdk-libraries", libs_pick), (f"rocm-sdk-device-{arch}", dev_pick)]
 
 

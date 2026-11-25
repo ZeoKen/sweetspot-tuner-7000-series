@@ -282,4 +282,10 @@ T = {
     'Ready · {gpu} (test engine missing – slower classic test)': '就绪 · {gpu}（缺少测试引擎——使用较慢的经典测试）',
     'Ready · {gpu}': '就绪 · {gpu}',
     'AI test': 'AI 测试',
+    # v3.5.16
+    'Downloads AMD\'s own AI math library (ROCm hipBLASLt, ~90 MB, one time) from AMD\'s server into the tuner folder. Then every run tests the exact FP16/FP8/INT8 matrix math that ComfyUI / Stable Diffusion use – the test that catches undervolts which are stable in games but give black or broken AI images. Nothing is installed in Windows; "Remove" deletes it again.': '从 AMD 服务器把 AMD 自己的 AI 计算库（ROCm hipBLASLt，约 90 MB，仅一次）下载到调校器文件夹。之后每次运行都会测试 ComfyUI / Stable Diffusion 所用的同一种 FP16/FP8/INT8 矩阵运算——能发现在游戏中稳定、却会生成黑图或损坏 AI 图像的降压设置。不会在 Windows 中安装任何东西；“移除”可再次删除。',
+    "Precise AI test: runs AMD's hipBLASLt FP16/FP8/INT8 matrix multiply (the kernel PyTorch uses) hundreds of times per second and compares every result bit for bit. On the author's card it was the only test that found the real AI limit. Without it the tuner uses its built-in FP16 tests plus an extra safety reserve.": '精确 AI 测试：每秒数百次运行 AMD hipBLASLt 的 FP16/FP8/INT8 矩阵乘法（PyTorch 使用的内核），并逐位比较每个结果。在作者的显卡上，只有这项测试找到了真正的 AI 极限。没有它时，调校器使用内置 FP16 测试并额外增加安全余量。',
+    "Checks that your settings are also safe for AI apps like ComfyUI and Stable Diffusion – games alone don't show these errors.\n\nNeeds a one-time download of AMD's AI library (90 MB) into the tuner folder. Nothing is installed in Windows.": '检查你的设置对 ComfyUI、Stable Diffusion 等 AI 应用是否同样安全——仅靠游戏无法发现这类错误。\n\n需要把 AMD 的 AI 库（90 MB）一次性下载到调校器文件夹。不会在 Windows 中安装任何东西。',
+    'Your ROCm PyTorch is used for the AI test. If you also set up the built-in AI test (90 MB), every run additionally checks FP8 and INT8.': 'AI 测试使用你的 ROCm PyTorch。如果再设置内置 AI 测试（90 MB），每次运行还会额外检查 FP8 和 INT8。',
+    "Tuned values run outside AMD's factory settings – AMD's warranty does not cover damage caused by that.": '调校后的数值在 AMD 出厂设置之外运行——由此造成的损坏不在 AMD 保修范围内。',
 }

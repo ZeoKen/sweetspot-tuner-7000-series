@@ -23,7 +23,7 @@ import smart_engine
 CREATE_NO_WINDOW = 0x08000000
 
 APP_NAME = "RDNA 4 Sweet-Spot Tuner"
-APP_VERSION = "v3.5.15"
+APP_VERSION = "v3.5.16"
 APP_AUTHOR = "Patrik Mozejko (SpawnItems)"
 APP_COPYRIGHT = "© 2026 Patrik Mozejko · MIT License"
 GITLAB_REPO_URL = "https://gitlab.com/spawnitems-group/sweetspot-tuner"
@@ -369,11 +369,11 @@ TIPS = {
             "settings are already active."),
     "check": _("Is your card stable? Tests factory settings, your tuned values or your own values with every load pattern, "
              "hot – without tuning anything. Good after a driver update, in summer or before an RMA."),
-    "ai_setup": _("Downloads AMD's own AI math library (ROCm hipBLASLt, ~75 MB, one time) from AMD's server into the tuner "
-                "folder. Then every run tests the exact FP16 matrix math that ComfyUI / Stable Diffusion use – the test "
+    "ai_setup": _("Downloads AMD's own AI math library (ROCm hipBLASLt, ~90 MB, one time) from AMD's server into the tuner "
+                "folder. Then every run tests the exact FP16/FP8/INT8 matrix math that ComfyUI / Stable Diffusion use – the test "
                 "that catches undervolts which are stable in games but give black or broken AI images. Nothing is "
                 "installed in Windows; \"Remove\" deletes it again."),
-    "ai_status": _("Precise AI test: runs AMD's hipBLASLt FP16 matrix multiply (the kernel PyTorch uses) hundreds of times "
+    "ai_status": _("Precise AI test: runs AMD's hipBLASLt FP16/FP8/INT8 matrix multiply (the kernel PyTorch uses) hundreds of times "
                  "per second and compares every result bit for bit. On the author's card it was the only test that found "
                  "the real AI limit. Without it the tuner uses its built-in FP16 tests plus an extra safety reserve."),
     "ai_test": _("Runs the AI test for 10 seconds at the current settings to check that the AI test pack works on this PC."),
@@ -953,11 +953,11 @@ class SweetSpotApp:
         tk.Label(b, text=_("AI test"), font=F_HEAD, fg=TEXT, bg=SURFACE, anchor="w").pack(fill="x")
         texts = {
             "missing": _("Checks that your settings are also safe for AI apps like ComfyUI and Stable Diffusion – games alone "
-                       "don't show these errors.\n\nNeeds a one-time download of AMD's AI library (75 MB) into the tuner "
+                       "don't show these errors.\n\nNeeds a one-time download of AMD's AI library (90 MB) into the tuner "
                        "folder. Nothing is installed in Windows."),
             "ready": _("Ready. Every tuning run and stability check also tests the AI math."),
-            "torch": _("Your ROCm PyTorch is used for the AI test. You can also set up the built-in AI test (75 MB) – "
-                     "it is used if PyTorch is not available."),
+            "torch": _("Your ROCm PyTorch is used for the AI test. If you also set up the built-in AI test (90 MB), every run "
+                     "additionally checks FP8 and INT8."),
             "unsupported": _("The AI test is available for RX 9000 and RX 7000 cards. Your card is tested with the built-in "
                            "tests plus a safety margin."),
         }
@@ -1363,7 +1363,8 @@ class SweetSpotApp:
             mins = max(5, int(round(sec / 60.0 / 5.0)) * 5)
         except Exception:
             mins = 20
-        self.start_hint.config(text=_("About {n} minutes – please don't use the PC meanwhile.").format(n=mins))
+        self.start_hint.config(text=_("About {n} minutes – please don't use the PC meanwhile.").format(n=mins) + "\n" +
+                               _("Tuned values run outside AMD's factory settings – AMD's warranty does not cover damage caused by that."))
 
     # ------------------------------------------------------------------ status (one plain line)
     def refresh_status(self):

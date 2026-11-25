@@ -1,4 +1,4 @@
-"""UI languages of the RDNA 4 Sweet-Spot Tuner (v3.5.15). English is the source text; translations live in
+"""UI languages of the RDNA 4 Sweet-Spot Tuner (v3.5.15, texts updated v3.5.16). English is the source text; translations live in
 i18n_<code>.py as {english: translation}. Missing entries fall back to English. The technical log stays English
 (it is what people paste when they ask for help).
 

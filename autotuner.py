@@ -1091,13 +1091,27 @@ class RDNA4AutoTuner:
             return None, "rdna4_aiprobe.exe missing next to the program"
         if st["installed"]:
             return None, f"the AI test pack is for {st['arch']}, not for this GPU – set it up again"
-        return None, "AI test not set up – press \"Set up AI test\" in the app (one-time ~75 MB download from AMD)"
+        return None, "AI test not set up – press \"Set up AI test\" in the app (one-time ~90 MB download from AMD)"
 
     def run_ai_stress(self, seconds):
-        """Echter KI-Stresstest (ROCm-PyTorch oder KI-Testpaket). Rückgabe: ('pass'|'fail'|'skip'|'thermal', Text)."""
+        """Echter KI-Stresstest (ROCm-PyTorch oder KI-Testpaket). Rückgabe: ('pass'|'fail'|'skip'|'thermal', Text).
+        v3.5.16: with PyTorch AND the AI test pack, a third of the time runs the pack (FP16 + FP8 + INT8 matrices on the
+        matrix cores), the rest PyTorch (FP16 + VAE convolution + VRAM) - both must pass."""
         kind, what = self.ai_engine()
         if not kind:
             return "skip", what
+        if kind == "torch":
+            import ai_pack
+            if ai_pack.ready(WORK_DIR, _gpu_name_cached()):
+                n = max(20, int(seconds) // 3)
+                v1, d1 = self._run_ai_proc("native", ai_pack.probe_exe(WORK_DIR), n)
+                if v1 not in ("pass", "skip"):
+                    return v1, d1
+                v2, d2 = self._run_ai_proc("torch", what, max(10, int(seconds) - n))
+                return v2, (f"{d2} + {d1}" if v2 == "pass" and v1 == "pass" else d2)
+        return self._run_ai_proc(kind, what, seconds)
+
+    def _run_ai_proc(self, kind, what, seconds):
         py = what
         try:
             if os.path.exists(AI_STRESS_RESULT):
@@ -1150,7 +1164,7 @@ class RDNA4AutoTuner:
                 info = json.load(f)
         except Exception:
             pass
-        detail = (f"{info.get('cycles', 0)} runs of the 768 FP16 matrix (hipBLASLt, AI test pack) | {info.get('seconds', 0)} s"
+        detail = (f"{info.get('cycles', 0)} runs of the 768 {info.get('modes', 'FP16').replace('+', '/')} matrices (hipBLASLt, AI test pack) | {info.get('seconds', 0)} s"
                   if kind == "native" else
                   f"{info.get('cycles', 0)} cycles | {info.get('vram_gb', 0)} GB VRAM held | "
                   f"{info.get('checked_gb', 0)} GB re-verified | {info.get('seconds', 0)} s")

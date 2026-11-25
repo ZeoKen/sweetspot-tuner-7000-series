@@ -1350,7 +1350,7 @@ if __name__ == "__main__":
     parser.add_argument("--pl", type=int, default=0, help="Power limit in percent for --check custom")
     parser.add_argument("--minutes", type=int, default=10, help="Duration of --check in minutes (default 10)")
     parser.add_argument("--ai-pack-install", metavar="GPU_NAME", nargs="?", const="auto", default=None,
-                        help="Download the AI test pack (AMD hipBLASLt, ~75 MB, experimental on Linux) and exit")
+                        help="Download the AI test pack (AMD hipBLASLt, ~90 MB, experimental on Linux) and exit")
     parser.add_argument("--ai-pack-remove", action="store_true", help="Delete the AI test pack and exit")
     args = parser.parse_args()
     if args.ai_pack_install or args.ai_pack_remove:

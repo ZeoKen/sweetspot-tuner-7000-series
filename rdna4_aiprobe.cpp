@@ -10,6 +10,9 @@
 //   Windows: cl /nologo /EHsc /O2 /std:c++17 rdna4_aiprobe.cpp /Fe:rdna4_aiprobe.exe
 //   Linux:   g++ -O2 -std=c++17 rdna4_aiprobe.cpp -ldl -o rdna4_aiprobe
 //
+// v3.5.16: besides FP16 it also runs FP8 (E4M3 in, FP16 out) and INT8 (in, INT32 out) matrices on the same matrix cores
+// (RDNA 4 WMMA) - ComfyUI's newer kernels and FP8/INT8 checkpoints use those paths (suggestion from r/ROCm). A data type
+// whose kernels hipBLASLt cannot find (e.g. RDNA 3 has no FP8) is skipped, FP16 is required.
 // Usage: rdna4_aiprobe --pack <ai_pack dir> [--seconds 60] [--out result.json] [--info]
 // Output: one JSON line {"ok":..,"reason":..,"cycles":..,"seconds":..,"device":..}; exit 0 = clean, 2 = wrong result,
 //         3 = not usable (library missing, no GPU, ...). Same contract as ai_stress.py.
@@ -42,9 +45,9 @@ static const char* SEP = "/";
 typedef int hipError_t;
 typedef int hipblasStatus_t;
 typedef void* hipStream_t;
-enum { HIP_R_16F = 2, HIP_R_32F = 0 };
-enum { HIPBLAS_COMPUTE_32F = 2 };
-enum { HIPBLAS_OP_N = 111 };
+enum { HIP_R_32F = 0, HIP_R_16F = 2, HIP_R_8I = 3, HIP_R_32I = 10, HIP_R_8F_E4M3 = 28, HIP_R_8F_E4M3_FNUZ = 1000 };
+enum { HIPBLAS_COMPUTE_32F = 2, HIPBLAS_COMPUTE_32I = 9 };
+enum { HIPBLAS_OP_N = 111, HIPBLAS_OP_T = 112 };
 enum { HIPBLASLT_MATMUL_DESC_TRANSA = 0, HIPBLASLT_MATMUL_DESC_TRANSB = 1 };
 enum { HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES = 1 };
 enum { hipMemcpyHostToDevice = 1, hipMemcpyDeviceToHost = 2 };
@@ -73,6 +76,7 @@ static hipblasStatus_t (*ltMatmul)(void*, void*, const void*, const void*, void*
 static std::string g_out;
 static auto g_t0 = std::chrono::steady_clock::now();
 static std::string g_device;
+static std::string g_modes = "FP16";
 
 static std::string esc(const std::string& s) {
     std::string o;
@@ -83,8 +87,8 @@ static double elapsed() { return std::chrono::duration<double>(std::chrono::stea
 [[noreturn]] static void finish(int code, bool ok, const std::string& reason, long long cycles) {
     char buf[1024];
     snprintf(buf, sizeof buf, "{\"ok\": %s, \"reason\": \"%s\", \"cycles\": %lld, \"seconds\": %.1f, \"device\": \"%s\", "
-             "\"engine\": \"hipBLASLt (native)\", \"vram_gb\": 0, \"checked_gb\": 0}",
-             ok ? "true" : "false", esc(reason).c_str(), cycles, elapsed(), esc(g_device).c_str());
+             "\"engine\": \"hipBLASLt (native)\", \"modes\": \"%s\", \"vram_gb\": 0, \"checked_gb\": 0}",
+             ok ? "true" : "false", esc(reason).c_str(), cycles, elapsed(), esc(g_device).c_str(), g_modes.c_str());
     printf("%s\n", buf);
     fflush(stdout);
     if (!g_out.empty()) { FILE* f = fopen(g_out.c_str(), "wb"); if (f) { fputs(buf, f); fclose(f); } }
@@ -108,16 +112,24 @@ static uint16_t f2h(float f) {   // float -> IEEE half, round to nearest even (i
 }
 
 int main(int argc, char** argv) {
-    std::string pack; double seconds = 60; bool info = false;
+    std::string pack, only; double seconds = 60; bool info = false;
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
         if (a == "--pack" && i + 1 < argc) pack = argv[++i];
         else if (a == "--seconds" && i + 1 < argc) seconds = atof(argv[++i]);
         else if (a == "--out" && i + 1 < argc) g_out = argv[++i];
         else if (a == "--info") info = true;
+        else if (a == "--only" && i + 1 < argc) only = argv[++i];   // e.g. --only FP16 (diagnosis: the v3.5.15 pattern)
     }
     if (pack.empty()) finish(3, false, "--pack missing", 0);
 #ifdef _WIN32
+    {   // v3.5.16: Windows sleeps in 15.6 ms steps by default - the "2 ms pause" was really ~16 ms (62 runs/s, the GPU
+        // idled at ~800 MHz, owner test 20:33: clean even at -190 mV). 1 ms timer resolution = real 2 ms pauses.
+        HMODULE wm = LoadLibraryA("winmm.dll");
+        typedef unsigned (__stdcall *tbp_t)(unsigned);
+        tbp_t tbp = wm ? (tbp_t)GetProcAddress(wm, "timeBeginPeriod") : nullptr;
+        if (tbp) tbp(1);
+    }
     std::string core = pack + SEP + "_rocm_sdk_core" + SEP + "bin", libs = pack + SEP + "_rocm_sdk_libraries" + SEP + "bin";
     SetDllDirectoryA(core.c_str());   // amdhip64 loads rocm_kpack / amd_comgr from here
     lib_t hip = open_lib(core + SEP + "amdhip64_7.dll");
@@ -155,62 +167,173 @@ int main(int argc, char** argv) {
     hipDeviceGetName_(name, sizeof name, 0);
     g_device = name;
 
-    // Same data as ai_stress.py's probe: 768x768 FP16, values ~N(0,1)*0.05, D = S x S (alpha 1, beta 0, FP32 accumulate)
+    // One "case" per data type. Same shape as ai_stress.py's probe: 768x768, D = S x S (alpha 1, beta 0).
     const int N = 768;
-    const size_t bytes = (size_t)N * N * 2, ws_bytes = 32ull << 20;
-    std::vector<uint16_t> host(N * N);
-    uint64_t s = 7;
-    for (auto& h : host) {   // Box-Muller from a fixed LCG – deterministic, no <random> differences between compilers
-        s = s * 6364136223846793005ULL + 1442695040888963407ULL; double u1 = ((s >> 11) + 1.0) / 9007199254740993.0;
-        s = s * 6364136223846793005ULL + 1442695040888963407ULL; double u2 = (s >> 11) / 9007199254740992.0;
-        h = f2h((float)(sqrt(-2.0 * log(u1)) * cos(6.283185307179586 * u2) * 0.05));
-    }
-    void *dS = nullptr, *dD = nullptr, *dW = nullptr;
-    if (hipMalloc_(&dS, bytes) || hipMalloc_(&dD, bytes) || hipMalloc_(&dW, ws_bytes)) finish(3, false, "hipMalloc failed", 0);
-    hipMemcpy_(dS, host.data(), bytes, hipMemcpyHostToDevice);
-
-    void *h = nullptr, *desc = nullptr, *la = nullptr, *pref = nullptr;
+    const size_t ws_bytes = 32ull << 20;
+    void* dW = nullptr;
+    if (hipMalloc_(&dW, ws_bytes)) finish(3, false, "hipMalloc failed", 0);
+    void* h = nullptr;
     if (ltCreate(&h)) finish(3, false, "hipblasLtCreate failed (kernel library for this GPU missing?)", 0);
-    if (ltDescCreate(&desc, HIPBLAS_COMPUTE_32F, HIP_R_32F) || ltLayoutCreate(&la, HIP_R_16F, N, N, N) || ltPrefCreate(&pref))
-        finish(3, false, "hipBLASLt descriptor setup failed", 0);
-    int32_t op = HIPBLAS_OP_N;
-    ltDescSetAttr(desc, HIPBLASLT_MATMUL_DESC_TRANSA, &op, sizeof op);
-    ltDescSetAttr(desc, HIPBLASLT_MATMUL_DESC_TRANSB, &op, sizeof op);
     uint64_t ws = ws_bytes;
-    ltPrefSetAttr(pref, HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof ws);
-    LtHeur heur[4]; memset(heur, 0, sizeof heur);
-    int found = 0;
-    if (ltHeuristic(h, desc, la, la, la, la, pref, 1, heur, &found) || found < 1)
-        finish(3, false, "hipBLASLt found no FP16 kernel for this GPU (pack incomplete or GPU not supported)", 0);
-    float alpha = 1.0f, beta = 0.0f;
-    auto run = [&]() -> int {
-        int st = ltMatmul(h, desc, &alpha, dS, la, dS, la, &beta, dD, la, dD, la, &heur[0].algo, dW, ws_bytes, nullptr);
+
+    struct Case {
+        std::string name; size_t in_sz, out_sz; void *dS = nullptr, *dD = nullptr, *desc = nullptr, *la = nullptr, *ld = nullptr;
+        LtHeur heur[1]; std::vector<uint8_t> ref, out; std::vector<void*> ring; int dim = 768; bool ok = false; float af = 1, bf = 0; int32_t ai = 1, bi = 0; bool int_scale = false;
+    };
+    std::vector<Case> cases;
+    uint64_t s = 7;
+    auto lcg = [&]() { s = s * 6364136223846793005ULL + 1442695040888963407ULL; return s; };
+    // try one configuration: in/out types, compute/scale type, op of A/B; true if hipBLASLt has a kernel and it computes
+    auto setup = [&](Case& c, const std::vector<uint8_t>& host, int tin, int tout, int comp, int scale, int opa, int opb) -> bool {
+        const int D = c.dim;
+        if (!c.dS) { if (hipMalloc_(&c.dS, (size_t)D * D * c.in_sz) || hipMalloc_(&c.dD, (size_t)D * D * c.out_sz)) return false;
+                     hipMemcpy_(c.dS, host.data(), host.size(), hipMemcpyHostToDevice); }
+        void *desc = nullptr, *la = nullptr, *ld = nullptr, *pref = nullptr;
+        if (ltDescCreate(&desc, comp, scale) || ltLayoutCreate(&la, tin, D, D, D) || ltLayoutCreate(&ld, tout, D, D, D) || ltPrefCreate(&pref))
+            return false;
+        ltDescSetAttr(desc, HIPBLASLT_MATMUL_DESC_TRANSA, &opa, sizeof opa);
+        ltDescSetAttr(desc, HIPBLASLT_MATMUL_DESC_TRANSB, &opb, sizeof opb);
+        ltPrefSetAttr(pref, HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof ws);
+        memset(c.heur, 0, sizeof c.heur);
+        int found = 0;
+        if (ltHeuristic(h, desc, la, la, ld, ld, pref, 1, c.heur, &found) || found < 1) return false;
+        c.desc = desc; c.la = la; c.ld = ld; c.int_scale = (scale == HIP_R_32I);
+        return true;
+    };
+    auto enqueue = [&](Case& c, void* d) -> int {
+        const void* a = c.int_scale ? (const void*)&c.ai : (const void*)&c.af;
+        const void* b = c.int_scale ? (const void*)&c.bi : (const void*)&c.bf;
+        return ltMatmul(h, c.desc, a, c.dS, c.la, c.dS, c.la, b, d, c.ld, d, c.ld, &c.heur[0].algo, dW, ws_bytes, nullptr);
+    };
+    auto run = [&](Case& c) -> int {
+        int st = enqueue(c, c.dD);
         if (st) return st;
         return hipDeviceSynchronize_() ? -1 : 0;
     };
-    if (run() != 0) finish(3, false, "hipBLASLt matmul failed at the first run", 0);
-    std::vector<uint16_t> ref(N * N), out(N * N);
-    hipMemcpy_(ref.data(), dD, bytes, hipMemcpyDeviceToHost);
-    bool nonzero = false;
-    for (auto v : ref) if (v & 0x7fff) { nonzero = true; break; }
-    if (!nonzero) finish(3, false, "the reference result is all zero – the library did not compute", 0);
-    if (info) finish(0, true, "AI test pack works (hipBLASLt FP16 768x768)", 1);
+    auto first = [&](Case& c) -> bool {   // first run = reference; must not be all zero
+        if (run(c) != 0) return false;
+        size_t ob = (size_t)c.dim * c.dim * c.out_sz;
+        c.ref.resize(ob); c.out.resize(ob);
+        hipMemcpy_(c.ref.data(), c.dD, ob, hipMemcpyDeviceToHost);
+        for (auto v : c.ref) if (v) return true;
+        return false;
+    };
+    const int OPS[2][2] = {{HIPBLAS_OP_N, HIPBLAS_OP_N}, {HIPBLAS_OP_T, HIPBLAS_OP_N}};
 
-    // ~400 runs/s with sync + copy back + 2 ms pause, exactly like the PyTorch probe (partial load = boost jumps)
-    long long cycles = 1;
-    while (elapsed() < seconds) {
-        int st = run();
-        if (st != 0) finish(2, false, "hipBLASLt matmul error " + std::to_string(st) + " after " + std::to_string(cycles) + " runs (driver reset?)", cycles);
-        hipMemcpy_(out.data(), dD, bytes, hipMemcpyDeviceToHost);
-        cycles++;
-        if (memcmp(out.data(), ref.data(), bytes) != 0) {
-            size_t bad = 0;
-            for (size_t i = 0; i < out.size(); i++) bad += out[i] != ref[i];
-            char r[200];
-            snprintf(r, sizeof r, "wrong result in the 768 FP16 matrix (hipBLASLt) after %.1f s / %lld runs (%zu of %zu values)",
-                     elapsed(), cycles, bad, out.size());
-            finish(2, false, r, cycles);
+    {   // FP16 in / FP16 out, FP32 accumulate: values ~N(0,1)*0.05 (Box-Muller from a fixed LCG) - required
+        Case c; c.name = "FP16"; c.in_sz = 2; c.out_sz = 2;
+        std::vector<uint8_t> host((size_t)N * N * 2);
+        for (size_t k = 0; k < (size_t)N * N; k++) {
+            double u1 = ((lcg() >> 11) + 1.0) / 9007199254740993.0, u2 = (lcg() >> 11) / 9007199254740992.0;
+            uint16_t v = f2h((float)(sqrt(-2.0 * log(u1)) * cos(6.283185307179586 * u2) * 0.05));
+            memcpy(&host[k * 2], &v, 2);
         }
+        bool ok = false;
+        for (auto& o : OPS) if (setup(c, host, HIP_R_16F, HIP_R_16F, HIPBLAS_COMPUTE_32F, HIP_R_32F, o[0], o[1])) { ok = true; break; }
+        if (!ok) finish(3, false, "hipBLASLt found no FP16 kernel for this GPU (pack incomplete or GPU not supported)", 0);
+        if (!first(c)) finish(3, false, "hipBLASLt FP16 matmul failed at the first run", 0);
+        cases.push_back(std::move(c));
+    }
+    {   // FP8 E4M3 in / FP16 out, FP32 accumulate: |x| in [1/16, 1.9], random sign - never NaN (0x7F/0xFF) or Inf
+        Case c; c.name = "FP8"; c.in_sz = 1; c.out_sz = 2;
+        std::vector<uint8_t> host((size_t)N * N);
+        for (auto& b : host) { uint64_t r = lcg() >> 33; b = (uint8_t)(((r & 1) << 7) | ((3 + (r >> 1) % 5) << 3) | ((r >> 4) & 7)); }
+        bool ok = false;
+        for (int t : {HIP_R_8F_E4M3, HIP_R_8F_E4M3_FNUZ}) { for (auto& o : OPS) if (setup(c, host, t, HIP_R_16F, HIPBLAS_COMPUTE_32F, HIP_R_32F, o[0], o[1])) { ok = true; break; } if (ok) break; }
+        if (ok && first(c)) cases.push_back(std::move(c));
+    }
+    {   // INT8 in / INT32 out, INT32 accumulate: values -8..7
+        Case c; c.name = "INT8"; c.in_sz = 1; c.out_sz = 4;
+        std::vector<uint8_t> host((size_t)N * N);
+        for (auto& b : host) b = (uint8_t)(int8_t)((int)((lcg() >> 33) % 16) - 8);
+        bool ok = false;
+        for (int sc : {HIP_R_32I, HIP_R_32F}) { for (auto& o : OPS) if (setup(c, host, HIP_R_8I, HIP_R_32I, HIPBLAS_COMPUTE_32I, sc, o[0], o[1])) { ok = true; break; } if (ok) break; }
+        if (ok && first(c)) cases.push_back(std::move(c));
+    }
+    if (!only.empty()) { std::vector<Case> keep; for (auto& c : cases) if (c.name == only) keep.push_back(std::move(c)); if (!keep.empty()) cases.swap(keep); }
+    g_modes.clear();
+    for (auto& c : cases) g_modes += (g_modes.empty() ? "" : "+") + c.name;
+    if (info) finish(0, true, "AI test pack works (hipBLASLt " + g_modes + " 768x768)", 1);
+
+    // Heavy load for the bursts (v3.5.16): 4096x4096 FP16 matmuls (~0.14 TFLOP each) - the 768 matmul is too small to
+    // make the GPU boost (owner test 20:43: 2.2-2.4 GHz / ~50 W with 768 bursts, clean down to -190 mV).
+    Case big; big.name = "FP16 4096"; big.in_sz = 2; big.out_sz = 2; big.dim = 4096;
+    bool big_ok = false;
+    {
+        std::vector<uint8_t> host((size_t)4096 * 4096 * 2);
+        uint64_t s2 = 11;
+        for (size_t k = 0; k < (size_t)4096 * 4096; k++) {
+            s2 = s2 * 6364136223846793005ULL + 1442695040888963407ULL; double u1 = ((s2 >> 11) + 1.0) / 9007199254740993.0;
+            s2 = s2 * 6364136223846793005ULL + 1442695040888963407ULL; double u2 = (s2 >> 11) / 9007199254740992.0;
+            uint16_t v = f2h((float)(sqrt(-2.0 * log(u1)) * cos(6.283185307179586 * u2) * 0.05));
+            memcpy(&host[k * 2], &v, 2);
+        }
+        for (auto& o : OPS) if (setup(big, host, HIP_R_16F, HIP_R_16F, HIPBLAS_COMPUTE_32F, HIP_R_32F, o[0], o[1])) { big_ok = true; break; }
+        if (big_ok) big_ok = first(big);
+    }
+
+    // Load pattern (v3.5.16). Owner tests 2026-11-25: with one tiny matmul + "2 ms" pause (really 16 ms on Windows)
+    // the GPU sat at ~800 MHz and nothing failed even at -190 mV; the same pattern failed at -113 mV earlier that day,
+    // when something else kept the clocks up. Undervolt errors need HIGH clocks, so every second now has
+    //   0.30 s heavy burst: 4096x4096 FP16 matmuls back to back (GPU to full boost), last result compared
+    //        (fallback without the 4096 kernel: 96 768-matmuls into 8 buffers, all compared),
+    //   0.70 s partial load: one matmul, copy back, compare, 2 ms pause - the boost-jump pattern that exposed the error;
+    //   every 5th second the partial-load part runs FP8 / INT8 instead of FP16.
+    {
+        Case& c = cases[0];
+        size_t ob = (size_t)N * N * c.out_sz;
+        for (int k = 0; k < 8; k++) { void* d = nullptr; if (hipMalloc_(&d, ob)) break; c.ring.push_back(d); }
+    }
+    long long cycles = 1;
+    size_t rr = 0;
+    auto check = [&](Case& c, const uint8_t* got, const char* phase) {
+        if (memcmp(got, c.ref.data(), c.ref.size()) == 0) return;
+        size_t bad = 0, n = c.ref.size() / c.out_sz;
+        for (size_t i = 0; i < n; i++) bad += memcmp(got + i * c.out_sz, &c.ref[i * c.out_sz], c.out_sz) != 0;
+        char r[240];
+        snprintf(r, sizeof r, "wrong result in the 768 %s matrix (hipBLASLt, %s) after %.1f s / %lld runs (%zu of %zu values)",
+                 c.name.c_str(), phase, elapsed(), cycles, bad, n);
+        finish(2, false, r, cycles);
+    };
+    std::vector<uint8_t> tmp;
+    (void)big_ok;
+    while (elapsed() < seconds) {
+        double t = elapsed(), frac = t - floor(t);
+        if (frac < 0.30) {                                   // heavy burst: GPU to full boost
+            if (big_ok) {
+                int k = 0;
+                while (elapsed() - t < 0.30 && elapsed() < seconds) {
+                    for (int q = 0; q < 4; q++) {
+                        int st = enqueue(big, big.dD);
+                        if (st) finish(2, false, "hipBLASLt FP16 4096 matmul error " + std::to_string(st) + " (driver reset?)", cycles);
+                    }
+                    if (hipDeviceSynchronize_()) finish(2, false, "GPU error during a load burst (driver reset?)", cycles);
+                    k += 4;
+                }
+                tmp.resize(big.ref.size());
+                hipMemcpy_(tmp.data(), big.dD, tmp.size(), hipMemcpyDeviceToHost);
+                check(big, tmp.data(), "load burst");
+                cycles += k;
+            } else if (!cases[0].ring.empty()) {
+                Case& c = cases[0];
+                for (int k = 0; k < 96; k++) {
+                    int st = enqueue(c, c.ring[k % c.ring.size()]);
+                    if (st) finish(2, false, "hipBLASLt FP16 matmul error " + std::to_string(st) + " in a load burst (driver reset?)", cycles);
+                }
+                if (hipDeviceSynchronize_()) finish(2, false, "GPU error after a load burst (driver reset?)", cycles);
+                tmp.resize(c.ref.size());
+                for (void* d : c.ring) { hipMemcpy_(tmp.data(), d, tmp.size(), hipMemcpyDeviceToHost); check(c, tmp.data(), "load burst"); }
+                cycles += 96;
+            }
+            continue;
+        }
+        bool other = cases.size() > 1 && ((long long)floor(t)) % 5 == 4;
+        Case& c = other ? cases[1 + (rr++ % (cases.size() - 1))] : cases[0];
+        int st = run(c);
+        if (st != 0) finish(2, false, "hipBLASLt " + c.name + " matmul error " + std::to_string(st) + " after " + std::to_string(cycles) + " runs (driver reset?)", cycles);
+        hipMemcpy_(c.out.data(), c.dD, c.out.size(), hipMemcpyDeviceToHost);
+        check(c, c.out.data(), "partial load");
+        cycles++;
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
     finish(0, true, "", cycles);
