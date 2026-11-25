@@ -297,6 +297,7 @@ class SmartEngine:
         reader = threading.Thread(target=lambda: out.__setitem__("text", proc.stdout.read()), daemon=True)
         reader.start()
         thermal = False
+        hot_hits = 0
         limit = seconds + 90
         while proc.poll() is None:
             if self.stopped():
@@ -315,7 +316,9 @@ class SmartEngine:
             if hot:
                 tele["hots"].append(hot)
             self.report()
-            if hot >= MAX_HOTSPOT_C:
+            # v3.5.14: two readings in a row (~0.6 s apart) – one bogus sensor spike must not stop a test
+            hot_hits = hot_hits + 1 if hot >= MAX_HOTSPOT_C else 0
+            if hot_hits >= 2:
                 thermal = True
                 proc.kill()
                 break
@@ -338,6 +341,7 @@ class SmartEngine:
         reset_seen = self.p.smart_driver_reset_since(t0 - 2)
         if thermal:
             res["verdict"] = "thermal"
+            res["note"] = f"hotspot {tele['hot']:.0f} °C, limit {MAX_HOTSPOT_C:.0f} °C"
         elif rc == 0 and res.get("ok") and not reset_seen:
             res["verdict"] = "pass"
         elif rc == 2:
@@ -439,6 +443,22 @@ class SmartEngine:
             self.log(f"[ERROR] Wrong results already at FACTORY settings ({self.short(r)}). Something else is unstable "
                      "(other overclock tool, faulty card, driver). Tuning stopped – nothing was changed.")
             return False
+        if r["verdict"] == "thermal":
+            # v3.5.14 (Reddit, staticm00nlight: "thermal" in the self-check -> classic search without error counting ->
+            # -87 mV, Stellar Blade failed): heat is never a reason to fall back to the blind classic search.
+            if not getattr(self, "_sc_hot_retry", False) and hasattr(self.p, "smart_fan_boost") and self.p.smart_fan_boost(True):
+                self._sc_hot_retry = True
+                self.log(f"[!] Hotspot reached the tuner's limit in the self-check ({self.short(r)}) – cooling down and "
+                         "repeating it with the fans at full speed...")
+                try:
+                    self.p.smart_cooldown(60.0, 90)
+                    return self.selfcheck()
+                finally:
+                    self.p.smart_fan_boost(False)
+            self.log(f"[!] Hotspot reached the tuner's limit already at FACTORY settings ({self.short(r)})"
+                     + (" even with the fans at full speed" if getattr(self, "_sc_hot_retry", False) else "")
+                     + ". The card cannot be tested safely – improve airflow / fan curve, then re-run.")
+            return "too_hot"
         self.log(f"[!] Stress tool not usable ({self.short(r)}) -> falling back to the classic search.")
         return None
 
@@ -608,6 +628,8 @@ class SmartEngine:
         self.stage, self.stage_t0 = None, time.time()
         self.enter("selfcheck")
         ok = self.selfcheck()
+        if ok == "too_hot":
+            return {"ok": None, "why": f"the hotspot reached {MAX_HOTSPOT_C:.0f} °C already at factory settings – improve cooling", "rounds": 0}
         if ok is None:
             return {"ok": None, "why": "the stress tool is not usable on this driver", "rounds": 0}
         if not ok:
@@ -1469,6 +1491,9 @@ class SmartEngine:
         self.plan()
         self.enter("selfcheck")
         ok = self.selfcheck()
+        if ok == "too_hot":
+            self.result = {"reason": "too_hot"}
+            return None
         if ok is None:
             self.result = {"reason": "unusable"}
             return None

@@ -104,6 +104,7 @@ SAFETY_PROFILES = {
         "min_slope_per_25mhz": 3.2,
         "max_warm_spread_gbps": 3.2,
         "max_uv_floor_mv": -115,
+        "classic_uv_floor_mv": -55,          # v3.5.14: limit of the classic fallback (no error counting)
         "vram_max_offset_mhz": 250,
         "ai_soak_sec": 300,
         "burnin_sec": 45,
@@ -116,6 +117,7 @@ SAFETY_PROFILES = {
         "min_slope_per_25mhz": 2.8,
         "max_warm_spread_gbps": 3.8,
         "max_uv_floor_mv": -125,
+        "classic_uv_floor_mv": -65,          # v3.5.14: limit of the classic fallback (no error counting)
         "vram_max_offset_mhz": 300,
         "ai_soak_sec": 180,
         "burnin_sec": 30,
@@ -128,6 +130,7 @@ SAFETY_PROFILES = {
         "min_slope_per_25mhz": 2.0,
         "max_warm_spread_gbps": 6.5,
         "max_uv_floor_mv": -135,
+        "classic_uv_floor_mv": -75,          # v3.5.14: limit of the classic fallback (no error counting)
         "vram_max_offset_mhz": VRAM_MAX_OFFSET_MHZ,
         "ai_soak_sec": 90,
         "burnin_sec": 20,
@@ -1606,6 +1609,13 @@ Remove-Item $canary -Force -ErrorAction SilentlyContinue
         with open(os.path.join(WORK_DIR, "apply_sweetspot.bat"), "w", encoding="ascii") as bf:
             bf.write('@echo off\r\npowershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0apply_sweetspot.ps1"\r\n')
         tr = f'powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \\"{ps1}\\"'
+        # v3.5.14 (owner: a PowerShell window stayed open after every Windows start): at logon, before the desktop is ready,
+        # -WindowStyle Hidden often fails to hide the console. Windows 11 can start it without any console (conhost --headless).
+        try:
+            if sys.getwindowsversion().build >= 22000 and os.path.exists(os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "conhost.exe")):
+                tr = "conhost.exe --headless " + tr
+        except Exception:
+            pass
         task_cmd = f'schtasks /Create /F /TN "RDNA4_SweetSpot_AutoApply" /TR "{tr}" /SC ONLOGON /RL HIGHEST'
         r = subprocess.run(task_cmd, shell=True, capture_output=True, text=True, creationflags=CREATE_NO_WINDOW)
         if r.returncode == 0:
@@ -2073,8 +2083,8 @@ Remove-Item $canary -Force -ErrorAction SilentlyContinue
                     if reason == "factory_unstable":
                         self.log(" RESULT: the GPU produces wrong results already at FACTORY settings – nothing was tuned.")
                     elif reason == "too_hot":
-                        self.log(f" RESULT: TOO HOT TO VERIFY – the hotspot reached the tuner's limit ({smart_engine.MAX_HOTSPOT_C:.0f} °C) in "
-                                 "the final check. Not an instability: improve airflow or choose Quiet & cool, then re-run.")
+                        self.log(f" RESULT: TOO HOT TO VERIFY – the hotspot reached the tuner's limit ({smart_engine.MAX_HOTSPOT_C:.0f} °C) "
+                                 "even with the fans at full speed. Not an instability: improve airflow or choose Quiet & cool, then re-run.")
                     else:
                         self.log(" RESULT: NOT STABLE – no undervolt survived the hardening within the round budget.")
                     self.log("   Factory voltage, VRAM clock and power limit are active; nothing is applied at logon.")
@@ -2089,6 +2099,14 @@ Remove-Item $canary -Force -ErrorAction SilentlyContinue
                     self.reapply_power()
             elif self.smart_mode:
                 self.log("[!] rdna4_stress not found next to the tuner – using the classic search (run Build_Windows.bat).")
+            if not smart_used:
+                # v3.5.14 (Reddit, staticm00nlight): the classic search only notices crashes, not wrong results – it ran down
+                # to the -115 mV floor and ended at -87 mV, which failed Stellar Blade. Without error counting it may never go deep.
+                c_floor = int(self.profile_cfg.get("classic_uv_floor_mv", -60))
+                if uv_floor < c_floor:
+                    uv_floor = c_floor
+                    self.log(f"[!] Classic search cannot count wrong results – voltage search limited to {uv_floor} mV "
+                             f"(+{uv_guard} mV reserve on top).")
 
             # ==================================================================
             # PHASE 1: PROGRESSIVE FUNNEL CORE UNDERVOLT (15mV -> 5mV -> 2mV -> 1mV)

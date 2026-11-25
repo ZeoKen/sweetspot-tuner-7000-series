@@ -51,6 +51,7 @@ SAFETY_PROFILES = {
         "min_slope_per_25mhz": 3.2,
         "max_warm_spread_gbps": 3.2,
         "max_uv_floor_mv": -115,
+        "classic_uv_floor_mv": -55,
         "ai_soak_sec": 300,
         "burnin_sec": 45,
         "ai_margin_mv": 4
@@ -62,6 +63,7 @@ SAFETY_PROFILES = {
         "min_slope_per_25mhz": 2.8,
         "max_warm_spread_gbps": 3.8,
         "max_uv_floor_mv": -125,
+        "classic_uv_floor_mv": -65,
         "ai_soak_sec": 180,
         "burnin_sec": 30,
         "ai_margin_mv": 3
@@ -73,6 +75,7 @@ SAFETY_PROFILES = {
         "min_slope_per_25mhz": 2.0,
         "max_warm_spread_gbps": 6.5,
         "max_uv_floor_mv": -135,
+        "classic_uv_floor_mv": -75,
         "ai_soak_sec": 90,
         "burnin_sec": 20,
         "ai_margin_mv": 0
@@ -1100,7 +1103,7 @@ WantedBy=multi-user.target
                 self.state["phase"] = "failed"
                 self.save_state()
                 self.log(" RESULT: " + ("wrong results already at FACTORY settings – nothing was tuned." if reason == "factory_unstable"
-                                       else (f"TOO HOT TO VERIFY – hotspot reached {smart_engine.MAX_HOTSPOT_C:.0f} °C in the final check "
+                                       else (f"TOO HOT TO VERIFY – hotspot reached {smart_engine.MAX_HOTSPOT_C:.0f} °C even with full fans "
                                              "(cooling limit, not an instability; improve airflow or choose Quiet & cool)."
                                              if reason == "too_hot" else "NOT STABLE – no undervolt survived the hardening."))
                          + " Factory values are active; nothing is persisted.")
@@ -1111,6 +1114,12 @@ WantedBy=multi-user.target
                 self._apply_power_limit()
         elif self.smart_mode:
             self.log("[!] rdna4_stress not found – using the classic search (build it with ./build_linux.sh).")
+        if not smart_used:
+            # v3.5.14: the classic search cannot count wrong results – never let it go deep (see Windows tuner)
+            c_floor = int(self.profile_cfg.get("classic_uv_floor_mv", -60))
+            if uv_floor < c_floor:
+                uv_floor = c_floor
+                self.log(f"[!] Classic search cannot count wrong results – voltage search limited to {uv_floor} mV.")
         fine_uv_steps = [2, 1]
         fine_uv_idx = -1
 
