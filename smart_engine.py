@@ -142,7 +142,10 @@ AI_EDGE_RESERVE_MV = {"rock_solid": 10, "balanced": 5, "aggressive": 0}
 NO_AI_EXTRA_MV = {"rock_solid": 35, "balanced": 25, "aggressive": 10}
 # Log 2026-11-23 15:37: FP16 matrix pack edge -94 mV, AI probe FAIL at -82 (= pack edge + 12 reserve), PASS at -77 / -72;
 # the native diag at -82 did not see it. Without an AI judge the pack edge needs this much more than the preset reserve.
-NO_AI_PACK_EXTRA_MV = {"rock_solid": 20, "balanced": 12, "aggressive": 5}   # owner 21:44: +25 Standard until the graphics test (rdna4_stress gfx) is validated – Reddit game crashes on v3.4.8
+# v3.5.17 (Reddit staticm00nlight, v3.5.14 + v3.5.16, Efficiency/Standard, no AI test, RX 9070 XT running at 93-98 °C):
+# FP16 matrix edge -110 mV + 12 + 12 = -86 mV failed Stellar Blade twice (-87 in v3.5.14); his older -62 mV run was
+# game-stable. Without an AI judge the game edge can sit >24 mV above the pack edge -> doubled (provisional, collect logs).
+NO_AI_PACK_EXTRA_MV = {"rock_solid": 36, "balanced": 24, "aggressive": 12}   # owner 21:44: +25 Standard until the graphics test (rdna4_stress gfx) is validated – Reddit game crashes on v3.4.8
 
 
 class SmartEngine:
@@ -1303,6 +1306,17 @@ class SmartEngine:
         return max(int(info.get("min", val)), min(int(info.get("max", val)), val))
 
     def search_power(self):
+        """Wrapper (v3.5.17): a fan boost started for a hot goal-grid reading is undone before step 4 and the hardening."""
+        self._goal_hot_retry = False
+        try:
+            return self._search_power()
+        finally:
+            if getattr(self, "_goal_hot_retry", False) and getattr(self, "_fans_boosted", False) and hasattr(self.p, "smart_fan_boost"):
+                self.p.smart_fan_boost(False)
+                self._fans_boosted = False
+                self.log("    -> fan curve back to normal.")
+
+    def _search_power(self):
         """Goal optimizer (v3.5.12): measures speed and power over a small grid of power limit x max-clock offset under the
         realistic cross load (core + VRAM, 2 x 6 s per point), keeps the Pareto-optimal points (nothing else is faster AND
         uses less power) and picks the best one for the goal's metric. Near-ties (inside the measurement noise) go to the
@@ -1345,10 +1359,30 @@ class SmartEngine:
             time.sleep(1.0)
             return True
 
-        def measure():
+        def cool_for_retry():
+            """v3.5.17 (Reddit staticm00nlight, log 2026-11-25 21:09: hotspot 94 °C in the reference reading -> the goal
+            optimizer silently stayed at 0 % / factory clock, Quiet & cool did nothing): heat is a cooling limit, not a
+            failed reading. Fans to full speed (restored after the hardening), cool down, measure again."""
+            if getattr(self, "_goal_hot_retry", False):
+                return False
+            self._goal_hot_retry = True
+            boosted = hasattr(self.p, "smart_fan_boost") and self.p.smart_fan_boost(True)
+            if boosted:
+                self._fans_boosted = self._fans_boosted_used = True
+            self.log("    [!] Hotspot limit reached while measuring the goal grid – a cooling limit, not instability. "
+                     + ("Fans to full speed, " if boosted else "") + "cooling down and measuring again...")
+            self.p.smart_reset()
+            self.p.smart_cooldown(65.0, 90)
+            self.apply()
+            time.sleep(1.0)
+            return True
+
+        def measure(_again=True):
             ms = []
             for _ in range(2):           # v3.5.11: the 6 s cross-load reading scatters by about ±15 W -> average two
                 m = self.p.smart_measure(6)
+                if m.get("thermal") and _again and cool_for_retry():
+                    return measure(False)
                 if not m.get("ok") or m.get("hung") or self.p.smart_driver_reset_since(time.time() - 20):
                     self.p.smart_reset()
                     time.sleep(2.0)
@@ -1364,7 +1398,9 @@ class SmartEngine:
         self.p.smart_measure(8)                                   # warm-up: clocks and temperature settle
         ref = measure()
         if not ref:
-            self.log("[!] Goal optimizer: reference measurement failed – staying at 0 % / factory clock limit.")
+            self.log("[!] Goal optimizer: reference measurement failed"
+                     + (" (card too hot even with the fans at full speed)" if getattr(self, "_goal_hot_retry", False) else "")
+                     + " – staying at 0 % / factory clock limit.")
             self.p.smart_set_power(0)
             self.apply()
             return
@@ -1579,7 +1615,8 @@ class SmartEngine:
             add = pack_add = NO_AI_PACK_EXTRA_MV.get(self.mode, 12)
             final_uv = min(0, final_uv + add)
             self.log(f"No AI soak available: +{add} mV extra over the FP16 matrix edge = {final_uv} mV (on the author's card "
-                     "PyTorch found errors 12 mV above that edge; with ROCm + PyTorch the edge is measured instead).")
+                     "PyTorch found errors 12 mV above that edge, and a user's game crashed 24 mV above it; with the AI test "
+                     "set up, the edge is measured instead).")
             pre = min(30, max(0, int(learned or 0) - 4))   # v3.5.9: first run without card profile -> learned is None (Reddit crash)
             pre_used = pre
             if pre:

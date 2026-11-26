@@ -473,9 +473,35 @@ class RDNA4AutoTuner:
             except Exception:
                 pass
 
+    def _clock_note(self, clks, pws):
+        """v3.5.17: how hard did the AI test drive the GPU? Undervolt errors need high clocks - on the owner's card the
+        AI test ran at ~2.2 GHz one evening and passed even at -163 mV. Logs the reached clock/power and warns when the
+        test peaked far below the highest clock this run has seen under the tuner's own load."""
+        clks = sorted(c for c in clks if c > 300)
+        if not clks:
+            return ""
+        top = clks[-1]
+        p90 = clks[int(0.9 * (len(clks) - 1))]
+        pmax = max(pws) if pws else 0
+        ref = getattr(self, "_max_gfx_seen", 0)
+        self.log(f"    AI test load: GPU clock up to {top} MHz (90 % of readings <= {p90} MHz), power up to {int(pmax)} W"
+                 + (f" - highest clock in this run so far: {ref} MHz" if ref else ""))
+        if ref and top < 0.85 * ref:
+            self.log(f"    [!] The GPU did not boost during the AI test ({top} MHz vs {ref} MHz under the tuner's own load). "
+                     "Its result is less meaningful - the tuner's own tests and the reserve still apply. "
+                     "Close other GPU apps and check the Windows power plan if this repeats.")
+            return f" | GPU only up to {top} MHz (low)"
+        return f" | GPU up to {top} MHz"
+
     def note_telemetry(self, tele):
         """Remember fan speed and (if enabled) append one telemetry row per second to telemetry_log.csv."""
         fan = int(tele.get("fan_rpm", 0) or 0)
+        try:
+            g = int(tele.get("gfx_mhz", 0) or 0)
+            if 300 < g < 4000 and not getattr(self, "_in_ai_test", False):
+                self._max_gfx_seen = max(getattr(self, "_max_gfx_seen", 0), g)
+        except Exception:
+            pass
         if fan > 0:
             self.last_fan = fan
         if not self.log_fan or time.time() - self._fan_csv_t < 1.0:
@@ -1132,9 +1158,12 @@ class RDNA4AutoTuner:
         thermal = False
         hot_hits = 0
         last_note = t0
+        clks, pws = [], []
+        self._in_ai_test = True
         while proc.poll() is None:
             if self.stop_event.is_set():
                 proc.kill()
+                self._in_ai_test = False
                 return "aborted", "Aborted by user"
             time.sleep(1.5)
             tele = self.call_bridge(["--status"], quiet=True)
@@ -1144,6 +1173,7 @@ class RDNA4AutoTuner:
                                     hotspot_c=hs, power_w=tele.get("power_w", 0), uv_mv=self.state["current_uv_mv"],
                                     phase=self.state["phase"])
                 self.note_telemetry(tele)
+                clks.append(int(tele.get("gfx_mhz", 0) or 0)); pws.append(float(tele.get("power_w", 0) or 0))
                 hot_hits = hot_hits + 1 if (MAX_HOTSPOT_TEMP_C <= hs < 130) else 0
                 if hot_hits >= THERMAL_CONFIRM_SAMPLES:
                     thermal = True
@@ -1154,9 +1184,12 @@ class RDNA4AutoTuner:
                 self.log(f"    ... AI soak running ({format_soak_progress(int(time.time() - t0), int(seconds))})")
             if time.time() - t0 > seconds + 240:          # hängt -> als instabil werten
                 proc.kill()
+                self._in_ai_test = False
                 return "fail", "KI-Stresstest hängt (Zeitüberschreitung)"
+        self._in_ai_test = False
         if thermal:
             return "thermal", f"Hotspot-Grenze {MAX_HOTSPOT_TEMP_C}°C erreicht"
+        clock_txt = self._clock_note(clks, pws)
         rc = proc.returncode
         info = {}
         try:
@@ -1169,7 +1202,7 @@ class RDNA4AutoTuner:
                   f"{info.get('cycles', 0)} cycles | {info.get('vram_gb', 0)} GB VRAM held | "
                   f"{info.get('checked_gb', 0)} GB re-verified | {info.get('seconds', 0)} s")
         if rc == 0 and info.get("ok"):
-            return "pass", detail
+            return "pass", detail + clock_txt
         if rc == 3:
             return "skip", info.get("reason", "Test nicht ausführbar")
         return "fail", info.get("reason") or f"KI-Prozess abgestürzt (Exit-Code {rc})"
@@ -1736,6 +1769,7 @@ Remove-Item $canary -Force -ErrorAction SilentlyContinue
         # at 55 W): the in-process graphics measurement has no timeout – a driver hang blocked the whole tuner. Run it in
         # a worker thread with a deadline; a hang counts as "not stable" and the engine resets the card.
         box = {}
+        self.thermal_tripped = False
 
         def work():
             try:
@@ -1750,7 +1784,8 @@ Remove-Item $canary -Force -ErrorAction SilentlyContinue
             self.measure_hung = True
             return {"ok": False, "gflops": 0, "power_w": 0, "clock_mhz": 0, "hung": True}
         ok, clk, pwr, gf = box["r"]
-        return {"ok": bool(ok) and gf > 0, "gflops": gf, "power_w": pwr, "clock_mhz": clk}
+        return {"ok": bool(ok) and gf > 0, "gflops": gf, "power_w": pwr, "clock_mhz": clk,
+                "thermal": bool(getattr(self, "thermal_tripped", False))}
 
     def smart_ai_soak(self, seconds):
         kind, why = self.ai_engine()

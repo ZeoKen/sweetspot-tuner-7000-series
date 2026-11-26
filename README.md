@@ -2,7 +2,7 @@
 
 **SpawnItems** · [spawnitems-group.gitlab.io](https://spawnitems-group.gitlab.io) · MIT License
 
-Automatic undervolt, VRAM clock and power-limit tuning for **AMD Radeon RX 9070 XT, RX 9070 and RX 9060 XT** (RDNA 4) – Windows app and Linux command line. Experimental: RX 6000 / RX 7000 (RDNA 2/3) – Windows: toggle "Experimental: RX 6000 / 7000", Linux: `--experimental-legacy`. Voltage is absolute on these cards (stock + offset); the VRAM search stays inside the driver's limits.
+Automatic undervolt, VRAM clock and power-limit tuning for **AMD Radeon RX 9070 XT, RX 9070 and RX 9060 XT** (RDNA 4) – Windows app and Linux command line (**Linux: experimental**, not yet confirmed on real hardware – logs welcome). Experimental: RX 6000 / RX 7000 (no user report yet) (RDNA 2/3) – Windows: toggle "Experimental: RX 6000 / 7000", Linux: `--experimental-legacy`. Voltage is absolute on these cards (stock + offset); the VRAM search stays inside the driver's limits.
 
 **No dependencies.** Everything the tuner needs ships in the download or comes with Windows / Linux and the AMD driver. No games, no extra tools, no installers. ROCm + PyTorch are an *optional* extra test.
 
@@ -79,12 +79,15 @@ Author's RX 9070 XT (v3.5.12, Standard, AI soak on): **Max FPS** picked +200 MHz
 2. Run `RX9070XT_SweetSpot_Tuner.exe` **as administrator**.
 3. Choose **Goal** and **Stability**, click **Start tuning**. Stable takes about 20 minutes, Standard about 12, Aggressive about 9. The progress bar is time-planned and runs smoothly to 100 %.
 
-## Quick start (Linux)
+## Quick start (Linux) – experimental
+
+The Linux version follows every Windows change, but no run on real hardware has been reported yet. Please send your `tuner_debug.log` (GitLab issue or Reddit) – it is the fastest way to make it stable.
+
 ```sh
 sh build_linux.sh                            # builds rdna4_stress (needs g++), Vulkan runtime: Mesa RADV
 sudo python3 autotuner_linux.py --preset stable --goal balanced
 ```
-Needs `amdgpu.ppfeaturemask=0xffffffff`. Options: `--preset stable|standard|aggressive`, `--goal performance|balanced|efficiency`, `--power auto|off|manual --power-limit N`, `--no-clock-cap`, `--classic`, `--yes`, `--no-persist`, `--experimental-legacy`.
+Needs `amdgpu.ppfeaturemask=0xffffffff`. Options: `--preset stable|standard|aggressive`, `--goal performance|balanced|efficiency`, `--power auto|off|manual --power-limit N`, `--no-clock-cap`, `--classic`, `--yes`, `--no-persist`, `--experimental-legacy`, `--reset` (back to factory + remove the boot service).
 
 ## Building from source
 * **Windows:** `Build_Windows.bat` (Visual Studio Build Tools for the two small C++ helpers, Python + PyInstaller for the app). Without MSVC the prebuilt helpers are kept. Since v3.5.9 the app is built as a folder (`RX9070XT_SweetSpot_Tuner.exe` + `_internal`), never UPX-packed, with version information – self-extracting one-file exes are a common false-positive trigger for antivirus heuristics. Optional code signing: a local `sign_config.bat` (not in git) that sets `SIGN_CMD`.

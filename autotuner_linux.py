@@ -224,8 +224,34 @@ class RDNA4LinuxAutoTuner:
         self.state["history"].append(line)
         self.save_state()
 
+    def _clock_note(self, clks, pws):
+        """v3.5.17: how hard did the AI test drive the GPU? Undervolt errors need high clocks - on the owner's card the
+        AI test ran at ~2.2 GHz one evening and passed even at -163 mV. Logs the reached clock/power and warns when the
+        test peaked far below the highest clock this run has seen under the tuner's own load."""
+        clks = sorted(c for c in clks if c > 300)
+        if not clks:
+            return ""
+        top = clks[-1]
+        p90 = clks[int(0.9 * (len(clks) - 1))]
+        pmax = max(pws) if pws else 0
+        ref = getattr(self, "_max_gfx_seen", 0)
+        self.log(f"    AI test load: GPU clock up to {top} MHz (90 % of readings <= {p90} MHz), power up to {int(pmax)} W"
+                 + (f" - highest clock in this run so far: {ref} MHz" if ref else ""))
+        if ref and top < 0.85 * ref:
+            self.log(f"    [!] The GPU did not boost during the AI test ({top} MHz vs {ref} MHz under the tuner's own load). "
+                     "Its result is less meaningful - the tuner's own tests and the reserve still apply. "
+                     "Close other GPU apps and check the power profile (power-profile-daemon / amdgpu power_dpm_force_performance_level) if this repeats.")
+            return f" | GPU only up to {top} MHz (low)"
+        return f" | GPU up to {top} MHz"
+
     def note_telemetry(self, tele):
         fan = int(tele.get("fan_rpm", 0) or 0)
+        try:
+            g = int(tele.get("gfx_mhz", 0) or 0)
+            if 300 < g < 4000 and not getattr(self, "_in_ai_test", False):
+                self._max_gfx_seen = max(getattr(self, "_max_gfx_seen", 0), g)
+        except Exception:
+            pass
         if fan > 0:
             self.last_fan = fan
         if not self.log_fan or time.time() - self._fan_csv_t < 1.0:
@@ -267,22 +293,29 @@ class RDNA4LinuxAutoTuner:
             return "skip", f"could not start: {e}"
         t0 = last_note = time.time()
         hot_hits = 0
+        clks, pws = [], []
+        self._in_ai_test = True
         while proc.poll() is None:
             time.sleep(1.5)
             tele = self.bridge.get_telemetry()
             if "error" not in tele:
                 self.note_telemetry(tele)
+                clks.append(int(tele.get("gfx_mhz", 0) or 0)); pws.append(float(tele.get("power_w", 0) or 0))
                 hs = tele.get("hotspot_c", 0)
                 hot_hits = hot_hits + 1 if (MAX_HOTSPOT_TEMP_C <= hs < 130) else 0
                 if hot_hits >= THERMAL_CONFIRM_SAMPLES:
                     proc.kill()
+                    self._in_ai_test = False
                     return "thermal", f"hotspot limit {MAX_HOTSPOT_TEMP_C} C reached"
             if time.time() - last_note > 30:
                 last_note = time.time()
                 self.log(f"    ... AI soak running ({int(time.time() - t0)}/{int(seconds)} s)")
             if time.time() - t0 > seconds + 240:
                 proc.kill()
+                self._in_ai_test = False
                 return "fail", "AI stress test hung (timeout)"
+        self._in_ai_test = False
+        clock_txt = self._clock_note(clks, pws)
         info = {}
         try:
             with open(AI_STRESS_RESULT, "r", encoding="utf-8") as f:
@@ -292,7 +325,7 @@ class RDNA4LinuxAutoTuner:
         detail = (f"{info.get('cycles', 0)} cycles | {info.get('vram_gb', 0)} GB VRAM held | "
                   f"{info.get('checked_gb', 0)} GB re-verified | {info.get('seconds', 0)} s")
         if proc.returncode == 0 and info.get("ok"):
-            return "pass", detail
+            return "pass", detail + clock_txt
         if proc.returncode == 3:
             return "skip", info.get("reason", "test not runnable")
         return "fail", info.get("reason") or f"AI process crashed (exit code {proc.returncode})"
@@ -455,6 +488,7 @@ class RDNA4LinuxAutoTuner:
         # at 55 W): the in-process graphics measurement has no timeout – a driver hang blocked the whole tuner. Run it in
         # a worker thread with a deadline; a hang counts as "not stable" and the engine resets the card.
         box = {}
+        self.thermal_tripped = False
 
         def work():
             try:
@@ -469,7 +503,8 @@ class RDNA4LinuxAutoTuner:
             self.measure_hung = True
             return {"ok": False, "gflops": 0, "power_w": 0, "clock_mhz": 0, "hung": True}
         ok, clk, pwr, gf = box["r"]
-        return {"ok": bool(ok) and gf > 0, "gflops": gf, "power_w": pwr, "clock_mhz": clk}
+        return {"ok": bool(ok) and gf > 0, "gflops": gf, "power_w": pwr, "clock_mhz": clk,
+                "thermal": bool(getattr(self, "thermal_tripped", False))}
 
     def smart_ai_soak(self, seconds):
         py = self.ai_python() if os.path.exists(AI_STRESS_SCRIPT) else None
@@ -1352,7 +1387,31 @@ if __name__ == "__main__":
     parser.add_argument("--ai-pack-install", metavar="GPU_NAME", nargs="?", const="auto", default=None,
                         help="Download the AI test pack (AMD hipBLASLt, ~90 MB, experimental on Linux) and exit")
     parser.add_argument("--ai-pack-remove", action="store_true", help="Delete the AI test pack and exit")
+    parser.add_argument("--reset", action="store_true",
+                        help="Back to factory: reset voltage, memory clock, power limit and clock cap, remove the boot service, exit")
     args = parser.parse_args()
+    if args.reset:      # v3.5.17: the Linux counterpart of the app's "Back to factory" button
+        from linux_sysfs_bridge import RDNA4LinuxSysfsBridge
+        ok = True
+        try:
+            r = RDNA4LinuxSysfsBridge().reset()
+            if isinstance(r, dict) and r.get("error"):
+                raise RuntimeError(r["error"])
+            print("GPU reset to factory values.")
+        except Exception as e:
+            ok = False
+            print(f"GPU reset failed: {e} (run with sudo?)")
+        if os.path.exists(SYSTEMD_SERVICE_PATH):
+            try:
+                subprocess.run(["systemctl", "disable", "--now", "rdna4-sweetspot.service"], check=False,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                os.remove(SYSTEMD_SERVICE_PATH)
+                subprocess.run(["systemctl", "daemon-reload"], check=False)
+                print("Boot service rdna4-sweetspot.service removed.")
+            except Exception as e:
+                ok = False
+                print(f"Could not remove the boot service: {e} (run with sudo?)")
+        sys.exit(0 if ok else 1)
     if args.ai_pack_install or args.ai_pack_remove:
         import ai_pack
         if args.ai_pack_remove:
