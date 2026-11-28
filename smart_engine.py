@@ -353,7 +353,9 @@ class SmartEngine:
             res["verdict"] = "unusable"
         else:
             res["verdict"] = "crash"
-            res.setdefault("note", "driver reset" if reset_seen else f"tool ended unexpectedly (exit {rc})")
+            res.setdefault("note", "driver reset" if reset_seen else (
+                "no JSON output (exit 0)" if rc == 0 else f"tool ended unexpectedly (exit {rc})"
+            ))
         if res["verdict"] == "crash":
             self.p.smart_reset()
             time.sleep(3.0)
@@ -462,6 +464,11 @@ class SmartEngine:
                      + (" even with the fans at full speed" if getattr(self, "_sc_hot_retry", False) else "")
                      + ". The card cannot be tested safely – improve airflow / fan curve, then re-run.")
             return "too_hot"
+        if r.get("rc") == 0 and r["verdict"] == "crash" and not getattr(self, "_sc_empty_retry", False):
+            self._sc_empty_retry = True
+            self.log("[!] Self-check ended with exit 0 and no JSON output – retrying once after 1.5 s...")
+            time.sleep(1.5)
+            return self.selfcheck()
         self.log(f"[!] Stress tool not usable ({self.short(r)}) -> falling back to the classic search.")
         return None
 
@@ -593,12 +600,21 @@ class SmartEngine:
             else:
                 bad = mid
         # confirmation: a marginal value can pass once by luck
+        hot_confirm_retried = False
         for _ in range(6):
             if self.stopped() or good >= 0:
                 break
             r = self.screen(good, mult=3.0)
             if r["verdict"] == "pass":
                 self.log(f"[OK] {good} mV confirmed with a 3x longer screen ({self.short(r)}).")
+                break
+            if r["verdict"] == "thermal":
+                if not hot_confirm_retried:
+                    hot_confirm_retried = True
+                    self.log(f"    -> {good} mV hit hotspot limit during confirmation ({self.short(r)}) – cooling down and retrying once...")
+                    self.p.smart_cooldown(65.0, 60)
+                    continue
+                self.log(f"[!] Hotspot limit reached again during confirmation ({self.short(r)}) – keeping {good} mV (cooling limit, not a voltage error).")
                 break
             self.log(f"    -> {good} mV failed the confirmation ({self.short(r)}) -> {good + 2} mV")
             good = min(0, good + 2)

@@ -33,7 +33,7 @@ TELEMETRY_CSV = os.path.join(WORK_DIR, "telemetry_log.csv")
 THERMAL_CONFIRM_SAMPLES = 4    # a single bogus sensor sample must not abort the run
 # Python mit ROCm-PyTorch für den KI-Stresstest (überschreibbar per Umgebungsvariable RDNA4_AI_PYTHON)
 def _ai_python_candidates():
-    """ROCm-PyTorch Python for the optional AI soak. v3.5.6 only looked at <parent of the program folder>\06_ComfyUI_Studio
+    r"""ROCm-PyTorch Python for the optional AI soak. v3.5.6 only looked at <parent of the program folder>\06_ComfyUI_Studio
     \venv_rocm – started from another folder (e.g. Portable_Release) the soak silently disappeared. Now: env variable,
     then every parent folder (up to 4 levels) and E:\AI, the venv the AI Studio currently uses first."""
     out = [os.environ.get("RDNA4_AI_PYTHON", "")]
@@ -521,7 +521,7 @@ class RDNA4AutoTuner:
         """Compact diagnostic digest (<1500 chars) for Reddit comments & LLM analysis."""
         lines = []
         try:
-            with open(self.log_path, "r", encoding="utf-8", errors="ignore") as f:
+            with open(LOG_FILE, "r", encoding="utf-8", errors="ignore") as f:
                 raw = f.readlines()
             keep_tokens = (
                 "Goal / Mode", "Detected GPU:", "[OpenGL Hardware Context]",
@@ -646,6 +646,15 @@ class RDNA4AutoTuner:
             detail = f"ExitCode={rc} ({rc_hex}) | stdout='{out}' | stderr='{err_out}'"
             if not quiet:
                 self.log(f"[DEBUG] Bridge call {args} failed -> {detail}")
+            return {"error": detail}
+        except OSError as e:
+            if getattr(e, "winerror", None) == 4551:
+                detail = (f"Windows Application Control / Smart App Control blocked {os.path.basename(BRIDGE_EXE)} (WinError 4551). "
+                          "Allow/unblock the extracted tuner folder in Windows Security -> App & browser control (or AppLocker/WDAC policy), or run from source.")
+            else:
+                detail = f"Exception: {str(e)}"
+            if not quiet:
+                self.log(f"[DEBUG] Bridge call {args} exception -> {detail}")
             return {"error": detail}
         except Exception as e:
             detail = f"Exception: {str(e)}"
@@ -841,7 +850,7 @@ class RDNA4AutoTuner:
 
                 sample_gbps = []
                 dispatches_per_trial = 24
-                for trial in range(5):
+                for trial in range(6):
                     gl["glUniform1f"](loc_scale, ctypes.c_float(0.1250001 + trial * 0.000001))
                     gl["glBeginQuery"](GL_TIME_ELAPSED, time_query.value)
                     for _ in range(dispatches_per_trial):
@@ -856,7 +865,7 @@ class RDNA4AutoTuner:
                     bytes_moved = dispatches_per_trial * (320.0 * 1024.0 * 1024.0)
                     sample_gbps.append((bytes_moved / sec) / 1e9)
 
-                warm_trials = sample_gbps[1:]
+                warm_trials = sample_gbps[2:]
                 warm_sorted = sorted(warm_trials)
                 warm_min = warm_sorted[0]
                 warm_max = warm_sorted[-1]
@@ -2168,6 +2177,7 @@ Remove-Item $canary -Force -ErrorAction SilentlyContinue
                     else:
                         self.log(" RESULT: NOT STABLE – no undervolt survived the hardening within the round budget.")
                     self.log("   Factory voltage, VRAM clock and power limit are active; nothing is applied at logon.")
+                    self.log("   Tip: previous working values (if any) are archived in the 'history' folder (Adrenalin_Manuelle_Werte_*.txt) – re-apply via Stability check -> Own values.")
                     self.log("=" * 72)
                     archive_run_outputs(WORK_DIR, gpu_name, self.profile_cfg["label"] + "_NOT_STABLE")
                     self.open_log_on_failure()
@@ -2445,6 +2455,7 @@ Remove-Item $canary -Force -ErrorAction SilentlyContinue
                     self.log("=" * 72)
                     self.log(" RESULT: NOT STABLE – no undervolt survived the AI hardening within the round budget.")
                     self.log("   Factory voltage, VRAM clock and power limit are active; nothing is applied at logon.")
+                    self.log("   Tip: previous working values (if any) are archived in the 'history' folder (Adrenalin_Manuelle_Werte_*.txt) – re-apply via Stability check -> Own values.")
                     self.log("   Tips: close overlays/recorders/AI apps, try the 'Stable' preset, VRAM timing = Default,")
                     self.log("   and post this log – it helps calibrate the presets.")
                     self.log("=" * 72)

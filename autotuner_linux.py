@@ -296,6 +296,10 @@ class RDNA4LinuxAutoTuner:
         clks, pws = [], []
         self._in_ai_test = True
         while proc.poll() is None:
+            if self.stop_event.is_set():
+                proc.kill()
+                self._in_ai_test = False
+                return "aborted", "Aborted by user"
             time.sleep(1.5)
             tele = self.bridge.get_telemetry()
             if "error" not in tele:
@@ -322,7 +326,9 @@ class RDNA4LinuxAutoTuner:
                 info = json.load(f)
         except Exception:
             pass
-        detail = (f"{info.get('cycles', 0)} cycles | {info.get('vram_gb', 0)} GB VRAM held | "
+        detail = (f"{info.get('cycles', 0)} runs of the 768 {info.get('modes', 'FP16').replace('+', '/')} matrices (hipBLASLt, AI test pack) | {info.get('seconds', 0)} s"
+                  if native else
+                  f"{info.get('cycles', 0)} cycles | {info.get('vram_gb', 0)} GB VRAM held | "
                   f"{info.get('checked_gb', 0)} GB re-verified | {info.get('seconds', 0)} s")
         if proc.returncode == 0 and info.get("ok"):
             return "pass", detail + clock_txt
@@ -336,6 +342,8 @@ class RDNA4LinuxAutoTuner:
         t0 = time.time()
         i = 0
         while time.time() - t0 < seconds:
+            if self.stop_event.is_set():
+                return "aborted", "Aborted by user"
             mode = "combined_burnin" if i % 2 == 0 else "core_uv"
             dur = int(max(8, min(30, seconds - (time.time() - t0))))
             self.thermal_tripped = False
@@ -737,7 +745,7 @@ class RDNA4LinuxAutoTuner:
 
                 sample_gbps = []
                 dispatches_per_trial = 24
-                for trial in range(5):
+                for trial in range(6):
                     glUniform1f(loc_scale, ctypes.c_float(0.1250001 + trial * 0.000001))
                     glBeginQuery(GL_TIME_ELAPSED, time_query.value)
                     for _ in range(dispatches_per_trial):
@@ -752,7 +760,7 @@ class RDNA4LinuxAutoTuner:
                     bytes_moved = dispatches_per_trial * (320.0 * 1024.0 * 1024.0)
                     sample_gbps.append((bytes_moved / sec) / 1e9)
 
-                warm_trials = sample_gbps[1:]
+                warm_trials = sample_gbps[2:]
                 warm_sorted = sorted(warm_trials)
                 warm_min = warm_sorted[0]
                 warm_max = warm_sorted[-1]
@@ -796,6 +804,8 @@ class RDNA4LinuxAutoTuner:
                 chopper_sleeps = [0.003, 0.007, 0.014, 0.004]
 
                 while time.time() - start < duration_sec:
+                    if self.stop_event.is_set():
+                        return False, 0, 0, 0.0
                     if thermal_abort.is_set():
                         self.log(f"[!] Thermal cutoff ({MAX_HOTSPOT_TEMP_C}°C) reached!")
                         self.thermal_tripped = True
@@ -1147,7 +1157,7 @@ WantedBy=multi-user.target
                                        else (f"TOO HOT TO VERIFY – hotspot reached {smart_engine.MAX_HOTSPOT_C:.0f} °C even with full fans "
                                              "(cooling limit, not an instability; improve airflow or choose Quiet & cool)."
                                              if reason == "too_hot" else "NOT STABLE – no undervolt survived the hardening."))
-                         + " Factory values are active; nothing is persisted.")
+                         + " Factory values are active; nothing is persisted. Previous values (if any): RDNA4_Linux_SweetSpot_Summary.txt.")
                 return False
             else:
                 self.log("Classic search is used instead (stress tool unavailable).")
@@ -1220,7 +1230,7 @@ WantedBy=multi-user.target
         consecutive_stalls = 0
 
         while self.state["phase"] == "vram":
-            step_mhz = (50 if self.state["best_stable_vram_mhz"] < (self.state["base_vram_mhz"] + 150) else 25) if fine_vram_idx < 0 else fine_vram_steps[fine_vram_idx]
+            step_mhz = 25 if fine_vram_idx < 0 else fine_vram_steps[fine_vram_idx]
             next_vram = self.state["best_stable_vram_mhz"] + step_mhz
             if next_vram > max_vram:
                 safe_vram = max(self.state["base_vram_mhz"], self.state["best_stable_vram_mhz"] - vram_guard)

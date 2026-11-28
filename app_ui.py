@@ -23,7 +23,7 @@ import smart_engine
 CREATE_NO_WINDOW = 0x08000000
 
 APP_NAME = "RDNA 4 Sweet-Spot Tuner"
-APP_VERSION = "v3.5.17"
+APP_VERSION = "v3.5.18"
 APP_AUTHOR = "Patrik Mozejko (SpawnItems)"
 APP_COPYRIGHT = "© 2026 Patrik Mozejko · MIT License"
 GITLAB_REPO_URL = "https://gitlab.com/spawnitems-group/sweetspot-tuner"
@@ -801,7 +801,9 @@ class SweetSpotApp:
                                   text=_("Your card gets more voltage than it needs. The tuner finds the lowest safe value, adds a "
                                        "safety margin and tests everything hot.\n\nResult: the same speed with less power, heat and "
                                        "noise. \"Back to factory\" puts everything back to factory."))
-        self.info_text.pack(fill="x", padx=18, pady=(0, 14))
+        self.info_text.pack(fill="x", padx=18, pady=(0, 10))
+        self.info_fan_link = self.link(self.info_card, _("Edit fan curve … (Quiet / Balanced / Cool)"), self.open_fan_editor)
+        tip(self.info_fan_link, TIPS["fan_edit"])
         tip(self.info_card, lambda: self._info_tip)
         for card, lab in ((self.info_card, self.info_text), (st, self.subline)):
             card.bind("<Configure>", lambda e, l=lab: l.config(wraplength=max(200, e.width - 40)))
@@ -953,8 +955,8 @@ class SweetSpotApp:
         tk.Label(b, text=_("AI test"), font=F_HEAD, fg=TEXT, bg=SURFACE, anchor="w").pack(fill="x")
         texts = {
             "missing": _("Checks that your settings are also safe for AI apps like ComfyUI and Stable Diffusion – games alone "
-                       "don't show these errors.\n\nNeeds a one-time download of AMD's AI library (90 MB) into the tuner "
-                       "folder. Nothing is installed in Windows."),
+                       "don't show these errors. It does not add extra FPS or power savings; it specifically protects AI/ML stability.\n\n"
+                       "Needs a one-time download of AMD's AI library (90 MB) into the tuner folder. Nothing is installed in Windows."),
             "ready": _("Ready. Every tuning run and stability check also tests the AI math."),
             "torch": _("Your ROCm PyTorch is used for the AI test. If you also set up the built-in AI test (90 MB), every run "
                      "additionally checks FP8 and INT8."),
@@ -1203,6 +1205,7 @@ class SweetSpotApp:
                                        "Windows start, otherwise factory)."))
         else:
             self.info_text.config(text=_("Nothing was changed."))
+        self.info_fan_link.pack_forget()
         self.info_card.pack(fill="x", pady=(10, 0), after=self.metric_grid)
         self.lastline.config(text="")
         if r.get("ok") and r.get("mode") == "custom" and messagebox.askyesno(
@@ -1806,6 +1809,7 @@ class SweetSpotApp:
         short.append(_("Tested error-free, incl. the AI test. Details: point at this box.") if r.get("ai")
                      else _("Tested error-free. Details: point at this box."))
         self.info_text.config(text="\n".join(short))
+        self.info_fan_link.pack(anchor="w", padx=18, pady=(0, 12))
         self.info_card.pack(fill="x", pady=(10, 0), after=self.metric_grid)
         self.lastline.config(text="")
 

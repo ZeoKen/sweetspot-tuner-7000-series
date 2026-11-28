@@ -8,7 +8,7 @@ Automatic undervolt, VRAM clock and power-limit tuning for **AMD Radeon RX 9070 
 
 ---
 
-## How it finds stable values (v3.5.12)
+## How it finds stable values (v3.5.18)
 
 Most tuners wait for a crash. This one **counts wrong results**. Its own test engine `rdna4_stress` (Vulkan, ships with the tuner) computes things whose result is known bit for bit and checks every result on a different part of the GPU. The first wrong bit marks the edge – usually seconds after a value becomes unstable, long before a game would crash.
 
@@ -68,6 +68,7 @@ Author's RX 9070 XT (v3.5.12, Standard, AI soak on): **Max FPS** picked +200 MHz
 * **AI test with FP8 and INT8 (v3.5.16):** besides FP16 the AI test pack also runs FP8 (E4M3 → FP16) and INT8 (→ INT32) matrices on the RDNA 4 matrix cores – the paths ComfyUI uses for FP8 / INT8 checkpoints (~90 MB download). With a ROCm PyTorch on the PC both run. Tuned values are outside AMD's factory settings – AMD's warranty does not cover damage caused by that.
 * **10 languages (v3.5.15):** English, German, Spanish, French, Portuguese, Ukrainian, Chinese (Simplified), Japanese, Hindi, Arabic – globe button in the header; default = Windows display language. The technical log stays English.
 * **Mouse-over help (v3.5.15):** every button, option and value explains itself on hover.
+* **Thermal confirmation & self-check retry (v3.5.18):** hitting the 94 °C hotspot limit during the 3× voltage confirmation cools down and retries instead of raising voltage as an instability; an empty `exit 0` self-check retries once before falling back to classic search; aborted runs point to archived values in `history/`; the result card links directly to the fan curve editor.
 * **Hot self-check handled safely (v3.5.14):** if the card reaches 94 °C already in the self-check at factory settings, it cools down and the check repeats with full fans; still too hot → "TOO HOT TO VERIFY". The tuner never falls back to the crash-only classic search because of heat, and the classic search (only used if the stress tool is unavailable) is limited to −55 / −65 / −75 mV.
 * **Too hot is not unstable (v3.5.13):** if the hotspot reaches the tuner's limit (94 °C) in the final check, the card cools down and the round is repeated with the fans at full speed (your curve is restored afterwards). Still too hot → "TOO HOT TO VERIFY" instead of "NOT STABLE" – improve airflow or pick Quiet & cool.
 * **Black-screen memory (v3.5.12):** before every test the values under test are noted in the card profile and removed afterwards. If a run ends *inside* a test (black screen, hard hang, restart), the next run treats those values as unsafe: the memory search stops 25 MHz below that clock (and the preset reserve comes on top), or the voltage search stays 10 mV above that voltage. Delete `card_profile.json` to forget it.
