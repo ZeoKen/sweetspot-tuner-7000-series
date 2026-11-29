@@ -1,6 +1,6 @@
 """Offline test of smart_engine.py with a simulated GPU (no hardware needed).
 Usage: python tests/run_sim.py <rock_solid|balanced|aggressive> [seed]   (Linux/macOS; uses a shell wrapper)"""
-import json, os, sys, threading, random, shutil, tempfile
+import json, os, sys, threading, random, tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 import smart_engine as se
@@ -30,14 +30,19 @@ class P:
         clk = min(3300 + 120 + off, f_pl * 1.04)
         pw = 300 * (clk / 3300) ** 2.6 * (1 + random.uniform(-0.013, 0.013))
         gf = 8400 * clk / 3300 * (1 + random.uniform(-0.003, 0.003))
+        # SIM_HOT_PL (v3.5.19): the card reaches the hotspot limit at power limits above this value (Reddit staticm00nlight)
+        hot_pl = os.environ.get("SIM_HOT_PL")
+        if hot_pl is not None and pl > int(hot_pl):
+            return {"ok": False, "gflops": 0, "power_w": 0, "clock_mhz": 0, "thermal": True}
         return {"ok": True, "gflops": gf, "power_w": pw, "clock_mhz": int(clk)}
     def smart_ai_soak(self, s):
         if os.environ.get("SIM_AI") != "1": return ("skip", "")
         return ("fail", "Rechenfehler unter Teillast (sim)") if st["uv"] < int(os.environ.get("SIM_AI_EDGE", "-66")) else ("pass", "sim clean")
     def smart_cooldown(self, t, m): pass
+    def smart_fan_boost(self, on): return True
     def smart_progress(self, rem, stage): print(f"   [progress] stage={stage} remaining={rem:.0f}s")
 random.seed(int(sys.argv[2]) if len(sys.argv) > 2 else 1)
-e = se.SmartEngine(P(), d, sys.argv[1], vram_oc=True, base_vram=2500, vram_max_offset=300, uv_floor=-135, gpu_name="SIM", power_mode="auto", goal_cfg=({"label":"Performance","pl_mode":"up","pl_max_pct":10,"pl_floor_pct":0,"pl_max_loss":0.0,"objective":"perf",
+e = se.SmartEngine(P(), d, sys.argv[1], vram_oc=True, base_vram=2500, vram_max_offset=300, uv_floor=-135, gpu_name=os.environ.get("SIM_GPU", "SIM"), power_mode="auto", goal_cfg=({"label":"Performance","pl_mode":"up","pl_max_pct":10,"pl_floor_pct":0,"pl_max_loss":0.0,"objective":"perf",
                       "pl_grid":[0,5,10],"clock_grid":[0,100,200]}
                      if os.environ.get("SIM_GOAL") == "performance" else
                      {"label":"Balanced","pl_mode":"down","pl_max_pct":0,"pl_floor_pct":-10,"pl_max_loss":0.03,"objective":"edp",

@@ -24,7 +24,7 @@ import subprocess
 import threading
 import time
 
-ENGINE_VERSION = "1.7"   # bump whenever the screen changes: card-profile hints are only reused with the same version
+ENGINE_VERSION = "1.8"   # bump whenever the screen changes: card-profile hints are only reused with the same version
 
 # Platform contract – autotuner.py and autotuner_linux.py both implement these:
 REQUIRED_PLATFORM_METHODS = (
@@ -146,6 +146,18 @@ NO_AI_EXTRA_MV = {"rock_solid": 35, "balanced": 25, "aggressive": 10}
 # FP16 matrix edge -110 mV + 12 + 12 = -86 mV failed Stellar Blade twice (-87 in v3.5.14); his older -62 mV run was
 # game-stable. Without an AI judge the game edge can sit >24 mV above the pack edge -> doubled (provisional, collect logs).
 NO_AI_PACK_EXTRA_MV = {"rock_solid": 36, "balanced": 24, "aggressive": 12}   # owner 21:44: +25 Standard until the graphics test (rdna4_stress gfx) is validated – Reddit game crashes on v3.4.8
+# v3.5.19 game reserve (Reddit GreenManStrolling, RX 9060 XT, goal Balanced: the tuner gave -50 mV in v3.5.14 AND v3.5.17,
+# Unreal Engine 5 games crashed at -50 and -40 mV, stable at -30 mV): the native tests (and the AI judge) measure compute
+# / AI edges – on the smaller Navi 44 die UE5 (shader-compile bursts + sudden full load) needed 20 mV more than Standard
+# gave. Applied on top of every other reserve, after the AI edge probe. Stable already keeps +20 mV more than Standard
+# (+8 preset reserve, +12 without AI judge) -> only a small extra there. No such report for the RX 9070 (XT) so far.
+# Provisional: collect logs; lower again when the graphics test catches the UE5 edge on its own.
+NAVI44_GAME_RESERVE_MV = {"rock_solid": 5, "balanced": 20, "aggressive": 10}
+
+
+def game_reserve_mv(mode, gpu_name):
+    """Extra core-voltage reserve for games (UE5) in mV for a preset and GPU name (only the RX 9060 XT / Navi 44 so far)."""
+    return NAVI44_GAME_RESERVE_MV.get(mode, 20) if "9060" in str(gpu_name or "") else 0
 
 
 class SmartEngine:
@@ -542,11 +554,20 @@ class SmartEngine:
         self.log(f"Boost-clock cap: {want:+d} MHz on the highest boost bin – light-load spikes (menus, cutscenes) are "
                  "where undervolts crash; this costs typically < 1 % fps.")
 
-    def screen(self, uv, mult=1.0):
+    def screen(self, uv, mult=1.0, cool_retry=True):
         if not self.apply(uv):
             return {"verdict": "rejected", "note": "voltage rejected by the driver (below its minimum)"}
         time.sleep(0.4)
-        return self.run("screen", self.cfg["screen_s"] * mult)
+        r = self.run("screen", self.cfg["screen_s"] * mult)
+        if r["verdict"] == "thermal" and cool_retry and not self.stopped():
+            # v3.5.19: a hotspot stop in the staircase / bisection is a cooling limit, not a wrong result. Before, it ended
+            # the staircase (edge = last value, no bisection) or counted as "bad" in the bisection (edge too shallow).
+            self.log(f"    -> {uv} mV: hotspot limit reached ({self.short(r)}) – cooling down and repeating this step once...")
+            self.p.smart_cooldown(65.0, 60)
+            self.apply(uv)
+            time.sleep(0.4)
+            r = self.run("screen", self.cfg["screen_s"] * mult)
+        return r
 
     def search_uv(self, start=0, refine=False):
         """Staircase down until the first error, then bisection. Returns the deepest error-free offset."""
@@ -597,6 +618,11 @@ class SmartEngine:
             self.log(f"Voltage {mid} mV: {'[OK] ' if r['verdict'] == 'pass' else '[X] '}{self.short(r)}")
             if r["verdict"] == "pass":
                 good = mid
+            elif r["verdict"] in ("aborted", "unusable"):
+                break
+            elif r["verdict"] == "thermal":
+                self.log(f"[!] Hotspot limit reached again at {mid} mV – keeping {good} mV (cooling limit, not a voltage error).")
+                break
             else:
                 bad = mid
         # confirmation: a marginal value can pass once by luck
@@ -604,7 +630,7 @@ class SmartEngine:
         for _ in range(6):
             if self.stopped() or good >= 0:
                 break
-            r = self.screen(good, mult=3.0)
+            r = self.screen(good, mult=3.0, cool_retry=False)      # the confirmation has its own cool-down retry below
             if r["verdict"] == "pass":
                 self.log(f"[OK] {good} mV confirmed with a 3x longer screen ({self.short(r)}).")
                 break
@@ -1199,7 +1225,7 @@ class SmartEngine:
                 # limit in the hardening; Quiet & cool / Safest then passed): heat is a cooling limit, not an instability.
                 # Cool down, fans to full speed for this check, repeat the SAME round once (no back-off).
                 if not extra and hasattr(self.p, "smart_fan_boost") and self.p.smart_fan_boost(True):
-                    self._fans_boosted = self._fans_boosted_used = True
+                    self._fans_boosted = self._fans_boosted_used = self._harden_fans = True
                     extra = 1
                     self.log(f"[!] Hotspot reached the tuner's limit ({MAX_HOTSPOT_C:.0f} °C) during hardening – a cooling limit, "
                              "not an instability. Cooling down and repeating this round with the fans at full speed...")
@@ -1399,6 +1425,11 @@ class SmartEngine:
                 m = self.p.smart_measure(6)
                 if m.get("thermal") and _again and cool_for_retry():
                     return measure(False)
+                if m.get("thermal") and not m.get("hung"):
+                    # v3.5.19 (Reddit staticm00nlight, v3.5.18 Quiet & cool: card >94 °C, result PL 0 %): a hotspot stop is
+                    # no driver failure – report it, so a lower power limit (= less heat) can still be measured and chosen
+                    self.apply()
+                    return "hot"
                 if not m.get("ok") or m.get("hung") or self.p.smart_driver_reset_since(time.time() - 20):
                     self.p.smart_reset()
                     time.sleep(2.0)
@@ -1413,6 +1444,11 @@ class SmartEngine:
         setp(0, base_off)
         self.p.smart_measure(8)                                   # warm-up: clocks and temperature settle
         ref = measure()
+        if ref == "hot":
+            if obj != "perf":
+                self._hot_power_fallback(g, base_off, measure, setp)
+                return
+            ref = False
         if not ref:
             self.log("[!] Goal optimizer: reference measurement failed"
                      + (" (card too hot even with the fans at full speed)" if getattr(self, "_goal_hot_retry", False) else "")
@@ -1438,6 +1474,11 @@ class SmartEngine:
                 if setp(pct, off) is None:
                     continue                                      # power limit outside the driver's range
                 m = measure()
+                if m == "hot":
+                    self.log(f"    -> {pct:+d} % | {off:+d} MHz: hotspot limit reached – too hot at this point")
+                    if obj == "perf":
+                        break                                     # more power limit / clock only adds heat
+                    continue                                      # a lower limit runs cooler – keep measuring
                 if not m:
                     self.log(f"    -> {pct:+d} % | {off:+d} MHz: driver reset / no reading – not usable")
                     self.apply()
@@ -1489,7 +1530,7 @@ class SmartEngine:
                             if setp(pct0, mid) is None:
                                 break
                             m = measure()
-                            if not m:
+                            if not m or m == "hot":
                                 self.apply()
                                 break
                             pts[(pct0, mid)] = m
@@ -1510,7 +1551,7 @@ class SmartEngine:
                     nxt = off0 + 100
                     if setp(pct0, nxt) is not None:
                         m = measure()
-                        if m:
+                        if m and m != "hot":
                             pts[(pct0, nxt)] = m
                             gain = m["gflops"] >= pts[pick]["gflops"] * 1.004
                             self.log(f"    -> extend {pct0:+d} % | {nxt:+d} MHz: {m['gflops']:.1f} GFLOPS | {m['clock_mhz']} MHz at "
@@ -1532,6 +1573,48 @@ class SmartEngine:
         self.log(f"[OK] {g['label']}: power limit {pct:+d} %, max clock {off:+d} MHz – {ref['power_w']:.0f} W -> "
                  f"{best_m['power_w']:.0f} W, speed {loss:+.1f} %, {best_m['gflops'] / max(1.0, best_m['power_w']):.2f} GF/W "
                  f"(was {ref['gflops'] / max(1.0, ref['power_w']):.2f}; {len(pts)} points measured, {len(front)} Pareto-optimal).")
+
+    def _hot_power_fallback(self, g, base_off, measure, setp):
+        """v3.5.19 (Reddit staticm00nlight, v3.5.18 Quiet & cool / Standard, RX 9070 XT at >94 °C hotspot): the reference
+        reading at 0 % hit the hotspot limit even with the fans at full speed, so the goal optimizer kept 0 % – the one
+        goal that exists to make the card cooler did nothing. A card that reaches the limit at the factory power limit
+        is exactly the case a lower limit fixes: walk down the goal's power-limit grid (at the current max clock) and take
+        the FIRST point that measures below the hotspot limit (= the fastest cool point). If none does, take the lowest
+        limit the driver accepts; the hardening still verifies everything (and reports a cooling limit if it stays hot)."""
+        self.log("    [!] The card reaches the hotspot limit already at the factory power limit (even with the fans at full speed) – "
+                 "a lower power limit is the fix: measuring the lower limits of the goal, the first one that stays cool is used...")
+        pick, pick_m = None, None
+        for pct in sorted((int(p) for p in g["pl_grid"] if int(p) < 0), reverse=True):
+            if self.stopped():
+                break
+            if setp(pct, base_off) is None:
+                continue                                          # outside the driver's range
+            pick = pct                                            # lowest accepted so far (fallback if all stay hot)
+            m = measure(False)
+            if m == "hot":
+                self.log(f"    -> {pct:+d} % | {base_off:+d} MHz: still at the hotspot limit")
+                continue
+            if not m:
+                self.log(f"    -> {pct:+d} % | {base_off:+d} MHz: driver reset / no reading – not usable")
+                continue
+            pick_m = m
+            self.log(f"    -> {pct:+d} % | {base_off:+d} MHz: {m['gflops']:.1f} GFLOPS | {m['clock_mhz']} MHz at {m['power_w']:.0f} W – "
+                     "below the hotspot limit")
+            break
+        if pick is None:
+            self.log("[!] Goal optimizer: the driver accepts no lower power limit – staying at 0 %. Improve airflow / fan curve.")
+            self.p.smart_set_power(0)
+            self.apply()
+            return
+        self.p.smart_set_power(pick)
+        self.apply()
+        self.power = pick
+        self.pl_result = {"pct": pick, "pwr0": 0, "pwr": int(pick_m["power_w"]) if pick_m else 0, "loss": 0.0,
+                          "clock_off": base_off, "objective": g.get("objective"), "points": 0, "thermal": True}
+        self.log(f"[OK] {g['label']}: power limit {pick:+d} % – chosen because the card is too hot at 0 %"
+                 + (f" ({pick_m['power_w']:.0f} W, below the hotspot limit)." if pick_m
+                    else " (the lowest limit the driver accepts; still hot – the hardening decides).")
+                 + " Less power = less heat and fan noise; the undervolt alone does not make the card cooler.")
 
     # ------------------------------------------------------------------------------------------ main entry
     def search(self):
@@ -1653,6 +1736,12 @@ class SmartEngine:
             self.log(f"Combined memory + graphics load needed at least {floor_core} mV -> final voltage {final_uv} -> {floor_core} mV.")
             final_uv = floor_core
         final_uv = self.ai_edge_probe(final_uv)
+        game_add = game_reserve_mv(self.mode, self.gpu_name) if final_uv < 0 else 0
+        if game_add:
+            before = final_uv
+            final_uv = min(0, final_uv + game_add)
+            self.log(f"Game reserve (RX 9060 XT, {cfg['label']}): {before} mV + {game_add} mV = {final_uv} mV – on a user's "
+                     "RX 9060 XT Unreal Engine 5 games needed 20 mV more than the tested edge + Standard reserve.")
         self.limit_boost_to_stock(final_uv, vram)
         # v3.5.11 (owner logs 11:12 Standard vs 12:45 Maximum): Standard ended at -67 mV although its hot VRAM soak only
         # ran with the core at -65 mV; Maximum then showed that this card fails the same combined load at -67 mV. Any final
@@ -1668,7 +1757,7 @@ class SmartEngine:
         if res is None:
             self.result = {"reason": "stopped" if self.stopped() else ("too_hot" if getattr(self, "too_hot", False) else "not_stable")}
             return None
-        if getattr(self, "_fans_boosted_used", False):
+        if getattr(self, "_harden_fans", False):      # v3.5.19: only when the HARDENING needed the boost (not the goal grid)
             self.log("[i] The hardening passed with the fans at full speed (the normal fan curve reached the hotspot limit). "
                      "In long, heavy games keep an eye on the hotspot; better airflow or Quiet & cool gives more margin.")
         self.result = {"uv": res[0], "vram": res[1], "cap": self.cap, "cap_mhz": self.cap_mhz,
@@ -1676,7 +1765,7 @@ class SmartEngine:
         # learned extra = how far above "edge + reserve" the result had to be. If the hardening passed right away at a
         # value that was already shifted up, the real need may be smaller -> 4 mV less next time (no ratchet upwards;
         # the old formula stored the shift itself and grew with every run).
-        base = min(0, b2 + int(cfg["uv_guard"]) + pack_add)
+        base = min(0, b2 + int(cfg["uv_guard"]) + pack_add + game_add)
         need = res[0] - start_hard
         learned_new = (start_hard - base) + need if need > 0 else max(0, (start_hard - base) - 4)
         self.save_profile(final_uv=res[0], final_vram=res[1], harden_engine=ENGINE_VERSION, preset=self.mode,

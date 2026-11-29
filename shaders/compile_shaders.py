@@ -4,7 +4,6 @@ Only needed when a shader changes – the generated header is committed, so buil
 Requires glslangValidator (Vulkan SDK or distro package 'glslang-tools')."""
 import os
 import subprocess
-import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 OUT = os.path.join(os.path.dirname(HERE), "rdna4_stress_spirv.h")

@@ -12,7 +12,7 @@ import urllib.parse
 import webbrowser
 from tkinter import messagebox
 
-from autotuner import (AI_PYTHON_CANDIDATES, BRIDGE_EXE, LOG_FILE, WORK_DIR, RDNA4AutoTuner,
+from autotuner import (BRIDGE_EXE, LOG_FILE, WORK_DIR, RDNA4AutoTuner,
                        detect_radeon_gpu_name, is_admin)
 import ai_pack
 import i18n
@@ -23,7 +23,7 @@ import smart_engine
 CREATE_NO_WINDOW = 0x08000000
 
 APP_NAME = "RDNA 4 Sweet-Spot Tuner"
-APP_VERSION = "v3.5.18"
+APP_VERSION = "v3.5.19"
 APP_AUTHOR = "Patrik Mozejko (SpawnItems)"
 APP_COPYRIGHT = "© 2026 Patrik Mozejko · MIT License"
 GITLAB_REPO_URL = "https://gitlab.com/spawnitems-group/sweetspot-tuner"
@@ -1154,10 +1154,13 @@ class SweetSpotApp:
         self.log_text.config(state="disabled")
 
         def worker():
-            self.tuner = RDNA4AutoTuner(log_callback=self.append_log, telemetry_callback=self.on_telemetry,
-                                        experimental_rdna23=self.t_exp.get(), safety_mode=self.preset,
-                                        fast_timing=self.t_fast.get(), keep_fan=self.t_keepfan.get(), autostart=self.t_auto.get())
-            ok = self.tuner.run_check(mode, uv, vram, pl, minutes)
+            try:     # v3.5.19: an exception in the check must never leave the UI locked with a "Stop" button
+                self.tuner = RDNA4AutoTuner(log_callback=self.append_log, telemetry_callback=self.on_telemetry,
+                                            experimental_rdna23=self.t_exp.get(), safety_mode=self.preset,
+                                            fast_timing=self.t_fast.get(), keep_fan=self.t_keepfan.get(), autostart=self.t_auto.get())
+                self.tuner.run_check(mode, uv, vram, pl, minutes)
+            except Exception as e:
+                self.append_log(f"[ERROR] Stability check aborted: {e}")
 
             def finish():
                 if self._prog_timer_id is not None:
@@ -1682,8 +1685,12 @@ class SweetSpotApp:
                     use_clock_cap=self.t_cap.get(), boost_limit_stock=self.t_nostock.get(), vram_only_min=self._vram_only_minutes())
 
         def worker():
-            self.tuner = RDNA4AutoTuner(log_callback=self.append_log, telemetry_callback=self.on_telemetry, experimental_rdna23=self.t_exp.get(), **opts)
-            ok = self.tuner.run()
+            ok = False
+            try:     # v3.5.19: an exception in the tuner must never leave the UI locked with a "Stop" button
+                self.tuner = RDNA4AutoTuner(log_callback=self.append_log, telemetry_callback=self.on_telemetry, experimental_rdna23=self.t_exp.get(), **opts)
+                ok = self.tuner.run()
+            except Exception as e:
+                self.append_log(f"[ERROR] Tuning aborted: {e}")
 
             def finish():
                 if self._prog_timer_id is not None:
@@ -1705,7 +1712,7 @@ class SweetSpotApp:
                 else:
                     self.set_phase(None)
                     self.start_btn.config(state="normal", text=_("Start"), command=self.start_tuning, bg=ACCENT, activebackground=ACCENT_HI, fg="#FFFFFF")
-                    stopped = self.tuner is not None and self.tuner.stop_event.is_set()
+                    stopped = getattr(self, "tuner", None) is not None and self.tuner.stop_event.is_set()
                     self.set_headline(_("Stopped – factory settings") if stopped else _("No safe setting found – factory settings"),
                                       _("Nothing was changed on your card.") if stopped else
                                       _("Your card is back at factory values. Open \"Show technical details\" to see why."))

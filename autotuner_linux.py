@@ -459,7 +459,8 @@ class RDNA4LinuxAutoTuner:
         return {"power_w": t.get("power_w"), "gpu_mhz": t.get("gpu_mhz"), "hotspot_c": t.get("hotspot_c")}
 
     def smart_driver_reset_since(self, t0):
-        return bool(self.check_dmesg_amdgpu_errors())
+        # v3.5.19: honour t0 – a long test (hardening 120-240 s) must see a reset from its start, not only the last 20 s
+        return bool(self.check_dmesg_amdgpu_errors(since_epoch=t0))
 
     def smart_clock_cap_info(self):
         return self.bridge.clock_cap_info()
@@ -545,17 +546,27 @@ class RDNA4LinuxAutoTuner:
                 self.log(f"[!] Power limit {self.power_limit:+d}% could not be set: {res['error']}")
                 self.power_limit = 0
 
-    def check_dmesg_amdgpu_errors(self):
+    def check_dmesg_amdgpu_errors(self, since_epoch=None):
+        """amdgpu reset / timeout / page fault in the kernel log since `since_epoch` (default: the last 20 s).
+        v3.5.19: `dmesg --since` only exists in util-linux >= 2.37 – on older systems it failed silently and a GPU reset was
+        never seen. Now plain `dmesg` is read and filtered by its own timestamps (seconds since boot, /proc/uptime)."""
         try:
-            res = subprocess.run(
-                ["dmesg", "--since", "20 seconds ago"],
-                capture_output=True, text=True, timeout=5
-            )
+            res = subprocess.run(["dmesg"], capture_output=True, text=True, timeout=5)
+            with open("/proc/uptime") as f:
+                boot = time.time() - float(f.read().split()[0])
+            since = (time.time() - 20) if since_epoch is None else float(since_epoch)
             keywords = ["gpu reset", "job timed out", "ring gfx", "page fault", "hardware error"]
-            # v3.5.9: corrected machine-check / PCIe AER messages ("[Hardware Error]: Corrected error ...") are harmless
-            # and must not fail a test (same fix as the Windows WHEA filter).
-            lines = [l.lower() for l in res.stdout.splitlines()]
-            return any(any(k in l for k in keywords) and "corrected" not in l for l in lines)
+            for line in res.stdout.splitlines():
+                l = line.lower()
+                # v3.5.9: corrected machine-check / PCIe AER messages ("[Hardware Error]: Corrected error ...") are harmless
+                # and must not fail a test (same fix as the Windows WHEA filter).
+                if not any(k in l for k in keywords) or "corrected" in l:
+                    continue
+                m = re.match(r"\s*\[\s*(\d+(?:\.\d+)?)\]", line)
+                if not m or boot + float(m.group(1)) < since - 1.0:
+                    continue                                      # older than the window (or no timestamp: unknown age)
+                return True
+            return False
         except Exception:
             return False
 
@@ -993,8 +1004,12 @@ WantedBy=multi-user.target
                 f"====================================================================\n"
                 f"Created       : {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
                 f"Safety Preset : {self.profile_cfg['label']}\n"
-                f"Voltage Offset: {uv_mv} mV (1mV Funnel + Vdroop Verified)\n"
-                f"VRAM Frequency: {vram_mhz} MHz (5MHz Funnel + Hot-Burn-In ECC Verified)\n"
+                f"Voltage Offset: {uv_mv} mV (undervolt, verified)\n"
+                f"VRAM Frequency: {vram_mhz} MHz (verified)\n"
+                f"Power Limit   : {self.power_limit:+d} %\n"
+                f"Max Clock     : {f'{self.cap_mhz:+d} MHz offset' if self.clock_cap is not None else '0 (driver default)'}\n"
+                f"Note          : negative voltage offset = undervolt, not an overclock; heat and fan noise only drop\n"
+                f"                with a lower power limit (goal efficiency). Game crash -> raise the offset by 10 mV.\n"
                 f"Telemetry     : {summary_line}\n"
                 f"Persistence   : systemd service 'rdna4-sweetspot.service' enabled\n"
                 f"====================================================================\n"
@@ -1362,7 +1377,9 @@ WantedBy=multi-user.target
             self.log(f" Max clock   : {self.cap_mhz:+d} MHz offset (" + ("more clock for Max FPS" if self.cap_mhz > 0 else "goal optimizer / light-load spike protection") + ")")
         if self.pl_result:
             r = self.pl_result
-            self.log(f" Power limit : {r['pct']:+d} % (auto, {self.goal_mode}) - {r['pwr0']} W -> {r['pwr']} W, speed {r['loss']:+.1f} %")
+            self.log(f" Power limit : {r['pct']:+d} % (auto, {self.goal_mode}) - "
+                     + ("card too hot at 0 %, lower limit chosen for heat" if r.get("thermal") else
+                        f"{r.get('pwr0', 0)} W -> {r.get('pwr', 0)} W, speed {float(r.get('loss') or 0):+.1f} %"))
         if smart_used:
             self.log(" Verified by : rdna4_stress – zero wrong results (compute, FP16 matrix, ray tracing, VRAM patterns, transients)")
         self.log(f" AI verified: {'YES - survived the AI soak' if self.state.get('ai_verified') else 'no (optional ROCm/PyTorch AI soak not used)'}")
@@ -1401,7 +1418,6 @@ if __name__ == "__main__":
                         help="Back to factory: reset voltage, memory clock, power limit and clock cap, remove the boot service, exit")
     args = parser.parse_args()
     if args.reset:      # v3.5.17: the Linux counterpart of the app's "Back to factory" button
-        from linux_sysfs_bridge import RDNA4LinuxSysfsBridge
         ok = True
         try:
             r = RDNA4LinuxSysfsBridge().reset()

@@ -4,7 +4,7 @@ import json, os, sys, random, time, tempfile
 st = json.load(open(os.path.join(tempfile.gettempdir(), "sweetspot_sim_hw.json")))
 a = sys.argv; t = a[a.index("--test")+1]; sec = float(a[a.index("--seconds")+1])
 uv, vram, pl = st["uv"], st["vram"], st["pl"]
-edge = -78 + (4 if pl < 0 else 0) + (st["cap"] or 0) * -0.08   # cap -100 -> 8 mV deeper
+edge = -78 + (4 if pl < 0 else 0) + (st["cap"] or 0) * -0.08   # cap -100 -> edge 8 mV shallower (-70 mV)
 vedge = 2720
 p_fail = 0.0
 if uv < edge: p_fail = min(1.0, 0.25 + (edge - uv) * 0.2)

@@ -1586,6 +1586,13 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
   3. Power Tuning             : Enabled
      - Power Limit (%)        : {self.power_limit} %
   4. Max Frequency Offset     : {f"{self.cap_mhz:+d} MHz" if self.clock_cap is not None else "0 (driver default)"}
+
+[INFO]: A negative voltage offset is an UNDERVOLT (less voltage for the
+        same clock), not an overclock. At the same power limit the card
+        turns the saved power into a slightly higher clock - temperature
+        and fan noise only drop with a lower power limit / max frequency
+        (goal "Quiet & cool"). If a game crashes: raise the voltage offset
+        by 10 mV (e.g. -50 -> -40 mV) and test again.
 ====================================================================
 """
         with open(CHEATSHEET_PATH, "w", encoding="utf-8") as f:
@@ -2018,10 +2025,10 @@ Remove-Item $canary -Force -ErrorAction SilentlyContinue
         self.log(f" Goal / Mode   : {self.goal_cfg['label']} | Stability: {self.profile_cfg['label']}")
         if smart_planned:
             sc = smart_engine.PRESETS.get(self.safety_mode, smart_engine.PRESETS["balanced"])
-            self.log(f" Search        : UV 20 mV staircase -> 2 mV bisection | VRAM 25 -> 5 MHz | power limit by goal")
+            self.log(" Search        : UV 20 mV staircase -> 2 mV bisection | VRAM 25 -> 5 MHz | power limit by goal")
             self.log(f" Reserve       : +{sc['uv_guard']} mV core | -{sc['vram_guard']} MHz VRAM | hardening {sc['confirm_runs']}x{sc['confirm_s']} s suite + cold boost (+ AI soak {sc['ai_s']} s if available)")
         else:
-            self.log(f" Funnel Steps  : UV (15 -> 5 -> 2 -> 1 mV) | VRAM (25 -> 10 -> 5 MHz)")
+            self.log(" Funnel Steps  : UV (15 -> 5 -> 2 -> 1 mV) | VRAM (25 -> 10 -> 5 MHz)")
             self.log(f" Safety Guards : +{uv_guard} mV Core | -{vram_guard} MHz VRAM | Max Spread: {max_warm_spread} GB/s")
             self.log(f" AI Hardening  : {self.profile_cfg['burnin_sec']}s burn-in + {self.profile_cfg['ai_soak_sec']}s AI soak per round | +{AI_HARDEN_STEP_MV} mV back-off | +{self.profile_cfg['ai_margin_mv']} mV reserve")
         self.log("=" * 72)
@@ -2565,7 +2572,7 @@ Remove-Item $canary -Force -ErrorAction SilentlyContinue
                 self.emit_telemetry(phase="completed", progress=1.0, eta_sec=0, uv_mv=final_uv, vram_mhz=final_vram, gflops=final_gflops, eff=final_eff)
                 self.export_adrenalin_profile_and_autostart(final_uv, final_vram, summary)
                 self.log("=" * 72)
-                self.log(f" SUCCESS! " + ("Error-counted, hardened" if smart_used else "Progressive-Funnel & Hot-VRAM Verified") + " sweet spot applied:")
+                self.log(" SUCCESS! " + ("Error-counted, hardened" if smart_used else "Progressive-Funnel & Hot-VRAM Verified") + " sweet spot applied:")
                 self.log(f"   * Safety Preset  : {self.profile_cfg['label']}")
                 self.log(f"   * AI Verified    : {'YES – survived the full AI soak' if self.state.get('ai_verified') else 'no – AI soak unavailable or unusable on this system, verified with the built-in soak instead'}")
                 self.log(f"   * Voltage Offset : {final_uv} mV " + ("(2 mV edge search + reserve + hardening)" if smart_used else "(1mV Funnel + Cross-Load Verified)"))
@@ -2573,11 +2580,13 @@ Remove-Item $canary -Force -ErrorAction SilentlyContinue
                 pl_line = {"off": "driver default", "manual": f"{self.power_limit:+d} % (manual)"}.get(self.power_mode)
                 if self.power_mode == "auto":
                     r = self.pl_result or {}
-                    pl_line = (f"{self.power_limit:+d} % (auto, {self.goal_mode})" + (f" - {r['pwr0']} W -> {r['pwr']} W, compute {r['loss']:+.1f} %" if r.get("pwr") else ""))
+                    pl_line = (f"{self.power_limit:+d} % (auto, {self.goal_mode})"
+                               + (" - card too hot at 0 %, lower limit chosen for heat" if r.get("thermal") else
+                                  (f" - {r['pwr0']} W -> {r['pwr']} W, compute {r['loss']:+.1f} %" if r.get("pwr") and r.get("pwr0") else "")))
                 self.log(f"   * Power Limit    : {pl_line}")
-                self.log(f"   * Max Clock      : " + ((f"{self.cap_mhz:+d} MHz offset (" + ("more clock for Max FPS" if self.cap_mhz > 0 else "goal optimizer / light-load spike protection") + ")") if self.clock_cap is not None and self.cap_mhz else "driver default"))
+                self.log("   * Max Clock      : " + ((f"{self.cap_mhz:+d} MHz offset (" + ("more clock for Max FPS" if self.cap_mhz > 0 else "goal optimizer / light-load spike protection") + ")") if self.clock_cap is not None and self.cap_mhz else "driver default"))
                 if smart_used:
-                    self.log(f"   * Verified by    : rdna4_stress – zero wrong results (compute, FP16 matrix, ray tracing, VRAM patterns, transients)")
+                    self.log("   * Verified by    : rdna4_stress – zero wrong results (compute, FP16 matrix, ray tracing, VRAM patterns, transients)")
                 self.log(f"   * Real Telemetry : {summary}")
                 self.log("=" * 72)
                 archive_run_outputs(WORK_DIR, gpu_name, self.profile_cfg["label"])
