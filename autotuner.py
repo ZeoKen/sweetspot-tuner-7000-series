@@ -1582,7 +1582,7 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
      - {self._volt_line(uv_mv)}
   2. VRAM Tuning              : Enabled
      - Memory Timing          : {"Fast Timing" if self.ft else "Default"}
-     - Max Frequency (MHz)    : {vram_mhz} MHz {"(5MHz Funnel + Hot-Burn-In ECC Verified)" if self.vram_oc else "(factory - not tuned)"}
+     - Max Frequency (MHz)    : {vram_mhz} MHz {("(pattern test + hot VRAM soak, 0 errors)" if getattr(self, "smart_used", False) else "(5MHz Funnel + Hot-Burn-In ECC Verified)") if self.vram_oc else "(factory - not tuned)"}
   3. Power Tuning             : Enabled
      - Power Limit (%)        : {self.power_limit} %
   4. Max Frequency Offset     : {f"{self.cap_mhz:+d} MHz" if self.clock_cap is not None else "0 (driver default)"}
@@ -2163,6 +2163,7 @@ Remove-Item $canary -Force -ErrorAction SilentlyContinue
                 reason = (eng.result or {}).get("reason")
                 if res:
                     smart_used = True
+                    self.smart_used = True
                     self.clock_cap, self.cap_mhz = res.get("cap"), int(res.get("cap_mhz") or 0)
                     self.pl_result = eng.pl_result or self.pl_result
                     self.state["ai_verified"] = bool(eng.cfg.get("ai_s"))

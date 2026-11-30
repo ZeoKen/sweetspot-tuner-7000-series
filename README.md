@@ -8,7 +8,7 @@ Automatic undervolt, VRAM clock and power-limit tuning for **AMD Radeon RX 9070 
 
 ---
 
-## How it finds stable values (v3.5.19)
+## How it finds stable values (v3.5.20)
 
 Most tuners wait for a crash. This one **counts wrong results**. Its own test engine `rdna4_stress` (Vulkan, ships with the tuner) computes things whose result is known bit for bit and checks every result on a different part of the GPU. The first wrong bit marks the edge – usually seconds after a value becomes unstable, long before a game would crash.
 
@@ -68,6 +68,7 @@ Author's RX 9070 XT (v3.5.12, Standard, AI soak on): **Max FPS** picked +200 MHz
 * **AI test with FP8 and INT8 (v3.5.16):** besides FP16 the AI test pack also runs FP8 (E4M3 → FP16) and INT8 (→ INT32) matrices on the RDNA 4 matrix cores – the paths ComfyUI uses for FP8 / INT8 checkpoints (~90 MB download). With a ROCm PyTorch on the PC both run. Tuned values are outside AMD's factory settings – AMD's warranty does not cover damage caused by that.
 * **10 languages (v3.5.15):** English, German, Spanish, French, Portuguese, Ukrainian, Chinese (Simplified), Japanese, Hindi, Arabic – globe button in the header; default = Windows display language. The technical log stays English.
 * **Mouse-over help (v3.5.15):** every button, option and value explains itself on hover.
+* **No reboot at the memory edge (v3.5.20):** when the graphics memory collapses at a clock (millions of wrong results or a stalled test), the card is reset at once, the memory search ends at the last clean clock and that clock is remembered as unsafe in `card_profile.json` – the tuner no longer blames the core voltage and tests right next to the edge (that rebooted a user's PC). Games crash with **Maximum**? Use **Standard**: it keeps more voltage reserve and caps the highest boost clock by 50 MHz.
 * **Quiet & cool works on hot cards (v3.5.19):** if the card reaches the 94 °C hotspot limit already at the factory power limit (even with the fans at full speed), the goal optimizer no longer keeps 0 % – it measures the lower power limits of the goal and takes the first one that stays below the limit (Balanced / Quiet & cool). A hot reading at one grid point no longer ends the grid. Note: a negative voltage offset is an **undervolt**, not an overclock – at the same power limit the card turns the saved power into a little more clock; heat and noise only drop with a lower power limit / max clock (the summary file now says this too).
 * **RX 9060 XT game reserve (v3.5.19):** on a user's RX 9060 XT Unreal Engine 5 games crashed at the tuned −50 mV (and −40 mV) and were stable at −30 mV. RX 9060 XT results now keep +20 mV more on Standard (+10 Maximum, +5 Safest). If a game still crashes: raise the voltage offset in 10 mV steps.
 * **Hot steps are repeated, not misjudged (v3.5.19):** a hotspot stop in the voltage staircase / bisection cools down and repeats the step once instead of ending the search early or counting heat as a wrong result.

@@ -62,6 +62,13 @@ PREHEAT_HOT_C = 86.0         # or the hotspot is already this hot
 VRAM_STEP_S = 8              # VRAM search step (was 5 s): long enough for a hot, settled bandwidth number
 VRAM_SOAK_DROP_PCT = 1.0     # hot VRAM soak: a bandwidth drop above this = GDDR error-correction retries -> lower clock
 STAIR_MV = 20
+# v3.5.20 (Reddit, AriGrandeisQT, RX 9070 XT, v3.5.19 Balanced / Maximum: "computer restarting a few minutes after the
+# software is working on it"): the 8 s VRAM step at 2818 MHz took 75 s and returned 1,812,326 wrong results, all counted
+# in the graphics heater (which reads its data from the same VRAM). The engine took that as "core voltage x memory clock"
+# and bisected right next to it (2803 MHz) -> Windows rebooted. A count this large or a test that stalls is a collapse of
+# the memory / driver, never a marginal undervolt: reset at once, no probing next to it, remember it as unsafe.
+COLLAPSE_ERRORS = 10000      # wrong results in one test from which on it counts as a collapse
+STALL_FACTOR = 3.0           # a test running longer than 3x its length + 20 s = the GPU stalled
 
 
 def stage_estimates(cfg, vram_oc, power_mode):
@@ -245,6 +252,11 @@ class SmartEngine:
             self.uv = int(uv)
         if vram is not None:
             self.vram = int(vram)
+        # v3.5.20: the crash in AriGrandeisQT's log came AFTER a test had ended (its marker already removed) – mark the
+        # values from the moment they are applied, run() replaces / removes the marker, search() removes a leftover one.
+        if (self.vram_oc and self.vram and self.vram > self.base_vram) or (self.uv or 0) < 0:
+            self.save_profile(probe={"uv": int(self.uv or 0), "vram": int(self.vram or 0) if self.vram_oc else 0,
+                                     "test": "applied (between tests)", "t": time.strftime("%Y-%m-%d %H:%M")})
         return self.p.smart_apply(self.uv, self.vram if self.vram_oc else None, self.cap)
 
     def run(self, test, seconds, extra=None, label=None, hot=True):
@@ -271,7 +283,7 @@ class SmartEngine:
         if pr:
             v, u = int(pr.get("vram") or 0), int(pr.get("uv") or 0)
             self.log(f"[!] The last tuning run ended in the middle of a test ({pr.get('test')} at {u} mV | {v or 'factory'} MHz, "
-                     f"{pr.get('t')}) – most likely a black screen / hard hang that needed a restart. These values are now "
+                     f"{pr.get('t')}) – most likely a black screen / hard hang / reboot that needed a restart. These values are now "
                      "treated as unsafe on this card.")
             if v and v > self.base_vram:
                 hang["vram"] = min(int(hang.get("vram") or 99999), v)
@@ -282,7 +294,7 @@ class SmartEngine:
             cap = int(hang["vram"]) - 25
             if cap < self.vram_max:
                 self.vram_max = max(self.base_vram, cap)
-                self.log(f"    -> memory search stops at {self.vram_max} MHz ({hang['vram']} MHz hung this system before; "
+                self.log(f"    -> memory search stops at {self.vram_max} MHz ({hang['vram']} MHz hung or collapsed on this card before; "
                          "delete card_profile.json to forget it).")
         if hang.get("uv"):
             floor = min(0, int(hang["uv"]) + 10)
@@ -354,6 +366,7 @@ class SmartEngine:
         res["hot_max"] = tele["hot"]
         res["hot_avg"] = round(sum(tele["hots"]) / len(tele["hots"])) if tele["hots"] else 0
         reset_seen = self.p.smart_driver_reset_since(t0 - 2)
+        res["elapsed"] = round(time.time() - t0, 1)
         if thermal:
             res["verdict"] = "thermal"
             res["note"] = f"hotspot {tele['hot']:.0f} °C, limit {MAX_HOTSPOT_C:.0f} °C"
@@ -368,10 +381,23 @@ class SmartEngine:
             res.setdefault("note", "driver reset" if reset_seen else (
                 "no JSON output (exit 0)" if rc == 0 else f"tool ended unexpectedly (exit {rc})"
             ))
-        if res["verdict"] == "crash":
+        if res["verdict"] == "fail" and reset_seen:
+            # v3.5.20: wrong results AND a driver reset – before, this stayed "fail" and the card was not reset
+            res["verdict"] = "crash"
+            res["note"] = f"{res.get('errors', '?')} wrong results + driver reset"
+        if res["verdict"] == "fail":
+            stalled = res["elapsed"] > seconds * STALL_FACTOR + 20
+            if int(res.get("errors") or 0) >= COLLAPSE_ERRORS or stalled:
+                res["collapse"] = True
+                res["note"] = (f"collapse: {res.get('errors', '?')} wrong results"
+                               + (f", the {seconds:g} s test took {res['elapsed']:.0f} s" if stalled else ""))
+        if res["verdict"] == "crash" or res.get("collapse"):
             self.p.smart_reset()
             time.sleep(3.0)
-            self.apply()
+            if res.get("collapse") and self.vram_oc and self.vram and self.vram > self.base_vram:
+                self.apply(self.uv, self.base_vram)   # never sit on a collapsed memory clock – the caller applies the next value
+            else:
+                self.apply()
         return res
 
     def short(self, r):
@@ -382,7 +408,8 @@ class SmartEngine:
             return f"0 errors{extra} | peak {r.get('clk_max', 0)} MHz | {r.get('pwr_avg', 0)} W{hot}"
         if v == "fail":
             bad = ", ".join(f"{k} {n}" for k, n in (r.get("parts") or {}).items() if n)
-            return f"{r.get('errors', '?')} wrong results ({bad or r.get('first_error', '')})"
+            return (f"{r.get('errors', '?')} wrong results ({bad or r.get('first_error', '')})"
+                    + (f" – {r['note']}" if r.get("collapse") else ""))
         return f"{v}: {r.get('note', '')}"
 
     # ------------------------------------------------------------------------------------------ card profile
@@ -857,7 +884,8 @@ class SmartEngine:
     @staticmethod
     def gfx_only(r):
         parts = r.get("parts") or {}
-        return r.get("verdict") == "fail" and bool(parts.get("gfx")) and not parts.get("vram")
+        # v3.5.20: a collapse (huge count / stalled test) is never "the core is a bit low"
+        return r.get("verdict") == "fail" and bool(parts.get("gfx")) and not parts.get("vram") and not r.get("collapse")
 
     def gfx_core_retry(self, r, core, vram, secs, fill):
         """v3.5.12 (Reddit, tsoltan): wrong results ONLY in the graphics load between the memory patterns (memory patterns
@@ -876,6 +904,21 @@ class SmartEngine:
         if r["verdict"] == "pass":
             self.vram_core_min = max(getattr(self, "vram_core_min", -999), core)
         return r, core
+
+    def vram_hard_edge(self, f, r, good):
+        """v3.5.20: a driver reset or a collapse (huge error count / stalled test) at a memory clock = the hard memory edge.
+        Logs it, remembers it in card_profile.json (future runs stop 25 MHz below) and returns True – the caller stops the
+        search at the last clean clock instead of probing next to it (that rebooted AriGrandeisQT's PC)."""
+        if not (r.get("verdict") == "crash" or r.get("collapse")):
+            return False
+        self.log(f"    -> {f} MHz: the memory collapsed ({r.get('note') or self.short(r)}). That is the hard memory edge of this "
+                 f"card, not the undervolt. No more tests next to it (that can hang or reboot Windows): the search stops at the "
+                 f"last clean clock {good} MHz, and {f} MHz is remembered as unsafe in card_profile.json.")
+        hang = dict(self.load_profile().get("hang") or {})
+        hang["vram"] = min(int(hang.get("vram") or 99999), int(f))
+        self.save_profile(hang=hang)
+        self.vram_max = min(self.vram_max, max(self.base_vram, int(f) - 25))
+        return True
 
     def search_vram(self, core_override=None):
         if not self.vram_oc:
@@ -920,12 +963,16 @@ class SmartEngine:
                 break
             r = self.run("vram", VRAM_STEP_S, ["--fill", 50])
             bw = r.get("vram_gbps", 0)
-            gfx_only = r["verdict"] == "fail" and (r.get("parts") or {}).get("gfx") and not (r.get("parts") or {}).get("vram")
+            gfx_only = self.gfx_only(r)
             self.log(f"VRAM {f} MHz: {'[OK] ' if r['verdict'] == 'pass' else '[X] '}{self.short(r)}"
                      + (" – in the graphics load at this memory clock (core voltage x memory clock)" if gfx_only else ""))
             if gfx_only:
                 r, core = self.gfx_core_retry(r, core, f, VRAM_STEP_S, 50)
                 bw = r.get("vram_gbps", 0)
+            if self.vram_hard_edge(f, r, good):
+                self.apply(core, good)
+                bad = None                       # no bisection next to a collapse – the last clean step is the edge
+                break
             if r["verdict"] != "pass":
                 bad = f
                 break
@@ -961,6 +1008,9 @@ class SmartEngine:
                 if self.gfx_only(r):
                     r, core = self.gfx_core_retry(r, core, mid, VRAM_STEP_S, 50)
                     bw = r.get("vram_gbps", 0)
+                if self.vram_hard_edge(mid, r, lo):
+                    self.apply(core, lo)
+                    break
                 if r["verdict"] == "pass" and bw >= best_bw - tol:
                     lo = mid
                     best_bw = max(best_bw, bw)
@@ -1619,6 +1669,14 @@ class SmartEngine:
     # ------------------------------------------------------------------------------------------ main entry
     def search(self):
         """Returns {"uv", "vram", "cap", "cap_mhz"} or None (not stable / stopped / unusable -> 'reason')."""
+        try:
+            return self._search()
+        finally:
+            # v3.5.20: apply() marks values from the moment they are set – the run reached its end, so no leftover marker
+            if self.load_profile().get("probe"):
+                self.save_profile(probe=None)
+
+    def _search(self):
         if not self.tool:
             self.result = {"reason": "no_tool"}
             return None

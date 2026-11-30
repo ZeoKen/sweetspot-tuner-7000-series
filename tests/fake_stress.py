@@ -36,6 +36,15 @@ if ref_core and t == "vram" and sec < 60 and (vram or 2500) <= 2500 and uv < int
 gfx_soak = os.environ.get("SIM_GFX_SOAK_CORE")
 if gfx_soak and t == "vram" and sec >= 60 and vram and 2500 < vram <= vedge and uv < int(gfx_soak): gfx_hit = True
 if gfx_hit: fail = True
+# SIM_VRAM_COLLAPSE (v3.5.20, Reddit AriGrandeisQT): at/above this memory clock the memory collapses – millions of wrong
+# results, all counted in the graphics heater (memory patterns "clean"). SIM_COLLAPSE_HANG=1: a test below the collapse
+# but above (collapse - 25) would hang the PC -> the sim exits with 99 so run_sim.py can see that the engine probed there.
+col = os.environ.get("SIM_VRAM_COLLAPSE")
+if col and t == "vram" and vram and vram >= int(col):
+    print(json.dumps({"ok": False, "errors": 1812326, "rt": "ok", "parts": {"vram": 0, "gfx": 1812326}, "vram_gbps": 0, "vram_gb": 6.0}))
+    sys.exit(2)
+if col and os.environ.get("SIM_COLLAPSE_HANG") == "1" and vram and int(col) - 25 < vram < int(col):
+    open(os.path.join(tempfile.gettempdir(), "sweetspot_sim_hang.txt"), "w").write(str(vram)); sys.exit(99)
 res = {"ok": not fail, "errors": 3 if fail else 0, "rt": "ok", "parts": ({"gfx": 3} if gfx_hit else {"vram" if (vram and vram > vedge) else "boost": 3 if fail else 0}),
        "vram_gbps": bw, "vram_gb": 12.0, "info": {"gpu":"SIM","cus":64,"vram_total_gb":16,"vram_budget_gb":15,"vram_used_gb":1,"ray_query":True}}
 res["mat"] = mat
