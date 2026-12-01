@@ -581,6 +581,46 @@ class RDNA4AutoTuner:
         lines = [l.strip() for l in (res.stdout or "").splitlines() if l.strip()]
         return (int(lines[0]) if lines and lines[0].isdigit() else 0), lines[1:]
 
+    def smart_crash_info(self, since_epoch):
+        """v3.5.21: why did Windows go down after a tuning test? Reads the System log since the test started.
+        Kernel-Power 41 with bugcheck 0 = sudden power-off / hard reset (no blue screen) – typical for a power supply
+        that trips on load jumps; a bugcheck code = blue screen (0x116 / 0x117 / 0x141 = GPU driver timeout)."""
+        secs = int(max(60, time.time() - int(since_epoch) + 120))
+        ps_cmd = (
+            f"Get-WinEvent -FilterHashtable @{{LogName='System'; StartTime=(Get-Date).AddSeconds(-{secs})}} -ErrorAction SilentlyContinue | "
+            "Where-Object { ($_.Id -eq 41 -and $_.ProviderName -match 'Kernel-Power') -or ($_.Id -eq 1001 -and $_.ProviderName -match 'BugCheck') "
+            "-or ($_.Id -eq 6008) -or ($_.ProviderName -match 'WHEA' -and $_.Level -in 1,2) -or ($_.Id -eq 4101 -and $_.ProviderName -eq 'Display') } | "
+            "Select-Object -First 8 | ForEach-Object { if ($_.Id -eq 41) { 'KP41 ' + ('{0:X}' -f [int64]$_.Properties[0].Value) } "
+            "else { $_.ProviderName + ' ' + $_.Id } }"
+        )
+        try:
+            res = subprocess.run(["powershell", "-NoProfile", "-Command", ps_cmd], capture_output=True, text=True, timeout=15,
+                                 creationflags=CREATE_NO_WINDOW)
+        except Exception:
+            return ""
+        lines = [l.strip() for l in (res.stdout or "").splitlines() if l.strip()]
+        out = []
+        for l in lines:
+            if l.startswith("KP41 "):
+                code = l[5:]
+                if code in ("0", ""):
+                    out.append("Kernel-Power 41 without a blue screen = sudden power-off / hard reset (power supply protection "
+                               "or reset button)")
+                else:
+                    gpu = " – GPU driver timeout" if code.upper() in ("116", "117", "141") else ""
+                    out.append(f"Kernel-Power 41 after a blue screen (stop code 0x{code}{gpu})")
+            elif "WHEA" in l:
+                out.append(f"hardware error reported ({l})")
+            elif l.endswith(" 4101"):
+                out.append("GPU driver reset (Display 4101)")
+            elif l.endswith(" 6008"):
+                out.append("unexpected shutdown (EventLog 6008)")
+        seen = []
+        for o in out:
+            if o not in seen:
+                seen.append(o)
+        return "; ".join(seen[:4])
+
     def check_windows_tdr_or_whea_errors(self, since_seconds=20):
         try:
             n, what = self._win_events(since_seconds, self._TDR_FILTER)

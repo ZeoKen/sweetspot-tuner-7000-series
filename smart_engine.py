@@ -69,6 +69,12 @@ STAIR_MV = 20
 # the memory / driver, never a marginal undervolt: reset at once, no probing next to it, remember it as unsafe.
 COLLAPSE_ERRORS = 10000      # wrong results in one test from which on it counts as a collapse
 STALL_FACTOR = 3.0           # a test running longer than 3x its length + 20 s = the GPU stalled
+# v3.5.21 (Reddit, AriGrandeisQT, v3.5.20 log 2026-11-30 20:15: the whole PC restarted at the -40 mV step, the same card
+# had run clean down to -135 mV the day before; his v3.5.19 run with memory OC off then ended at 0 mV): a restart that
+# close to the factory voltage is not an undervolt edge – it points to the power supply (protection trips on the test's
+# load jumps) or the system. Before, every such restart became a permanent "voltage search stops at X+10 mV" in
+# card_profile.json, and a few random restarts ratcheted the result towards 0 mV.
+HANG_UV_MIN_MV = -45         # restarts at -44 mV or milder (e.g. the -20 / -40 mV staircase steps) are not stored as a voltage edge
 
 
 def stage_estimates(cfg, vram_oc, power_mode):
@@ -256,7 +262,8 @@ class SmartEngine:
         # values from the moment they are applied, run() replaces / removes the marker, search() removes a leftover one.
         if (self.vram_oc and self.vram and self.vram > self.base_vram) or (self.uv or 0) < 0:
             self.save_profile(probe={"uv": int(self.uv or 0), "vram": int(self.vram or 0) if self.vram_oc else 0,
-                                     "test": "applied (between tests)", "t": time.strftime("%Y-%m-%d %H:%M")})
+                                     "test": "applied (between tests)", "t": time.strftime("%Y-%m-%d %H:%M"),
+                                     "ts": int(time.time())})
         return self.p.smart_apply(self.uv, self.vram if self.vram_oc else None, self.cap)
 
     def run(self, test, seconds, extra=None, label=None, hot=True):
@@ -268,7 +275,7 @@ class SmartEngine:
         mark = (self.vram_oc and self.vram and self.vram > self.base_vram) or (self.uv or 0) < 0
         if mark:
             self.save_profile(probe={"uv": int(self.uv or 0), "vram": int(self.vram or 0) if self.vram_oc else 0,
-                                     "test": test, "t": time.strftime("%Y-%m-%d %H:%M")})
+                                     "test": test, "t": time.strftime("%Y-%m-%d %H:%M"), "ts": int(time.time())})
         try:
             return self._run(test, seconds, extra, label, hot)
         finally:
@@ -276,20 +283,48 @@ class SmartEngine:
                 self.save_profile(probe=None)
 
     def hang_guard(self):
-        """Previous run ended INSIDE a test (black screen / hard hang / power-off): stay clear of that value for good."""
+        """Previous run ended INSIDE a test (black screen / hard hang / power-off): stay clear of that value for good –
+        unless the value was so close to factory that it cannot be the undervolt (v3.5.21, see HANG_UV_MIN_MV)."""
         prof = self.load_profile()
         pr = prof.get("probe")
         hang = dict(prof.get("hang") or {})
         if pr:
             v, u = int(pr.get("vram") or 0), int(pr.get("uv") or 0)
             self.log(f"[!] The last tuning run ended in the middle of a test ({pr.get('test')} at {u} mV | {v or 'factory'} MHz, "
-                     f"{pr.get('t')}) – most likely a black screen / hard hang / reboot that needed a restart. These values are now "
-                     "treated as unsafe on this card.")
+                     f"{pr.get('t')}) – the PC restarted, hung or went black.")
+            why = ""
+            info = getattr(self.p, "smart_crash_info", None)
+            if info and pr.get("ts"):
+                try:
+                    why = info(int(pr["ts"])) or ""
+                except Exception:
+                    why = ""
+            if why:
+                self.log(f"    -> Windows event log: {why}")
+            restarts = int(prof.get("restarts") or 0) + 1
             if v and v > self.base_vram:
                 hang["vram"] = min(int(hang.get("vram") or 99999), v)
-            elif u < 0:
+                self.log("    -> this memory clock is now treated as unsafe on this card.")
+            elif u <= HANG_UV_MIN_MV:
                 hang["uv"] = max(int(hang.get("uv") or -999), u)
-            self.save_profile(probe=None, hang=hang)
+                self.log("    -> this voltage is now treated as unsafe on this card.")
+            else:
+                self.log(f"    -> NOT stored as a voltage limit: {u} mV is too close to the factory voltage to be the undervolt "
+                         "(a too-deep undervolt shows up as wrong results, not as a restart at a mild offset). A sudden "
+                         "restart here usually means the power supply switched off on the test's fast load jumps (its "
+                         "over-current protection), or the system itself is not stable. Check: More options -> Stability "
+                         "check -> Factory; if the PC restarts there too, it is not the tuning.")
+            if restarts >= 2:
+                self.log(f"[!] This PC has restarted {restarts}x during tuning runs. Repeated restarts at different steps point to "
+                         "the power supply (wattage / quality, one cable per 8-pin / 12V-2x6 connector, no daisy chain) or a "
+                         "system problem, not to the GPU values.")
+            self.save_profile(probe=None, hang=hang, restarts=restarts)
+        if hang.get("uv") and int(hang["uv"]) > HANG_UV_MIN_MV:
+            # v3.5.21: older versions stored every restart as a voltage limit – a mild one is dropped again
+            self.log(f"    -> dropped the stored voltage limit {hang['uv']} mV from an earlier restart (too close to the factory "
+                     "voltage to be the undervolt – it would hold the result near 0 mV).")
+            hang.pop("uv", None)
+            self.save_profile(hang=hang)
         if hang.get("vram"):
             cap = int(hang["vram"]) - 25
             if cap < self.vram_max:
