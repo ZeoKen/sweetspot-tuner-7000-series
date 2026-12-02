@@ -165,6 +165,10 @@ NO_AI_PACK_EXTRA_MV = {"rock_solid": 36, "balanced": 24, "aggressive": 12}   # o
 # gave. Applied on top of every other reserve, after the AI edge probe. Stable already keeps +20 mV more than Standard
 # (+8 preset reserve, +12 without AI judge) -> only a small extra there. No such report for the RX 9070 (XT) so far.
 # Provisional: collect logs; lower again when the graphics test catches the UE5 edge on its own.
+# v3.5.23 (same user, v3.5.22 run: edge -57 -> result -1 mV): his own tests confirm it – Infinity Nikki (UE5) crashes in
+# menus / on Alt-Tab at -50 mV even with -400 MHz max clock (so not the top boost clock), -20 mV unstable, -10 mV ok. The
+# stacked reserve was right for this card; the FP16 edge (-57 / -74 / -86 in three runs) does not predict this light-load
+# / transition failure. Kept as is.
 NAVI44_GAME_RESERVE_MV = {"rock_solid": 5, "balanced": 20, "aggressive": 10}
 
 
@@ -1654,7 +1658,7 @@ class SmartEngine:
         self.power = pct
         loss = (best_m["gflops"] / ref["gflops"] - 1) * 100
         self.pl_result = {"pct": pct, "pwr0": int(ref["power_w"]), "pwr": int(best_m["power_w"]), "loss": round(loss, 1),
-                          "clock_off": off, "objective": obj, "points": len(pts)}
+                          "clock_off": off, "objective": obj, "points": len(pts), "uv": int(self.uv or 0)}
         self.log(f"[OK] {g['label']}: power limit {pct:+d} %, max clock {off:+d} MHz – {ref['power_w']:.0f} W -> "
                  f"{best_m['power_w']:.0f} W, speed {loss:+.1f} %, {best_m['gflops'] / max(1.0, best_m['power_w']):.2f} GF/W "
                  f"(was {ref['gflops'] / max(1.0, ref['power_w']):.2f}; {len(pts)} points measured, {len(front)} Pareto-optimal).")

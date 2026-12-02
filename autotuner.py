@@ -2624,6 +2624,11 @@ Remove-Item $canary -Force -ErrorAction SilentlyContinue
                     pl_line = (f"{self.power_limit:+d} % (auto, {self.goal_mode})"
                                + (" - card too hot at 0 %, lower limit chosen for heat" if r.get("thermal") else
                                   (f" - {r['pwr0']} W -> {r['pwr']} W, compute {r['loss']:+.1f} %" if r.get("pwr") and r.get("pwr0") else "")))
+                    # v3.5.23 (Reddit GreenManStrolling, RX 9060 XT: "122 W -> 107 W" in the result, but the final voltage was
+                    # 56 mV higher than during that measurement and the same-temperature comparison showed 112 -> 111 W)
+                    if r.get("pwr") and r.get("pwr0") and "uv" in r and final_uv - int(r["uv"]) >= 10:
+                        pl_line += (f" (measured during the search at {int(r['uv'])} mV – the final voltage is "
+                                    f"{final_uv - int(r['uv'])} mV higher, see Real Telemetry for the result)")
                 self.log(f"   * Power Limit    : {pl_line}")
                 self.log("   * Max Clock      : " + ((f"{self.cap_mhz:+d} MHz offset (" + ("more clock for Max FPS" if self.cap_mhz > 0 else "goal optimizer / light-load spike protection") + ")") if self.clock_cap is not None and self.cap_mhz else "driver default"))
                 if smart_used:

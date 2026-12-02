@@ -1380,6 +1380,9 @@ WantedBy=multi-user.target
             self.log(f" Power limit : {r['pct']:+d} % (auto, {self.goal_mode}) - "
                      + ("card too hot at 0 %, lower limit chosen for heat" if r.get("thermal") else
                         f"{r.get('pwr0', 0)} W -> {r.get('pwr', 0)} W, speed {float(r.get('loss') or 0):+.1f} %"))
+            if not r.get("thermal") and "uv" in r and final_uv - int(r["uv"]) >= 10:     # v3.5.23, see autotuner.py
+                self.log(f"               (measured during the search at {int(r['uv'])} mV – the final voltage is "
+                         f"{final_uv - int(r['uv'])} mV higher, see the summary line for the result)")
         if smart_used:
             self.log(" Verified by : rdna4_stress – zero wrong results (compute, FP16 matrix, ray tracing, VRAM patterns, transients)")
         self.log(f" AI verified: {'YES - survived the AI soak' if self.state.get('ai_verified') else 'no (optional ROCm/PyTorch AI soak not used)'}")
