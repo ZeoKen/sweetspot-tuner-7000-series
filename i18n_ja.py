@@ -288,4 +288,6 @@ T = {
     "Checks that your settings are also safe for AI apps like ComfyUI and Stable Diffusion – games alone don't show these errors.\n\nNeeds a one-time download of AMD's AI library (90 MB) into the tuner folder. Nothing is installed in Windows.": '設定が ComfyUI や Stable Diffusion などの AI アプリでも安全かを確認します – ゲームだけではこのエラーは分かりません。\n\nAMD の AI ライブラリ（90 MB）をチューナーのフォルダーに 1 回だけダウンロードする必要があります。Windows には何もインストールされません。',
     'Your ROCm PyTorch is used for the AI test. If you also set up the built-in AI test (90 MB), every run additionally checks FP8 and INT8.': 'AI テストにはお使いの ROCm PyTorch を使用します。内蔵 AI テスト（90 MB）も設定すると、毎回 FP8 と INT8 も追加でチェックします。',
     "Tuned values run outside AMD's factory settings – AMD's warranty does not cover damage caused by that.": '調整後の値は AMD の工場出荷設定の範囲外で動作します。これによる損傷は AMD の保証対象外です。',
+    "Last run interrupted": "前回の実行が中断されました",
+    "The last tuning run did not finish: the PC hung, restarted or went black during a test at {values} ({time}).\n\nYour card runs at factory values now. Just press Start again – the tuner remembers this and keeps its search away from a memory clock that hung (25 MHz below it). The log of the next run says what happened.": "前回のチューニングは完了しませんでした：{values} でのテスト中（{time}）に PC がフリーズ、再起動、または画面が真っ暗になりました。\n\nカードは現在工場出荷時の値で動作しています。もう一度「開始」を押してください。チューナーはこれを記憶し、フリーズしたメモリクロックから探索を遠ざけます（25 MHz 下）。次回の実行のログに何が起きたかが記録されます。",
 }

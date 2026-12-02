@@ -8,7 +8,7 @@ Automatic undervolt, VRAM clock and power-limit tuning for **AMD Radeon RX 9070 
 
 ---
 
-## How it finds stable values (v3.5.21)
+## How it finds stable values (v3.5.22)
 
 Most tuners wait for a crash. This one **counts wrong results**. Its own test engine `rdna4_stress` (Vulkan, ships with the tuner) computes things whose result is known bit for bit and checks every result on a different part of the GPU. The first wrong bit marks the edge – usually seconds after a value becomes unstable, long before a game would crash.
 
@@ -68,6 +68,7 @@ Author's RX 9070 XT (v3.5.12, Standard, AI soak on): **Max FPS** picked +200 MHz
 * **AI test with FP8 and INT8 (v3.5.16):** besides FP16 the AI test pack also runs FP8 (E4M3 → FP16) and INT8 (→ INT32) matrices on the RDNA 4 matrix cores – the paths ComfyUI uses for FP8 / INT8 checkpoints (~90 MB download). With a ROCm PyTorch on the PC both run. Tuned values are outside AMD's factory settings – AMD's warranty does not cover damage caused by that.
 * **10 languages (v3.5.15):** English, German, Spanish, French, Portuguese, Ukrainian, Chinese (Simplified), Japanese, Hindi, Arabic – globe button in the header; default = Windows display language. The technical log stays English.
 * **Mouse-over help (v3.5.15):** every button, option and value explains itself on hover.
+* **Black screen during tuning? Just start again (v3.5.22):** some cards don't report errors past their memory edge – the screen stays black and only the power button helps. The tuner remembers the value under test and stays 25 MHz below it in the next run; since v3.5.22 the app also tells you so on the next start.
 * **Random restarts don't ruin the result (v3.5.21):** a PC restart during a test at a mild offset (−44 mV or less) is no longer stored as a voltage limit – it usually means the power supply switched off on fast load jumps, or the system is unstable (check *Stability check → Factory*). The log shows what Windows recorded (power-off without blue screen, blue-screen code, WHEA, driver reset) and points to the power supply after repeated restarts.
 * **No reboot at the memory edge (v3.5.20):** when the graphics memory collapses at a clock (millions of wrong results or a stalled test), the card is reset at once, the memory search ends at the last clean clock and that clock is remembered as unsafe in `card_profile.json` – the tuner no longer blames the core voltage and tests right next to the edge (that rebooted a user's PC). Games crash with **Maximum**? Use **Standard** (+12 mV instead of +5 mV reserve); if they crash in menus / cutscenes, also switch on *More options → Trim the top boost clock*.
 * **Quiet & cool works on hot cards (v3.5.19):** if the card reaches the 94 °C hotspot limit already at the factory power limit (even with the fans at full speed), the goal optimizer no longer keeps 0 % – it measures the lower power limits of the goal and takes the first one that stays below the limit (Balanced / Quiet & cool). A hot reading at one grid point no longer ends the grid. Note: a negative voltage offset is an **undervolt**, not an overclock – at the same power limit the card turns the saved power into a little more clock; heat and noise only drop with a lower power limit / max clock (the summary file now says this too).

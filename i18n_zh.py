@@ -288,4 +288,6 @@ T = {
     "Checks that your settings are also safe for AI apps like ComfyUI and Stable Diffusion – games alone don't show these errors.\n\nNeeds a one-time download of AMD's AI library (90 MB) into the tuner folder. Nothing is installed in Windows.": '检查你的设置对 ComfyUI、Stable Diffusion 等 AI 应用是否同样安全——仅靠游戏无法发现这类错误。\n\n需要把 AMD 的 AI 库（90 MB）一次性下载到调校器文件夹。不会在 Windows 中安装任何东西。',
     'Your ROCm PyTorch is used for the AI test. If you also set up the built-in AI test (90 MB), every run additionally checks FP8 and INT8.': 'AI 测试使用你的 ROCm PyTorch。如果再设置内置 AI 测试（90 MB），每次运行还会额外检查 FP8 和 INT8。',
     "Tuned values run outside AMD's factory settings – AMD's warranty does not cover damage caused by that.": '调校后的数值在 AMD 出厂设置之外运行——由此造成的损坏不在 AMD 保修范围内。',
+    "Last run interrupted": "上次运行被中断",
+    "The last tuning run did not finish: the PC hung, restarted or went black during a test at {values} ({time}).\n\nYour card runs at factory values now. Just press Start again – the tuner remembers this and keeps its search away from a memory clock that hung (25 MHz below it). The log of the next run says what happened.": "上次调校没有完成：在 {values} 的测试中（{time}）电脑卡死、重启或黑屏。\n\n显卡现在以出厂设置运行。只需再次点击“开始”——调校器会记住这一点，并让搜索远离导致卡死的显存频率（低 25 MHz）。下一次运行的日志会说明发生了什么。",
 }

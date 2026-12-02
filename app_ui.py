@@ -23,7 +23,7 @@ import smart_engine
 CREATE_NO_WINDOW = 0x08000000
 
 APP_NAME = "RDNA 4 Sweet-Spot Tuner"
-APP_VERSION = "v3.5.21"
+APP_VERSION = "v3.5.22"
 APP_AUTHOR = "Patrik Mozejko (SpawnItems)"
 APP_COPYRIGHT = "© 2026 Patrik Mozejko · MIT License"
 GITLAB_REPO_URL = "https://gitlab.com/spawnitems-group/sweetspot-tuner"
@@ -520,6 +520,31 @@ class SweetSpotApp:
         light_titlebar(self.root)
         self.refresh_status()
         self.show_last_result()
+        self.root.after(600, self.show_interrupted_run)
+
+    def show_interrupted_run(self):
+        """v3.5.22 (Reddit, Big_Soil_1760: black screen for 25+ min at the memory step after 2768 MHz, power button):
+        a run that ended inside a test left its marker in card_profile.json. Until the next tuning run the app said
+        nothing about it – the user did not know that a new run is safe and avoids that value. The marker itself is
+        handled by smart_engine.hang_guard() at the next start (not removed here)."""
+        try:
+            with open(os.path.join(WORK_DIR, "card_profile.json"), encoding="utf-8") as f:
+                pr = (json.load(f) or {}).get("probe")
+        except Exception:
+            return
+        if not pr or getattr(self, "_interrupt_shown", False):
+            return
+        self._interrupt_shown = True
+        uv, vram = int(pr.get("uv") or 0), int(pr.get("vram") or 0)
+        values = f"{uv} mV" + (f" · VRAM {vram} MHz" if vram else "")
+        try:
+            messagebox.showinfo(_("Last run interrupted"), _(
+                "The last tuning run did not finish: the PC hung, restarted or went black during a test at {values} ({time}).\n\n"
+                "Your card runs at factory values now. Just press Start again – the tuner remembers this and keeps its search away "
+                "from a memory clock that hung (25 MHz below it). The log of the next run says what happened.").format(
+                    values=values, time=pr.get("t", "?")), parent=self.root)
+        except Exception:
+            pass
 
     def _state_path(self):
         return os.path.join(WORK_DIR, "tuner_state.json")
