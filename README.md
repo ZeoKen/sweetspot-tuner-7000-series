@@ -8,7 +8,7 @@ Automatic undervolt, VRAM clock and power-limit tuning for **AMD Radeon RX 9070 
 
 ---
 
-## How it finds stable values (v3.5.23)
+## How it finds stable values (v3.5.24)
 
 Most tuners wait for a crash. This one **counts wrong results**. Its own test engine `rdna4_stress` (Vulkan, ships with the tuner) computes things whose result is known bit for bit and checks every result on a different part of the GPU. The first wrong bit marks the edge – usually seconds after a value becomes unstable, long before a game would crash.
 

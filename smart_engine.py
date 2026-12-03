@@ -733,6 +733,7 @@ class SmartEngine:
         time is up or the first wrong result; at the end a cold-boost test. Returns {"ok": True|False|None, "why", "rounds"}."""
         if not self.tool:
             return {"ok": None, "why": "test engine rdna4_stress missing", "rounds": 0}
+        self.hang_guard()
         minutes = max(2, min(240, int(minutes)))
         self.stages = ["selfcheck", "check"]
         self.est = {"selfcheck": 60, "check": minutes * 60 + self.cfg["preheat_s"] * 0.6 + self.cfg["cold_boost_s"] + 60}
@@ -1099,7 +1100,7 @@ class SmartEngine:
         while not self.stopped():
             self.apply(core, vram)
             self.log(f"Hot VRAM soak: {n} x 1 min at {vram} MHz, {self.cfg['vram_fill']} % fill, card kept hot...")
-            bws, why = [], ""
+            bws, why, collapsed = [], "", False
             for k in range(n + 1 if n == 1 else n):     # at least 2 blocks so a drop is measurable
                 r = self.run("vram", 60, ["--fill", self.cfg["vram_fill"]])
                 bw = float(r.get("vram_gbps") or 0)
@@ -1109,6 +1110,9 @@ class SmartEngine:
                     return vram
                 if r["verdict"] != "pass":
                     why = self.short(r)
+                    if (r.get("collapse") or r["verdict"] == "crash") and vram > self.base_vram:
+                        collapsed = True
+                        self.vram_hard_edge(vram, r, max(self.base_vram, vram - 50))
                     # v3.5.12 (Reddit, tsoltan: minute 2 "gfx 32" only at 2563 MHz -> memory lowered to 2538 MHz although
                     # the memory patterns were clean): graphics-only errors -> 10 mV more core, same memory clock, soak
                     # again (Performance at most twice, Balanced / Efficiency once per run). Not in combo_soak (one verdict at fixed values) and not at the factory
@@ -1151,9 +1155,10 @@ class SmartEngine:
             if vram <= self.base_vram:
                 self._soak_base_fail = True           # errors even at the factory memory clock (see combo_soak)
                 return self.base_vram
-            vram = max(self.base_vram, vram - 25)
+            step = 50 if collapsed else 25
+            vram = max(self.base_vram, vram - step)
             self.log(f"    -> {why} -> VRAM back to {vram} MHz")
-            if "crash" in why or "reset" in why:
+            if collapsed or "crash" in why or "reset" in why:
                 self.p.smart_reset()
         return vram
 
