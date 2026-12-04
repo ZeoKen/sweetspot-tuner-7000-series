@@ -291,3 +291,14 @@ T = {
     "Last run interrupted": "上次运行被中断",
     "The last tuning run did not finish: the PC hung, restarted or went black during a test at {values} ({time}).\n\nYour card runs at factory values now. Just press Start again – the tuner remembers this and keeps its search away from a memory clock that hung (25 MHz below it). The log of the next run says what happened.": "上次调校没有完成：在 {values} 的测试中（{time}）电脑卡死、重启或黑屏。\n\n显卡现在以出厂设置运行。只需再次点击“开始”——调校器会记住这一点，并让搜索远离导致卡死的显存频率（低 25 MHz）。下一次运行的日志会说明发生了什么。",
 }
+
+# v3.5.25
+T.update({
+    'Switch between Dark mode (default, matching spawnitems-group.gitlab.io) and Light mode.': '在深色模式（默认）与浅色模式之间切换。',
+    'Built for AMD Radeon RX 9070 XT  (also RX 9070 · RX 9060 XT)': '专为 AMD Radeon RX 9070 XT 打造（亦支持 RX 9070 · RX 9060 XT）',
+    'Experimental: RDNA 2/3 (RX 6000 / 7000 via More options) · Linux CLI': '实验性：RDNA 2/3（RX 6000 / 7000，在更多选项中开启）· Linux CLI',
+    'Built for RX 9070 XT': '专为 RX 9070 XT 打造',
+    'Experimental: RDNA 2/3 & Linux': '实验性：RDNA 2/3 与 Linux',
+    'Experimental (built primarily for RX 9070 XT).': '实验性（主要针对 RX 9070 XT 打造）。',
+    'Experimental: allows tuning of older RX 6000 / RX 7000 cards (RDNA 2 / 3). Built & verified primarily for RX 9070 XT (and RDNA 4).': '实验性：允许调校 RX 6000 / RX 7000 显卡（RDNA 2 / 3）。主要为 RX 9070 XT（及 RDNA 4）打造并验证。',
+})

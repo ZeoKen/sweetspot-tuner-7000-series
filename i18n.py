@@ -55,6 +55,29 @@ def save_lang(code):
         json.dump(data, f, indent=1)
 
 
+def saved_theme():
+    try:
+        with open(SETTINGS, encoding="utf-8") as f:
+            v = json.load(f).get("theme")
+        return v if v in ("dark", "light") else "dark"
+    except Exception:
+        return "dark"
+
+
+def save_theme(theme):
+    if theme not in ("dark", "light"):
+        return
+    data = {}
+    try:
+        with open(SETTINGS, encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        pass
+    data["theme"] = theme
+    with open(SETTINGS, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=1)
+
+
 def load(code):
     global LANG, _T
     LANG = code if code in CODES else "en"

@@ -1083,8 +1083,8 @@ WantedBy=multi-user.target
 
         self.log("=" * 72)
         smart_planned = bool(self.smart_mode and smart_engine.tool_path(WORK_DIR))
-        self.log(" AMD RDNA 4 SWEET-SPOT TUNER (LINUX) " + ("(SMART SEARCH: ERROR-COUNTING rdna4_stress ENGINE)" if smart_planned else "(CLASSIC 1mV/5MHz FUNNEL)"))
-        self.log(f" Hardware Mode : {'Experimental RDNA 2/3 (sysfs OD)' if self.experimental_legacy else 'RDNA 4 (RX 9000)'}")
+        self.log(" AMD RDNA 4 SWEET-SPOT TUNER (LINUX · EXPERIMENTAL) " + ("(SMART SEARCH: ERROR-COUNTING rdna4_stress ENGINE)" if smart_planned else "(CLASSIC 1mV/5MHz FUNNEL)"))
+        self.log(f" Hardware Mode : {'Experimental RDNA 2/3 (sysfs OD)' if self.experimental_legacy else 'Built for RX 9070 XT (also RX 9070 / 9060 XT) | Linux CLI is experimental'}")
         self.log(f" Safety Preset : {self.profile_cfg['label']}")
         self.log(" Search        : UV 20 mV staircase -> 2 mV bisection | VRAM 25 -> 5 MHz | power limit by goal" if smart_planned
                  else " Funnel Steps  : UV (15 -> 5 -> 2 -> 1 mV) | VRAM (25 -> 10 -> 5 MHz)")

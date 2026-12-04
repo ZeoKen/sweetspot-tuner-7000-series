@@ -291,3 +291,14 @@ T = {
     "Last run interrupted": "تمت مقاطعة التشغيل الأخير",
     "The last tuning run did not finish: the PC hung, restarted or went black during a test at {values} ({time}).\n\nYour card runs at factory values now. Just press Start again – the tuner remembers this and keeps its search away from a memory clock that hung (25 MHz below it). The log of the next run says what happened.": "لم يكتمل تشغيل الضبط الأخير: توقف الحاسوب عن الاستجابة أو أُعيد تشغيله أو أصبحت الشاشة سوداء أثناء اختبار عند {values} ({time}).\n\nتعمل بطاقتك الآن بقيم المصنع. اضغط على بدء مرة أخرى – يتذكر أداة الضبط ذلك ويُبقي البحث بعيدًا عن تردد الذاكرة الذي تسبب في التوقف (أقل بـ 25 ميغاهرتز). سيوضح سجل التشغيل التالي ما حدث.",
 }
+
+# v3.5.25
+T.update({
+    'Switch between Dark mode (default, matching spawnitems-group.gitlab.io) and Light mode.': 'التبديل بين الوضع الداكن (الافتراضي) والوضع الفاتح.',
+    'Built for AMD Radeon RX 9070 XT  (also RX 9070 · RX 9060 XT)': 'مصمم لبطاقة AMD Radeon RX 9070 XT (وكذلك RX 9070 · RX 9060 XT)',
+    'Experimental: RDNA 2/3 (RX 6000 / 7000 via More options) · Linux CLI': 'تجريبي: RDNA 2/3 (عبر خيارات إضافية RX 6000/7000) · Linux CLI',
+    'Built for RX 9070 XT': 'مصمم لـ RX 9070 XT',
+    'Experimental: RDNA 2/3 & Linux': 'تجريبي: RDNA 2/3 و Linux',
+    'Experimental (built primarily for RX 9070 XT).': 'تجريبي (مصمم أساساً لبطاقة RX 9070 XT).',
+    'Experimental: allows tuning of older RX 6000 / RX 7000 cards (RDNA 2 / 3). Built & verified primarily for RX 9070 XT (and RDNA 4).': 'تجريبي: يسمح بضبط بطاقات RX 6000 / RX 7000 (RDNA 2 / 3). مصمم ومختبر أساساً لبطاقة RX 9070 XT.',
+})

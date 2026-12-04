@@ -2061,7 +2061,7 @@ Remove-Item $canary -Force -ErrorAction SilentlyContinue
         self.log("=" * 72)
         smart_planned = bool(getattr(self, "smart_mode", False) and smart_engine.tool_path(WORK_DIR))
         self.log(" AMD RDNA 4 SWEET-SPOT TUNER " + ("(SMART SEARCH: ERROR-COUNTING rdna4_stress ENGINE)" if smart_planned else "(CLASSIC 1mV/5MHz FUNNEL)"))
-        self.log(" Hardware      : RDNA 4 (RX 9000) | Experimental: RDNA 2/3 (RX 6000/7000)")
+        self.log(" Hardware      : Built for RX 9070 XT (also RX 9070 / 9060 XT) | Experimental: RDNA 2/3 (RX 6000/7000)")
         self.log(f" Goal / Mode   : {self.goal_cfg['label']} | Stability: {self.profile_cfg['label']}")
         if smart_planned:
             sc = smart_engine.PRESETS.get(self.safety_mode, smart_engine.PRESETS["balanced"])
@@ -2145,7 +2145,7 @@ Remove-Item $canary -Force -ErrorAction SilentlyContinue
                          f"(stock {self.drv_limits.get('volt_default')} mV, absolute) | VRAM {self.drv_limits.get('vram_min')}..{self.drv_limits.get('vram_max')} MHz")
             if is_rdna23:
                 if not self.experimental_rdna23:
-                    self.log("[!] Detected RX 6000/7000 GPU. Enable 'Experimental: RX 6000 / 7000' in Advanced settings to test.")
+                    self.log("[!] Detected RX 6000/7000 GPU. Enable 'Older cards: RX 6000 / 7000' under More options (experimental).")
                     return False
                 self.is_legacy_rdna = True
                 self.log("[Experimental RDNA 2/3 Mode] Using absolute mV voltage scaling & percentage VRAM ECC guards.")

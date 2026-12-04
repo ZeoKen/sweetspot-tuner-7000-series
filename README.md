@@ -2,13 +2,13 @@
 
 **SpawnItems** · [spawnitems-group.gitlab.io](https://spawnitems-group.gitlab.io) · MIT License
 
-Automatic undervolt, VRAM clock and power-limit tuning for **AMD Radeon RX 9070 XT, RX 9070 and RX 9060 XT** (RDNA 4) – Windows app and Linux command line (**Linux: experimental**, not yet confirmed on real hardware – logs welcome). Experimental: RX 6000 / RX 7000 (no user report yet) (RDNA 2/3) – Windows: toggle "Experimental: RX 6000 / 7000", Linux: `--experimental-legacy`. Voltage is absolute on these cards (stock + offset); the VRAM search stays inside the driver's limits.
+Automatic undervolt, VRAM clock and power-limit tuning built primarily for **AMD Radeon RX 9070 XT** (also supports **RX 9070** and **RX 9060 XT** on Windows) – Windows desktop app (Dark Mode default + Light Mode toggle) and Linux command line (**Linux: experimental**, not yet confirmed on real hardware – logs welcome). **Experimental:** RDNA 2/3 (RX 6000 / RX 7000, no user report yet) – Windows: *More options → Older cards: RX 6000 / 7000*, Linux: `--experimental-legacy`. Voltage is absolute on these cards (stock + offset); the VRAM search stays inside the driver's limits.
 
 **No dependencies.** Everything the tuner needs ships in the download or comes with Windows / Linux and the AMD driver. No games, no extra tools, no installers. ROCm + PyTorch are an *optional* extra test.
 
 ---
 
-## How it finds stable values (v3.5.24)
+## How it finds stable values (v3.5.25)
 
 Most tuners wait for a crash. This one **counts wrong results**. Its own test engine `rdna4_stress` (Vulkan, ships with the tuner) computes things whose result is known bit for bit and checks every result on a different part of the GPU. The first wrong bit marks the edge – usually seconds after a value becomes unstable, long before a game would crash.
 
@@ -64,6 +64,7 @@ Author's RX 9070 XT (v3.5.12, Standard, AI soak on): **Max FPS** picked +200 MHz
 * **Reset to factory** removes everything with one click.
 * **Your last result** is shown again when you reopen the app (until you press "Undo – back to factory"). The before/after numbers are measured back to back at the same temperature.
 * A **card profile** remembers your GPU's edge, so the next run (e.g. after a driver update) starts closer and finishes faster.
+* **Dark Mode default + Light Mode toggle (v3.5.25):** Precision dark surface ladder matching `spawnitems-group.gitlab.io` with synced Windows titlebars and instant header toggle (persisted in `ui_settings.json`). Crash markers in `card_profile.json` are now written atomically (`fsync` + `os.replace`) so sudden reboots never corrupt learned limits.
 * **Precise AI test for everybody (v3.5.15):** the "Set up the precise AI test" button downloads the needed parts of AMD's official ROCm 10.2 wheels (HIP runtime + hipBLASLt + FP16 kernels for your GPU, ~75 MB, from `stable.repo.amd.com`) into `ai_pack\`; `rdna4_aiprobe` runs PyTorch's 768×768 FP16 matmul kernel natively and compares every result bit for bit. No Python / PyTorch / ROCm install; a ROCm PyTorch on the PC is still preferred. Linux: `python3 autotuner_linux.py --ai-pack-install` (experimental).
 * **AI test with FP8 and INT8 (v3.5.16):** besides FP16 the AI test pack also runs FP8 (E4M3 → FP16) and INT8 (→ INT32) matrices on the RDNA 4 matrix cores – the paths ComfyUI uses for FP8 / INT8 checkpoints (~90 MB download). With a ROCm PyTorch on the PC both run. Tuned values are outside AMD's factory settings – AMD's warranty does not cover damage caused by that.
 * **10 languages (v3.5.15):** English, German, Spanish, French, Portuguese, Ukrainian, Chinese (Simplified), Japanese, Hindi, Arabic – globe button in the header; default = Windows display language. The technical log stays English.

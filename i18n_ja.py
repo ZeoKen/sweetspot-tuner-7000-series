@@ -291,3 +291,14 @@ T = {
     "Last run interrupted": "前回の実行が中断されました",
     "The last tuning run did not finish: the PC hung, restarted or went black during a test at {values} ({time}).\n\nYour card runs at factory values now. Just press Start again – the tuner remembers this and keeps its search away from a memory clock that hung (25 MHz below it). The log of the next run says what happened.": "前回のチューニングは完了しませんでした：{values} でのテスト中（{time}）に PC がフリーズ、再起動、または画面が真っ暗になりました。\n\nカードは現在工場出荷時の値で動作しています。もう一度「開始」を押してください。チューナーはこれを記憶し、フリーズしたメモリクロックから探索を遠ざけます（25 MHz 下）。次回の実行のログに何が起きたかが記録されます。",
 }
+
+# v3.5.25
+T.update({
+    'Switch between Dark mode (default, matching spawnitems-group.gitlab.io) and Light mode.': 'ダークモード（既定）とライトモードを切り替えます。',
+    'Built for AMD Radeon RX 9070 XT  (also RX 9070 · RX 9060 XT)': 'AMD Radeon RX 9070 XT 向け設計（RX 9070 · RX 9060 XT 対応）',
+    'Experimental: RDNA 2/3 (RX 6000 / 7000 via More options) · Linux CLI': '実験的機能: RDNA 2/3（詳細設定から RX 6000/7000）・Linux CLI',
+    'Built for RX 9070 XT': 'RX 9070 XT 向け設計',
+    'Experimental: RDNA 2/3 & Linux': '実験的: RDNA 2/3 & Linux',
+    'Experimental (built primarily for RX 9070 XT).': '実験的（主に RX 9070 XT 向けに設計）。',
+    'Experimental: allows tuning of older RX 6000 / RX 7000 cards (RDNA 2 / 3). Built & verified primarily for RX 9070 XT (and RDNA 4).': '実験的：RX 6000 / RX 7000（RDNA 2 / 3）のチューニングを許可します。主に RX 9070 XT（および RDNA 4）向けに設計・検証されています。',
+})

@@ -1,11 +1,19 @@
 """Offline test of smart_engine.py with a simulated GPU (no hardware needed).
-Usage: python tests/run_sim.py <rock_solid|balanced|aggressive> [seed]   (Linux/macOS; uses a shell wrapper)"""
+Usage: python tests/run_sim.py <rock_solid|balanced|aggressive> [seed]   (Windows + Linux/macOS)"""
 import json, os, sys, threading, random, tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 import smart_engine as se
 d = os.path.join(tempfile.gettempdir(), "sweetspot_sim_work"); os.makedirs(d, exist_ok=True)
-w = os.path.join(d, "rdna4_stress"); open(w,"w").write("#!/bin/sh\nexec python3 " + os.path.join(HERE, "fake_stress.py") + " \"$@\"\n"); os.chmod(w, 0o755)
+if os.name == "nt":
+    w = os.path.join(d, "rdna4_stress.bat")
+    with open(w, "w", encoding="utf-8") as _f:
+        _f.write(f'@echo off\r\n"{sys.executable}" "{os.path.join(HERE, "fake_stress.py")}" %*\r\n')
+else:
+    w = os.path.join(d, "rdna4_stress")
+    with open(w, "w", encoding="utf-8") as _f:
+        _f.write("#!/bin/sh\nexec python3 " + os.path.join(HERE, "fake_stress.py") + " \"$@\"\n")
+    os.chmod(w, 0o755)
 st = {"uv":0,"vram":2500,"pl":0,"cap":None}
 def save(): json.dump(st, open(os.path.join(tempfile.gettempdir(), "sweetspot_sim_hw.json"),"w"))
 save()
@@ -50,6 +58,7 @@ e = se.SmartEngine(P(), d, sys.argv[1], vram_oc=True, base_vram=2500, vram_max_o
                      if os.environ.get("SIM_GOAL") == "balanced" else
                      {"label":"Efficiency","pl_mode":"down","pl_max_pct":0,"pl_floor_pct":-20,"pl_max_loss":0.10,"objective":"eff",
                       "pl_grid":[0,-10,-20,-30],"clock_grid":[0,-200,-400]}))
+e.tool = w
 for k in e.cfg: 
     if k.endswith("_s") and k != "ai_s": e.cfg[k] = 1
 print("RESULT", e.search())

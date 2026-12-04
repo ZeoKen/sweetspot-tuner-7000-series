@@ -185,7 +185,7 @@ def install(work_dir, gpu_name, progress=None, log=print, stop=None):
         total = sum(m.compress_size for _, _, _, ms in plan for m in ms) or 1
         log(f"AI test pack: {sum(len(ms) for *_, ms in plan)} files, {total / 1e6:.0f} MB download from {INDEX} (ROCm {ROCM_VERSION}, {arch})")
         done = 0
-        for pkg, url, z, members in plan:
+        for _pkg, _url, z, members in plan:
             for m in members:
                 if stop and stop():
                     return False, "cancelled"

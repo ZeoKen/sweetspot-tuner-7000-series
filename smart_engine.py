@@ -454,18 +454,32 @@ class SmartEngine:
     # ------------------------------------------------------------------------------------------ card profile
     def load_profile(self):
         try:
-            d = json.load(open(self.profile_file, encoding="utf-8"))
-            return d if d.get("gpu") == self.gpu_name else {}
+            with open(self.profile_file, encoding="utf-8") as f:
+                d = json.load(f)
+            return d if isinstance(d, dict) and d.get("gpu") == self.gpu_name else {}
         except Exception:
             return {}
 
     def save_profile(self, **kw):
+        """Atomic write + fsync so a hard reboot / black screen right after writing a probe marker never corrupts card_profile.json."""
         d = self.load_profile()
         d.update(kw, gpu=self.gpu_name, updated=time.strftime("%Y-%m-%d %H:%M"))
+        tmp = self.profile_file + ".tmp"
         try:
-            json.dump(d, open(self.profile_file, "w", encoding="utf-8"), indent=2)
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(d, f, indent=2)
+                f.flush()
+                try:
+                    os.fsync(f.fileno())
+                except OSError:
+                    pass
+            os.replace(tmp, self.profile_file)
         except Exception:
-            pass
+            try:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+            except OSError:
+                pass
 
     # ------------------------------------------------------------------------------------------ phases
     def selfcheck(self):
@@ -729,11 +743,18 @@ class SmartEngine:
     def validate(self, uv=0, vram=None, power=None, cap=None, minutes=10, label="factory settings"):
         """Stability check of FIXED values – nothing is searched (v3.5.8, features suggested by Kad-ffs: stock validation
         and manual validation). The values are applied, the card is preheated, then every load pattern runs hot in a loop
-        (mixed screen, full suite, near-full VRAM, game load with spikes, AI probe if ROCm/PyTorch is there) until the
+        (mixed screen, full suite, near-full VRAM, game load with spikes, AI probe if hipBLASLt/ROCm is there) until the
         time is up or the first wrong result; at the end a cold-boost test. Returns {"ok": True|False|None, "why", "rounds"}."""
         if not self.tool:
             return {"ok": None, "why": "test engine rdna4_stress missing", "rounds": 0}
         self.hang_guard()
+        try:
+            return self._validate_body(uv=uv, vram=vram, power=power, cap=cap, minutes=minutes, label=label)
+        finally:
+            if self.load_profile().get("probe"):
+                self.save_profile(probe=None)
+
+    def _validate_body(self, uv=0, vram=None, power=None, cap=None, minutes=10, label="factory settings"):
         minutes = max(2, min(240, int(minutes)))
         self.stages = ["selfcheck", "check"]
         self.est = {"selfcheck": 60, "check": minutes * 60 + self.cfg["preheat_s"] * 0.6 + self.cfg["cold_boost_s"] + 60}
@@ -761,7 +782,7 @@ class SmartEngine:
                 ("suite", "full suite (all engines)", 120, []),
                 ("vram", "graphics memory (near-full)", 60, ["--fill", self.cfg["vram_fill"]]),
                 ("gfxburst", "game load with frame-time spikes", 30, []),
-                ("ai", "AI probe (PyTorch 768 FP16 matmul)", 30, None)]
+                ("ai", "AI probe (hipBLASLt FP16/FP8/INT8 / PyTorch)", 30, None)]
         t_end, rounds, hot, ai = time.time() + minutes * 60, 0, [], None
         while time.time() < t_end and not self.stopped():
             rounds += 1
