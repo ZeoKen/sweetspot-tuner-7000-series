@@ -11,14 +11,111 @@ import re
 import sys
 
 
-def find_amd_gpu():
-    for card in sorted(glob.glob("/sys/class/drm/card[0-9]*/device")):
+def _pci_slot_and_bus(device_path):
+    """Extract PCI slot (e.g. '0000:03:00.0') and decimal bus number (e.g. 3) from a DRM device symlink."""
+    try:
+        slot = os.path.basename(os.path.realpath(device_path))
+        m = re.match(r"^[0-9a-fA-F]{4}:([0-9a-fA-F]{2}):[0-9a-fA-F]{2}\.[0-9a-fA-F]$", slot)
+        if m:
+            return slot, int(m.group(1), 16)
+    except Exception:
+        pass
+    return "", -1
+
+
+def _is_integrated_name(name, vram_mb=0):
+    lc = str(name or "").lower()
+    if re.search(r"\brx\s*\d{3,4}\b", lc) or "pro " in lc or "instinct" in lc or re.search(r"\bw[67]\d{3}\b", lc):
+        return False
+    if any(k in lc for k in ("radeon(tm) graphics", "radeon graphics", "raphael", "granite ridge",
+                             "phoenix", "rembrandt", "cezanne", "renoir", "barcelo", "vega ", "780m", "890m", "680m")):
+        return True
+    return 0 < int(vram_mb or 0) <= 2048
+
+
+def _gpu_name_for_device(device_path, pci_slot=""):
+    if device_path:
+        try:
+            pn = os.path.join(device_path, "product_name")
+            if os.path.exists(pn):
+                txt = open(pn, "r", encoding="utf-8", errors="ignore").read().strip()
+                if txt:
+                    return txt
+        except Exception:
+            pass
+    try:
+        cmd = f"lspci -s {pci_slot} 2>/dev/null" if pci_slot else "lspci -d 1002: 2>/dev/null | grep -iE 'vga|display' | head -1"
+        out = os.popen(cmd).read().strip()
+        m = re.search(r"\[(Radeon[^\]]+)\]", out)
+        if m:
+            return "AMD " + m.group(1)
+        m2 = re.search(r":\s*(.+)$", out)
+        if m2 and "amd" in m2.group(1).lower():
+            return m2.group(1).strip()
+    except Exception:
+        pass
+    return "AMD Radeon RDNA 4 GPU"
+
+
+def list_amd_gpus():
+    """Enumerate all AMD DRM GPUs, sorted with OverDrive-capable discrete GPUs first (iGPUs last)."""
+    gpus = []
+    for idx, card in enumerate(sorted(glob.glob("/sys/class/drm/card[0-9]*/device"))):
         vendor_path = os.path.join(card, "vendor")
-        if os.path.exists(vendor_path):
-            with open(vendor_path, "r") as f:
-                if "0x1002" in f.read().strip():
-                    if os.path.exists(os.path.join(card, "pp_od_clk_voltage")):
-                        return card
+        if not os.path.exists(vendor_path):
+            continue
+        try:
+            if "0x1002" not in open(vendor_path, "r").read().strip().lower():
+                continue
+        except Exception:
+            continue
+        card_name = os.path.basename(os.path.dirname(card))
+        pci_slot, pci_bus = _pci_slot_and_bus(card)
+        vram_mb = read_int(os.path.join(card, "mem_info_vram_total"), 1024 * 1024)
+        overdrive = os.path.exists(os.path.join(card, "pp_od_clk_voltage"))
+        name = _gpu_name_for_device(card, pci_slot)
+        gtype = "integrated" if _is_integrated_name(name, vram_mb) else "discrete"
+        gpus.append({
+            "index": idx,
+            "card": card_name,
+            "device_path": card,
+            "pci_slot": pci_slot,
+            "pci_bus": pci_bus,
+            "name": name,
+            "type": gtype,
+            "vram_mb": vram_mb,
+            "overdrive": overdrive,
+        })
+    gpus.sort(key=lambda g: (0 if g["overdrive"] else 1, 0 if g["type"] == "discrete" else 1, -int(g["vram_mb"] or 0), g["card"]))
+    return gpus
+
+
+def find_amd_gpu(gpu_spec=None):
+    gpus = list_amd_gpus()
+    if gpu_spec is not None and str(gpu_spec).strip() != "":
+        s = str(gpu_spec).strip()
+        sl = s.lower()
+        bus_req = None
+        if sl.startswith("bus:"):
+            try:
+                bus_req = int(sl[4:])
+            except ValueError:
+                bus_req = -999
+        elif sl.isdigit():
+            bus_req = int(sl)
+        for g in gpus:
+            if g["card"].lower() == sl or g["device_path"] == s or (g["pci_slot"] and g["pci_slot"].lower() == sl):
+                return g["device_path"] if g["overdrive"] else None
+            if bus_req is not None and g["pci_bus"] == bus_req:
+                return g["device_path"] if g["overdrive"] else None
+        if sl.isdigit():
+            i = int(sl)
+            if 0 <= i < len(gpus) and gpus[i]["overdrive"]:
+                return gpus[i]["device_path"]
+        return None
+    for g in gpus:
+        if g["overdrive"]:
+            return g["device_path"]
     return None
 
 
@@ -63,24 +160,24 @@ def get_od_ranges(device_path):
 class RDNA4LinuxSysfsBridge:
     """All methods return a dict; failures are reported as {"error": "..."} instead of raising."""
 
-    def __init__(self):
-        self.device = find_amd_gpu()
+    def __init__(self, gpu=None):
+        self.gpu_spec = gpu
+        self.device = find_amd_gpu(gpu)
         self.hwmon = get_hwmon_path(self.device) if self.device else None
+        self.pci_slot, self.pci_bus = _pci_slot_and_bus(self.device) if self.device else ("", -1)
+        self.card_name = os.path.basename(os.path.dirname(self.device)) if self.device else ""
 
     def _check(self, need_root=False):
         if not self.device:
+            if self.gpu_spec:
+                return {"error": f"Requested AMD GPU '{self.gpu_spec}' not found or OverDrive not enabled."}
             return {"error": "No AMD GPU with enabled OverDrive found. Set amdgpu.ppfeaturemask=0xffffffff and reboot."}
         if need_root and os.geteuid() != 0:
             return {"error": "Root privileges (sudo) required to write to sysfs"}
         return None
 
     def gpu_name(self):
-        try:
-            out = os.popen("lspci -d 1002: 2>/dev/null | grep -iE 'vga|display' | head -1").read().strip()
-            m = re.search(r"\[(Radeon[^\]]+)\]", out)
-            return ("AMD " + m.group(1)) if m else "AMD Radeon RDNA 4 GPU"
-        except Exception:
-            return "AMD Radeon RDNA 4 GPU"
+        return _gpu_name_for_device(self.device, self.pci_slot)
 
     def get_telemetry(self):
         err = self._check()
@@ -92,7 +189,8 @@ class RDNA4LinuxSysfsBridge:
         hotspot = read_int(os.path.join(h, "temp2_input"), 1000) or read_int(os.path.join(h, "temp1_input"), 1000)
         gpu_mhz = read_int(os.path.join(h, "freq1_input"), 1000000)
         power_w = read_int(os.path.join(h, "power1_average"), 1000000) or read_int(os.path.join(h, "power1_input"), 1000000)
-        return {"status": "ok", "gpu_name": self.gpu_name(), "hotspot_c": hotspot, "gpu_mhz": gpu_mhz, "gfx_mhz": gpu_mhz,
+        return {"status": "ok", "gpu_name": self.gpu_name(), "card": self.card_name, "pci_bus": self.pci_bus,
+                "hotspot_c": hotspot, "gpu_mhz": gpu_mhz, "gfx_mhz": gpu_mhz,
                 "vram_mhz": read_int(os.path.join(h, "freq2_input"), 1000000), "power_w": power_w,
                 "fan_rpm": read_int(os.path.join(h, "fan1_input")), "limits": get_od_ranges(self.device)}
 
@@ -205,6 +303,8 @@ class RDNA4LinuxSysfsBridge:
 
 def main():
     parser = argparse.ArgumentParser(description="Universal RDNA 4 Linux sysfs bridge")
+    parser.add_argument("--list-gpus", action="store_true", help="List detected AMD GPUs with card name, PCI bus and type")
+    parser.add_argument("--gpu", default=None, help="Select GPU by card (card1), PCI slot (0000:03:00.0) or bus (bus:3)")
     parser.add_argument("--status", action="store_true")
     parser.add_argument("--set-uv", type=int, help="Voltage offset in mV (e.g. -30)")
     parser.add_argument("--set-vram", nargs="+", type=int, metavar="FREQ_MHZ", help="VRAM clock in MHz (a second value is accepted and ignored)")
@@ -213,7 +313,10 @@ def main():
     parser.add_argument("--set-clock", type=int, help="Boost-clock cap (offset on RDNA 4, absolute MHz on RDNA 2/3)")
     parser.add_argument("--reset", action="store_true")
     args = parser.parse_args()
-    b = RDNA4LinuxSysfsBridge()
+    if args.list_gpus:
+        print(json.dumps({"status": "ok", "gpus": list_amd_gpus()}))
+        sys.exit(0)
+    b = RDNA4LinuxSysfsBridge(gpu=args.gpu)
     if args.status:
         res = b.get_telemetry()
     elif args.set_uv is not None:

@@ -302,3 +302,14 @@ T.update({
     'Experimental (built primarily for RX 9070 XT).': '実験的（主に RX 9070 XT 向けに設計）。',
     'Experimental: allows tuning of older RX 6000 / RX 7000 cards (RDNA 2 / 3). Built & verified primarily for RX 9070 XT (and RDNA 4).': '実験的：RX 6000 / RX 7000（RDNA 2 / 3）のチューニングを許可します。主に RX 9070 XT（および RDNA 4）向けに設計・検証されています。',
 })
+
+# v3.5.25 (iGPU auto-skip + multi-GPU selector)
+T.update({
+    'Switch between detected AMD graphics cards. Integrated GPUs are skipped automatically when a discrete card is present.': '検出された AMD グラフィックスカードを切り替えます。外付け GPU がある場合、内蔵 GPU は自動的にスキップされます。',
+    'Switch GPU ▾': 'GPU を切替 ▾',
+    'Graphics card': 'グラフィックスカード',
+    'Choose which AMD graphics card to tune, check or reset.': '調整・チェック・リセットする AMD グラフィックスカードを選択してください。',
+    'Choose GPU …': 'GPU を選択 …',
+    'Ignored integrated GPU: {names}': '無視された内蔵 GPU: {names}',
+    'Detected: {name} (integrated GPU ignored automatically)': '検出: {name}（内蔵 GPU は自動的に無視されました）',
+})

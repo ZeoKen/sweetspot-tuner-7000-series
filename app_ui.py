@@ -13,7 +13,7 @@ import webbrowser
 from tkinter import messagebox
 
 from autotuner import (BRIDGE_EXE, LOG_FILE, WORK_DIR, RDNA4AutoTuner,
-                       detect_radeon_gpu_name, is_admin)
+                       detect_radeon_gpu_name, is_admin, list_radeon_gpus, pick_default_gpu)
 import ai_pack
 import i18n
 import preflight
@@ -473,6 +473,7 @@ TIPS = {
                "when you ask for help."),
     "lang": _("Language of the app. The technical log stays English so it can be shared when you ask for help."),
     "theme": _("Switch between Dark mode (default, matching spawnitems-group.gitlab.io) and Light mode."),
+    "gpu_pick": _("Switch between detected AMD graphics cards. Integrated GPUs are skipped automatically when a discrete card is present."),
     "copy": _("Copies your result as text (for Reddit, Discord or a forum)."),
     "more": _("Options for special cases: memory tuning, power limit, clock limits, fan curve, older cards. The recommended "
             "settings are already active."),
@@ -622,6 +623,9 @@ class SweetSpotApp:
         self.power_limit = 0
         self.adv_open = False
         self.skipped = set()
+        self.gpus = []
+        self.selected_gpu = None
+        self._igpu_logged = False
         self._last_status_kind = None
         self._last_status_text = None
         self._last_result_args = None
@@ -653,6 +657,7 @@ class SweetSpotApp:
             "lastline": self.lastline.cget("text"),
             "metrics": {k: v.get() for k, v in self.metric.items()},
             "status_kind": self._last_status_kind, "status_text": self._last_status_text,
+            "gpus": list(self.gpus), "selected_gpu": dict(self.selected_gpu) if self.selected_gpu else None,
             "ai_gpu": getattr(self, "_ai_gpu", None), "ai_st": getattr(self, "_ai_st", None),
             "result_args": self._last_result_args,
         }
@@ -703,6 +708,9 @@ class SweetSpotApp:
         if snap["status_kind"] and snap["status_text"]:
             kmap = {"ok": LED_OK, "warn": LED_WARN, "bad": LED_BAD, "off": LED_OFF}
             self._apply_status((kmap.get(snap["status_kind"], LED_OK), snap["status_text"]))
+        self.gpus = snap["gpus"]
+        self.selected_gpu = snap["selected_gpu"]
+        self._update_gpu_controls()
         if snap["ai_st"] is not None:
             self._apply_ai_status(snap["ai_gpu"], snap["ai_st"])
         if snap["result_args"]:
@@ -816,6 +824,10 @@ class SweetSpotApp:
         led.pack(side="left")
         lbl = tk.Label(sb, text=_("Checking your PC…"), font=F_BODY, fg=MUTED, bg=CANVAS)
         lbl.pack(side="left", padx=(4, 0))
+        self.gpu_btn = tip(RoundButton(sb, text=_("Switch GPU ▾"), command=self.open_gpu_popup, font=F_SMALL,
+                                       fg=ACCENT_INK, bg=ACCENT_SOFT, activebackground=ACCENT_SOFT_HI,
+                                       activeforeground=ACCENT_INK, border=LINE_STRONG, radius=8, pady=2, padx=8),
+                           TIPS["gpu_pick"])
         self.leds = {"gpu": (led, lbl)}
         self.status_ok = False
 
@@ -916,6 +928,11 @@ class SweetSpotApp:
 
         self._group(inner2, _("Experimental"))
         self.t_exp = self.option(inner2, _("Older cards: RX 6000 / 7000"), _("Experimental (built primarily for RX 9070 XT)."), False, tipkey="exp")
+        self.opt_gpu_frame = tk.Frame(inner2, bg=SURFACE)
+        self._group(self.opt_gpu_frame, _("Graphics card"))
+        self.opt_gpu_lbl = tk.Label(self.opt_gpu_frame, text="", font=F_SMALL, fg=MUTED, bg=SURFACE, anchor="w", justify="left", wraplength=350)
+        self.opt_gpu_lbl.pack(fill="x", padx=16, pady=(0, 4))
+        self.opt_gpu_btn = tip(self.button(self.opt_gpu_frame, _("Choose GPU …"), self.open_gpu_popup), TIPS["gpu_pick"])
         tk.Frame(inner2, bg=SURFACE, height=6).pack(fill="x")
         tip(self.button(ow, _("Done"), self.toggle_advanced, primary=True), TIPS["done"]).pack(side="bottom", fill="x", padx=18, pady=(4, 14))
 
@@ -1114,9 +1131,115 @@ class SweetSpotApp:
         except Exception:
             return None
 
+    def _gpu_id(self):
+        return self.selected_gpu.get("unique_id") if isinstance(self.selected_gpu, dict) else None
+
+    def _pci_bus(self):
+        b = self.selected_gpu.get("pci_bus") if isinstance(self.selected_gpu, dict) else None
+        return int(b) if b is not None and int(b) >= 0 else None
+
+    def _gpu_name(self):
+        if isinstance(self.selected_gpu, dict) and self.selected_gpu.get("name"):
+            return self.selected_gpu["name"]
+        return detect_radeon_gpu_name(self._gpu_id())
+
+    def _gpu_display_name(self, g=None):
+        g = g or self.selected_gpu
+        if not isinstance(g, dict):
+            return self._gpu_name()
+        name = g.get("name") or "AMD Radeon GPU"
+        disc = [x for x in self.gpus if x.get("type") == "discrete"]
+        same_name = sum(1 for x in disc if x.get("name") == name) > 1
+        if same_name and g.get("pci_bus") is not None:
+            return f"{name} (Bus {g['pci_bus']})"
+        return name
+
+    def _update_gpu_controls(self):
+        disc = [g for g in self.gpus if g.get("type") == "discrete"]
+        igpus = [g for g in self.gpus if g.get("type") == "integrated"]
+        if hasattr(self, "gpu_btn"):
+            if len(disc) >= 2:
+                self.gpu_btn.pack(side="left", padx=(8, 0))
+            else:
+                self.gpu_btn.pack_forget()
+        if hasattr(self, "opt_gpu_frame"):
+            if len(self.gpus) >= 2:
+                self.opt_gpu_frame.pack(fill="x")
+                if len(disc) >= 2:
+                    self.opt_gpu_lbl.config(text=_("Choose which AMD graphics card to tune, check or reset."))
+                    self.opt_gpu_btn.pack(fill="x", padx=16, pady=(2, 2))
+                else:
+                    self.opt_gpu_lbl.config(text=_("Detected: {name} (integrated GPU ignored automatically)").format(name=self._gpu_display_name()))
+                    self.opt_gpu_btn.pack_forget()
+            else:
+                self.opt_gpu_frame.pack_forget()
+        if igpus and disc and not self._igpu_logged:
+            self._igpu_logged = True
+            names = ", ".join(g.get("name") or "iGPU" for g in igpus)
+            self.write_log(f"[i] Integrated GPU ignored automatically ({names}) – using discrete GPU: {self._gpu_display_name()}.")
+
+    def open_gpu_popup(self):
+        if self.is_running:
+            return
+        disc = [g for g in self.gpus if g.get("type") == "discrete"]
+        choices = disc if disc else list(self.gpus)
+        if not choices:
+            return
+        w = tk.Toplevel(self.root)
+        w.title(_("Graphics card"))
+        w.configure(bg=SURFACE)
+        w.transient(self.root)
+        w.resizable(False, False)
+        tk.Label(w, text=_("Graphics card"), font=F_HEAD, fg=TEXT, bg=SURFACE, anchor="w").pack(fill="x", padx=18, pady=(14, 2))
+        tk.Label(w, text=_("Choose which AMD graphics card to tune, check or reset."), font=F_SMALL, fg=MUTED, bg=SURFACE,
+                 anchor="w", justify="left", wraplength=360).pack(fill="x", padx=18, pady=(0, 8))
+        cur_uid = self._gpu_id()
+        cur_bus = self._pci_bus()
+        for g in choices:
+            on = (cur_uid is not None and g.get("unique_id") == cur_uid) or (cur_uid is None and cur_bus is not None and g.get("pci_bus") == cur_bus) or (g is self.selected_gpu)
+            vram_gb = f" · {g['vram_mb'] / 1024:.0f} GB" if g.get("vram_mb") else ""
+            bus_s = f" · Bus {g['pci_bus']}" if g.get("pci_bus") is not None else ""
+            label = f"{g.get('name', 'AMD Radeon GPU')}{vram_gb}{bus_s}"
+            b = RoundButton(w, text=label, command=lambda x=g: self.select_gpu(x, w), font=F_BODY_B if on else F_BODY,
+                            fg=ACCENT_INK if on else TEXT, bg=ACCENT_SOFT if on else SUNKEN,
+                            activebackground=ACCENT_SOFT_HI if on else LINE_STRONG, activeforeground=ACCENT_INK if on else TEXT,
+                            border=ACCENT if on else LINE, radius=9, pady=8, padx=14)
+            b.pack(fill="x", padx=16, pady=3)
+        igpus = [g for g in self.gpus if g.get("type") == "integrated"]
+        if igpus and disc:
+            names = ", ".join(g.get("name") or "iGPU" for g in igpus)
+            tk.Label(w, text=_("Ignored integrated GPU: {names}").format(names=names), font=F_SMALL, fg=FAINT, bg=SURFACE,
+                     anchor="w", justify="left", wraplength=360).pack(fill="x", padx=18, pady=(6, 12))
+        else:
+            tk.Frame(w, bg=SURFACE, height=10).pack(fill="x")
+        w.update_idletasks()
+        x = self.root.winfo_rootx() + max(0, (self.root.winfo_width() - w.winfo_reqwidth()) // 2)
+        y = self.root.winfo_rooty() + 60
+        w.geometry(f"+{x}+{y}")
+        apply_titlebar_theme(w)
+        w.focus_set()
+
+    def select_gpu(self, gpu_entry, win=None):
+        if win is not None:
+            try:
+                win.destroy()
+            except Exception:
+                pass
+        if not isinstance(gpu_entry, dict):
+            return
+        self.selected_gpu = dict(gpu_entry)
+        i18n.save_gpu(self.selected_gpu.get("unique_id"))
+        disp = self._gpu_display_name()
+        self.write_log(f"[i] Selected GPU: {disp}" + (f" (PCI bus {self._pci_bus()})" if self._pci_bus() is not None else ""))
+        self._apply_status(self._build_status_for_gpu(disp))
+        self._update_gpu_controls()
+        self.refresh_ai_status()
+
     def refresh_ai_status(self):
+        gpu_hint = self.selected_gpu.get("name") if isinstance(self.selected_gpu, dict) else None
+        gid = self._gpu_id()
         def work():
-            gpu = detect_radeon_gpu_name()
+            gpu = gpu_hint or detect_radeon_gpu_name(gid)
             st = ai_pack.status(WORK_DIR)
             self.root.after(0, lambda: self._apply_ai_status(gpu, st))
         threading.Thread(target=work, daemon=True).start()
@@ -1224,7 +1347,7 @@ class SweetSpotApp:
     def ai_setup(self):
         if self.is_running or self.ai_busy:
             return
-        gpu = getattr(self, "_ai_gpu", "") or detect_radeon_gpu_name()
+        gpu = self._gpu_name() or getattr(self, "_ai_gpu", "")
         self.ai_busy = True
         for btn in self.ai_pop_btns:
             btn.config(state="disabled")
@@ -1248,7 +1371,14 @@ class SweetSpotApp:
         if not os.path.exists(exe):
             return {"ok": False, "reason": _("rdna4_aiprobe.exe is missing next to the program – please download the tuner again")}
         try:
-            r = subprocess.run([exe, "--pack", ai_pack.pack_dir(WORK_DIR)] + extra, capture_output=True, text=True,
+            gpu_args = []
+            bus = self._pci_bus()
+            if bus is not None:
+                gpu_args += ["--pci-bus", str(bus)]
+            gname = self._gpu_name()
+            if gname and gname != "AMD Radeon RDNA 4 GPU":
+                gpu_args += ["--gpu", gname]
+            r = subprocess.run([exe, "--pack", ai_pack.pack_dir(WORK_DIR)] + list(extra) + gpu_args, capture_output=True, text=True,
                                timeout=timeout, creationflags=CREATE_NO_WINDOW)
             line = [l for l in (r.stdout or "").splitlines() if l.startswith("{")]
             return json.loads(line[-1]) if line else {"ok": False, "reason": f"no answer (exit {r.returncode})"}
@@ -1388,7 +1518,8 @@ class SweetSpotApp:
             try:     # v3.5.19: an exception in the check must never leave the UI locked with a "Stop" button
                 self.tuner = RDNA4AutoTuner(log_callback=self.append_log, telemetry_callback=self.on_telemetry,
                                             experimental_rdna23=self.t_exp.get(), safety_mode=self.preset,
-                                            fast_timing=self.t_fast.get(), keep_fan=self.t_keepfan.get(), autostart=self.t_auto.get())
+                                            fast_timing=self.t_fast.get(), keep_fan=self.t_keepfan.get(), autostart=self.t_auto.get(),
+                                            gpu_id=self._gpu_id(), pci_bus=self._pci_bus())
                 self.tuner.run_check(mode, uv, vram, pl, minutes)
             except Exception as e:
                 self.append_log(f"[ERROR] Stability check aborted: {e}")
@@ -1455,7 +1586,12 @@ class SweetSpotApp:
 
     def _bridge(self, args, timeout=10):
         try:
-            p = subprocess.run([BRIDGE_EXE] + [str(a) for a in args], capture_output=True, text=True, timeout=timeout,
+            cmd = [BRIDGE_EXE]
+            uid = self._gpu_id()
+            args_s = [str(a) for a in args]
+            if uid is not None and args_s and args_s[0] not in ("--gpu", "--list-gpus"):
+                cmd += ["--gpu", str(uid)]
+            p = subprocess.run(cmd + args_s, capture_output=True, text=True, timeout=timeout,
                                creationflags=CREATE_NO_WINDOW)
             out = (p.stdout or "").strip().splitlines()
             return json.loads(out[-1]) if out else {"error": (p.stderr or _("no answer")).strip()[:200]}
@@ -1609,20 +1745,30 @@ class SweetSpotApp:
                                _("Tuned values run outside AMD's factory settings – AMD's warranty does not cover damage caused by that."))
 
     # ------------------------------------------------------------------ status (one plain line)
+    def _build_status_for_gpu(self, gpu_label):
+        if "Radeon" not in (gpu_label or ""):
+            return (LED_BAD, _("No AMD Radeon graphics card found"))
+        if not is_admin():
+            return (LED_BAD, _("Please start the tuner as administrator (right-click → Run as administrator)"))
+        if not os.path.exists(BRIDGE_EXE):
+            return (LED_BAD, _("Files are missing – please download the tuner again"))
+        if not smart_engine.tool_path(WORK_DIR):
+            return (LED_WARN, _("Ready · {gpu} (test engine missing – slower classic test)").format(gpu=gpu_label))
+        return (LED_OK, _("Ready · {gpu}").format(gpu=gpu_label))
+
     def refresh_status(self):
         def check():
-            gpu = detect_radeon_gpu_name()
-            if "Radeon" not in gpu:
-                st = (LED_BAD, _("No AMD Radeon graphics card found"))
-            elif not is_admin():
-                st = (LED_BAD, _("Please start the tuner as administrator (right-click → Run as administrator)"))
-            elif not os.path.exists(BRIDGE_EXE):
-                st = (LED_BAD, _("Files are missing – please download the tuner again"))
-            elif not smart_engine.tool_path(WORK_DIR):
-                st = (LED_WARN, _("Ready · {gpu} (test engine missing – slower classic test)").format(gpu=gpu))
-            else:
-                st = (LED_OK, _("Ready · {gpu}").format(gpu=gpu))
-            self.root.after(0, lambda: self._apply_status(st))
+            gpus = list_radeon_gpus()
+            sel = pick_default_gpu(gpus, preferred_uid=i18n.saved_gpu())
+            def done():
+                self.gpus = gpus
+                self.selected_gpu = dict(sel) if isinstance(sel, dict) else None
+                disp = self._gpu_display_name() if self.selected_gpu else ""
+                self._apply_status(self._build_status_for_gpu(disp))
+                self._update_gpu_controls()
+                if self.selected_gpu:
+                    self.refresh_ai_status()
+            self.root.after(0, done)
         threading.Thread(target=check, daemon=True).start()
 
     def _apply_status(self, st):
@@ -1845,7 +1991,8 @@ class SweetSpotApp:
         def _update():
             m = self.metric
             if data.get("gpu_name") and self.status_ok:
-                self.leds["gpu"][1].config(text=data["gpu_name"])
+                disp = self._gpu_display_name() if (isinstance(self.selected_gpu, dict) and self.selected_gpu.get("name") == data["gpu_name"]) else data["gpu_name"]
+                self.leds["gpu"][1].config(text=disp)
             if "progress" in data and data["progress"] is not None:
                 p_val = float(data["progress"])
                 if p_val < 0.999:
@@ -1906,6 +2053,10 @@ class SweetSpotApp:
             self.theme_btn.config(state="disabled" if running else "normal")
         if hasattr(self, "lang_btn"):
             self.lang_btn.config(state="disabled" if running else "normal")
+        if hasattr(self, "gpu_btn"):
+            self.gpu_btn.config(state="disabled" if running else "normal")
+        if hasattr(self, "opt_gpu_btn"):
+            self.opt_gpu_btn.config(state="disabled" if running else "normal")
         if hasattr(self, "ai_btn"):
             self.ai_btn.config(state="disabled" if running else "normal")
             if running and getattr(self, "ai_win", None) is not None and not self.ai_busy:
@@ -1940,7 +2091,8 @@ class SweetSpotApp:
         def worker():
             ok = False
             try:     # v3.5.19: an exception in the tuner must never leave the UI locked with a "Stop" button
-                self.tuner = RDNA4AutoTuner(log_callback=self.append_log, telemetry_callback=self.on_telemetry, experimental_rdna23=self.t_exp.get(), **opts)
+                self.tuner = RDNA4AutoTuner(log_callback=self.append_log, telemetry_callback=self.on_telemetry,
+                                            experimental_rdna23=self.t_exp.get(), gpu_id=self._gpu_id(), pci_bus=self._pci_bus(), **opts)
                 ok = self.tuner.run()
             except Exception as e:
                 self.append_log(f"[ERROR] Tuning aborted: {e}")
@@ -2125,8 +2277,10 @@ class SweetSpotApp:
 
         def worker():
             try:
-                t = RDNA4AutoTuner(log_callback=self.append_log, telemetry_callback=self.on_telemetry)
-                smart_engine.manual_vram_test(WORK_DIR, minutes, self.append_log, t.smart_driver_reset_since, self.vram_stop)
+                t = RDNA4AutoTuner(log_callback=self.append_log, telemetry_callback=self.on_telemetry,
+                                   gpu_id=self._gpu_id(), pci_bus=self._pci_bus())
+                extra = ["--pci-bus", str(self._pci_bus())] if self._pci_bus() is not None else []
+                smart_engine.manual_vram_test(WORK_DIR, minutes, self.append_log, t.smart_driver_reset_since, self.vram_stop, extra_args=extra)
             except Exception as e:
                 self.append_log(f"[ERROR] VRAM test aborted: {e}")
 
@@ -2140,7 +2294,11 @@ class SweetSpotApp:
         if self.is_running:
             return
         try:
-            subprocess.run([BRIDGE_EXE, "--reset"], capture_output=True, timeout=8, creationflags=CREATE_NO_WINDOW)
+            cmd = [BRIDGE_EXE]
+            uid = self._gpu_id()
+            if uid is not None:
+                cmd += ["--gpu", str(uid)]
+            subprocess.run(cmd + ["--reset"], capture_output=True, timeout=8, creationflags=CREATE_NO_WINDOW)
             for task in ("RDNA4_SweetSpot_AutoApply", "RX9070XT_SweetSpot_AutoApply"):
                 subprocess.run(f'schtasks /Delete /TN "{task}" /F', shell=True, capture_output=True, creationflags=CREATE_NO_WINDOW)
             self.set_phase(None)

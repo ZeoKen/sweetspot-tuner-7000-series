@@ -302,3 +302,14 @@ T.update({
     'Experimental (built primarily for RX 9070 XT).': 'Experimental (feito principalmente para RX 9070 XT).',
     'Experimental: allows tuning of older RX 6000 / RX 7000 cards (RDNA 2 / 3). Built & verified primarily for RX 9070 XT (and RDNA 4).': 'Experimental: permite ajustar placas RX 6000 / RX 7000 (RDNA 2 / 3). Feito e verificado principalmente para RX 9070 XT (e RDNA 4).',
 })
+
+# v3.5.25 (iGPU auto-skip + multi-GPU selector)
+T.update({
+    'Switch between detected AMD graphics cards. Integrated GPUs are skipped automatically when a discrete card is present.': 'Alterna entre as placas de vídeo AMD detectadas. GPUs integradas são ignoradas automaticamente quando há uma placa dedicada.',
+    'Switch GPU ▾': 'Trocar GPU ▾',
+    'Graphics card': 'Placa de vídeo',
+    'Choose which AMD graphics card to tune, check or reset.': 'Escolha qual placa de vídeo AMD ajustar, verificar ou redefinir.',
+    'Choose GPU …': 'Escolher GPU …',
+    'Ignored integrated GPU: {names}': 'GPU integrada ignorada: {names}',
+    'Detected: {name} (integrated GPU ignored automatically)': 'Detectada: {name} (GPU integrada ignorada automaticamente)',
+})

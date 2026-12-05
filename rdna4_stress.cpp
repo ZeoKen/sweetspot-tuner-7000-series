@@ -48,7 +48,7 @@
 #include <thread>
 #include <vector>
 
-static const char* TOOL_VERSION = "1.8.2";
+static const char* TOOL_VERSION = "1.8.3";
 
 // ------------------------------------------------------------------------------------------------ small helpers
 using Clock = std::chrono::steady_clock;
@@ -176,6 +176,7 @@ struct Ctx {
     uint64_t ts_mask = ~0ull;
     VkQueryPool qpool = VK_NULL_HANDLE;
     uint32_t cus = 64;
+    int pci_bus = -1;
     uint64_t vram_total = 0, vram_budget = 0, vram_usage = 0;
     uint32_t as_scratch_align = 256;
     VkCommandPool pool = VK_NULL_HANDLE;
@@ -208,7 +209,12 @@ static bool has_ext(const std::vector<VkExtensionProperties>& v, const char* n) 
     return false;
 }
 
-static void create_context(bool want_rt) {
+static std::string to_lower_ascii(std::string s) {
+    for (char& c : s) if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+    return s;
+}
+
+static void create_context(bool want_rt, int req_pci_bus = -1, const std::string& req_gpu_name = "") {
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     app.pApplicationName = "rdna4_stress"; app.apiVersion = VK_API_VERSION_1_2;
     VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
@@ -222,14 +228,62 @@ static void create_context(bool want_rt) {
     if (!n) fail_init("no Vulkan GPU found");
     std::vector<VkPhysicalDevice> pds(n);
     vkEnumeratePhysicalDevices(C.inst, &n, pds.data());
-    // prefer an AMD discrete GPU, then any discrete GPU, then the first device
-    int best = -1, best_score = -1;
+    std::string want_name_lc = to_lower_ascii(req_gpu_name);
+    // Query PCI bus per device: VK_EXT_pci_bus_info (Linux/RADV) or AMD Windows deviceUUID (bytes [4]=bus when driverUUID=="AMD-WIN-DRV")
+    struct DevCand { VkPhysicalDeviceProperties p{}; int bus = -1; uint64_t vram = 0; };
+    std::vector<DevCand> cands(n);
+    bool any_bus = false;
     for (uint32_t i = 0; i < n; ++i) {
-        VkPhysicalDeviceProperties p; vkGetPhysicalDeviceProperties(pds[i], &p);
-        int score = (p.vendorID == 0x1002 ? 4 : 0) + (p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 2 : 0) + (p.apiVersion >= VK_API_VERSION_1_2 ? 1 : 0);
-        if (score > best_score) { best = (int)i; best_score = score; }
+        vkGetPhysicalDeviceProperties(pds[i], &cands[i].p);
+        uint32_t dne = 0;
+        vkEnumerateDeviceExtensionProperties(pds[i], nullptr, &dne, nullptr);
+        std::vector<VkExtensionProperties> dexts(dne);
+        if (dne) vkEnumerateDeviceExtensionProperties(pds[i], nullptr, &dne, dexts.data());
+        if (vkGetPhysicalDeviceProperties2) {
+            if (has_ext(dexts, VK_EXT_PCI_BUS_INFO_EXTENSION_NAME)) {
+                VkPhysicalDevicePCIBusInfoPropertiesEXT pci{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT};
+                VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+                p2.pNext = &pci;
+                vkGetPhysicalDeviceProperties2(pds[i], &p2);
+                cands[i].bus = (int)pci.pciBus;
+            } else {
+                VkPhysicalDeviceIDProperties idp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
+                VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+                p2.pNext = &idp;
+                vkGetPhysicalDeviceProperties2(pds[i], &p2);
+                if (std::memcmp(idp.driverUUID, "AMD-WIN-DRV", 11) == 0) {
+                    bool tail_zero = true;
+                    for (int k = 7; k < 16; ++k) if (idp.deviceUUID[k] != 0) { tail_zero = false; break; }
+                    if (tail_zero) cands[i].bus = (int)idp.deviceUUID[4];
+                }
+            }
+        }
+        if (cands[i].bus >= 0) any_bus = true;
+        VkPhysicalDeviceMemoryProperties mp{};
+        vkGetPhysicalDeviceMemoryProperties(pds[i], &mp);
+        for (uint32_t h = 0; h < mp.memoryHeapCount; ++h)
+            if (mp.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) cands[i].vram += mp.memoryHeaps[h].size;
     }
+    // prefer requested PCI bus (multi-GPU sync), then requested GPU name, else AMD discrete GPU (largest VRAM tie-break)
+    int best = -1, best_score = -1, best_bus = -1;
+    uint64_t best_vram = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        const auto& p = cands[i].p;
+        int bus = cands[i].bus;
+        uint64_t vram = cands[i].vram;
+        if (req_pci_bus >= 0 && any_bus) {
+            if (bus != req_pci_bus) continue;
+            int score = (p.vendorID == 0x1002 ? 4 : 0) + (p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 2 : 0) + (p.apiVersion >= VK_API_VERSION_1_2 ? 1 : 0);
+            if (score > best_score || (score == best_score && vram > best_vram)) { best = (int)i; best_score = score; best_bus = bus; best_vram = vram; }
+            continue;
+        }
+        int score = (p.vendorID == 0x1002 ? 4 : 0) + (p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 2 : 0) + (p.apiVersion >= VK_API_VERSION_1_2 ? 1 : 0);
+        if (!want_name_lc.empty() && to_lower_ascii(p.deviceName).find(want_name_lc) != std::string::npos) score += 16;
+        if (score > best_score || (score == best_score && vram > best_vram)) { best = (int)i; best_score = score; best_bus = bus; best_vram = vram; }
+    }
+    if (best < 0) fail_init("no Vulkan GPU found on PCI bus " + std::to_string(req_pci_bus));
     C.phys = pds[best];
+    C.pci_bus = best_bus;
     vkGetPhysicalDeviceProperties(C.phys, &C.props);
     if (C.props.apiVersion < VK_API_VERSION_1_2) fail_init("GPU driver supports only Vulkan < 1.2");
 
@@ -1119,6 +1173,8 @@ struct Vram {
 // ------------------------------------------------------------------------------------------------ test drivers
 struct Opts {
     std::string test = "selfcheck";
+    std::string gpu_name;
+    int pci_bus = -1;
     double seconds = 10, load = 100, fill = 85, fill_gb = 0, focus = 0;
     bool rt = true, mat = true, mat_f16 = false, gemm = true, gfx = true, hold = false, keep_going = false, inject = false, hot = false;
     uint32_t rt_tris = 300000;
@@ -1380,10 +1436,10 @@ static void t_vram(double seconds, bool heat) {
 // ------------------------------------------------------------------------------------------------ main
 static void info_json() {
     char b[1024];
-    std::snprintf(b, sizeof b, "{\"gpu\":\"%s\",\"vendor\":%u,\"device_id\":%u,\"driver\":%u,\"api\":\"%u.%u.%u\",\"cus\":%u,"
+    std::snprintf(b, sizeof b, "{\"gpu\":\"%s\",\"vendor\":%u,\"device_id\":%u,\"pci_bus\":%d,\"driver\":%u,\"api\":\"%u.%u.%u\",\"cus\":%u,"
                   "\"cus_exact\":%s,\"vram_total_gb\":%.2f,\"vram_budget_gb\":%.2f,\"vram_used_gb\":%.2f,\"ray_query\":%s,"
                   "\"fp16\":%s,\"matrix_cores\":%s,\"gemm\":%s,\"gpu_timestamps\":%s}",
-                  jesc(C.props.deviceName).c_str(), C.props.vendorID, C.props.deviceID, C.props.driverVersion,
+                  jesc(C.props.deviceName).c_str(), C.props.vendorID, C.props.deviceID, C.pci_bus, C.props.driverVersion,
                   VK_API_VERSION_MAJOR(C.props.apiVersion), VK_API_VERSION_MINOR(C.props.apiVersion), VK_API_VERSION_PATCH(C.props.apiVersion),
                   C.cus, C.has_amd_core ? "true" : "false", C.vram_total / 1073741824.0, C.vram_budget / 1073741824.0,
                   C.vram_usage / 1073741824.0, C.rt_supported ? "true" : "false", C.has_f16 ? "true" : "false",
@@ -1412,6 +1468,8 @@ int main(int argc, char** argv) {
         else if (a == "--no-gfx") O.gfx = false;
         else if (a == "--gemm-variant" && i + 1 < argc) g_gemm_v = std::atoi(argv[++i]);   // 0 FP32, 1 B-col, 2 FP16 acc, 3 both          // keep --fill % of VRAM allocated during the test (like the AI soak)      // force the FP16-FMA matrix path (no matrix cores)
         else if (a == "--keep-going") O.keep_going = true;
+        else if (a == "--pci-bus" && i + 1 < argc) O.pci_bus = std::atoi(argv[++i]);
+        else if (a == "--gpu-name" && i + 1 < argc) O.gpu_name = argv[++i];
         else if (a == "--inject") O.inject = true;      // developer self-test: proves that a corrupted result is detected
         else if (a == "--quiet") g_quiet = true;
         else if (a == "--help" || a == "-h") {
@@ -1425,7 +1483,7 @@ int main(int argc, char** argv) {
 
     load_vulkan();
     bool need_rt = O.rt && (O.test == "rt" || O.test == "gfx" || O.test == "gfxburst" || O.test == "screen" || O.test == "suite" || O.test == "selfcheck" || O.test == "info");
-    create_context(need_rt);
+    create_context(need_rt, O.pci_bus, O.gpu_name);
     info_json();
     g_res.rt = !O.rt ? "disabled" : (!C.rt_supported ? "unsupported" : (need_rt ? "ready" : "not-run"));
     if (O.test == "info") finish(0);

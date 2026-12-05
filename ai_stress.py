@@ -15,11 +15,55 @@ import sys
 import time
 
 
+def _looks_integrated_name(name):
+    lc = str(name or "").lower()
+    if any(k in lc for k in (" rx ", "pro ", "instinct", "w7", "w6")):
+        return False
+    return ("radeon(tm) graphics" in lc or lc.strip() == "amd radeon graphics" or
+            "vega" in lc or "780m" in lc or "890m" in lc or "680m" in lc)
+
+
+def _select_torch_device(torch, req_pci_bus=-1, req_gpu=""):
+    n = torch.cuda.device_count()
+    if n < 1:
+        return None, "kein GPU-Gerät in PyTorch"
+    req_lc = str(req_gpu or "").lower().strip()
+    cands = []
+    any_bus = False
+    for i in range(n):
+        props = torch.cuda.get_device_properties(i)
+        name = str(getattr(props, "name", "") or "")
+        mem = int(getattr(props, "total_memory", 0) or 0)
+        bus = getattr(props, "pci_bus_id", None)
+        if bus is not None:
+            try:
+                bus = int(bus)
+                any_bus = True
+            except Exception:
+                bus = None
+        cands.append((i, name, bus, mem))
+    if req_pci_bus >= 0 and any_bus:
+        for i, name, bus, mem in cands:
+            if bus == req_pci_bus:
+                return i, None
+        return None, f"gewählte GPU (PCI-Bus {req_pci_bus}) in PyTorch nicht sichtbar"
+    best_idx, best_score, best_mem = 0, -1, -1
+    for i, name, bus, mem in cands:
+        score = 0 if _looks_integrated_name(name) else 100
+        if req_lc and req_lc in name.lower():
+            score += 200
+        if score > best_score or (score == best_score and mem > best_mem):
+            best_idx, best_score, best_mem = i, score, mem
+    return best_idx, None
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--seconds", type=float, default=180)
     ap.add_argument("--fill", type=float, default=0.72, help="Anteil des freien VRAM, der mit Prüfmustern belegt wird")
     ap.add_argument("--out", default="")
+    ap.add_argument("--pci-bus", type=int, default=-1, help="PCI-Bus-ID der Ziel-GPU (Multi-GPU-Synchronisation)")
+    ap.add_argument("--gpu", default="", help="Fallback-Name der Ziel-GPU")
     a = ap.parse_args()
     res = {"ok": False, "reason": "", "cycles": 0, "vram_gb": 0.0, "checked_gb": 0.0, "seconds": 0.0}
 
@@ -37,8 +81,13 @@ def main():
         if not torch.cuda.is_available():
             res["reason"] = "kein GPU-Gerät in PyTorch"
             finish(3)
-        dev = torch.device("cuda:0")
-        free, total = torch.cuda.mem_get_info()
+        dev_idx, dev_err = _select_torch_device(torch, a.pci_bus, a.gpu)
+        if dev_err:
+            res["reason"] = dev_err
+            finish(3)
+        torch.cuda.set_device(dev_idx)
+        dev = torch.device(f"cuda:{dev_idx}")
+        free, total = torch.cuda.mem_get_info(dev_idx)
     except Exception as e:
         res["reason"] = f"PyTorch nicht nutzbar: {e}"
         finish(3)

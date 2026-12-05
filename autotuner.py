@@ -149,21 +149,104 @@ def is_admin():
 _GPU_NAME = {}
 
 
-def _gpu_name_cached():
-    if "n" not in _GPU_NAME:
-        _GPU_NAME["n"] = detect_radeon_gpu_name()
-    return _GPU_NAME["n"]
+def _is_integrated_radeon(name, vram_mb=0):
+    """True for integrated AMD APUs/iGPUs (e.g. AM5 Ryzen 'AMD Radeon(TM) Graphics'), False for discrete GPUs."""
+    lc = str(name or "").lower().strip()
+    if re.search(r"\brx\s*\d{3,4}\b", lc) or "pro " in lc or "instinct" in lc or re.search(r"\bw[67]\d{3}\b", lc) or " r9 " in lc or "fury" in lc:
+        return False
+    if any(k in lc for k in ("radeon(tm) graphics", "radeon graphics", "vega ", "780m", "890m", "680m", "610m")):
+        return True
+    return 0 < int(vram_mb or 0) <= 2048
 
 
-def detect_radeon_gpu_name():
-    try:
-        cmd = "Get-CimInstance Win32_VideoController | Where-Object { $_.Name -match 'Radeon' } | Select-Object -First 1 -ExpandProperty Name"
-        res = subprocess.run(["powershell", "-NoProfile", "-Command", cmd], capture_output=True, text=True, timeout=8, creationflags=CREATE_NO_WINDOW)
-        name = res.stdout.strip()
-        if name:
-            return name
-    except Exception:
-        pass
+def list_radeon_gpus():
+    """Return all detected AMD GPUs, sorted with discrete GPUs first (largest VRAM first) and iGPUs last.
+    Primary source: rdna4_adlx_bridge.exe --list-gpus (exact GPUTYPE_DISCRETE + unique_id + pci_bus).
+    Fallback: WMI Win32_VideoController (classified so AM5 iGPUs never shadow a discrete RX card)."""
+    gpus = []
+    if os.path.exists(BRIDGE_EXE):
+        try:
+            r = subprocess.run([BRIDGE_EXE, "--list-gpus"], capture_output=True, text=True, timeout=8, creationflags=CREATE_NO_WINDOW)
+            for line in reversed((r.stdout or "").splitlines()):
+                line = line.strip()
+                if line.startswith("{"):
+                    data = json.loads(line)
+                    for g in (data.get("gpus") or []):
+                        name = str(g.get("name") or "AMD Radeon GPU")
+                        vram_mb = int(g.get("vram_mb") or 0)
+                        gtype = str(g.get("type") or "undefined").lower()
+                        if gtype not in ("discrete", "integrated"):
+                            gtype = "integrated" if _is_integrated_radeon(name, vram_mb) else "discrete"
+                        uid = g.get("unique_id")
+                        bus = g.get("pci_bus")
+                        gpus.append({
+                            "index": int(g.get("index", len(gpus))),
+                            "unique_id": int(uid) if uid is not None else None,
+                            "pci_bus": int(bus) if bus is not None and int(bus) >= 0 else None,
+                            "name": name,
+                            "type": gtype,
+                            "vram_mb": vram_mb,
+                            "device_id": str(g.get("device_id") or ""),
+                            "pnp": str(g.get("pnp") or ""),
+                        })
+                    break
+        except Exception:
+            gpus = []
+    if not gpus:
+        try:
+            cmd = ("$g = @(Get-CimInstance Win32_VideoController | Where-Object { $_.Name -match 'Radeon' } | "
+                   "Select-Object Name, AdapterRAM, PNPDeviceID); $g | ConvertTo-Json -Compress")
+            res = subprocess.run(["powershell", "-NoProfile", "-Command", cmd], capture_output=True, text=True, timeout=8, creationflags=CREATE_NO_WINDOW)
+            raw = (res.stdout or "").strip()
+            if raw:
+                items = json.loads(raw)
+                if isinstance(items, dict):
+                    items = [items]
+                for i, it in enumerate(items or []):
+                    name = str(it.get("Name") or "").strip()
+                    if not name:
+                        continue
+                    vram_mb = int(it.get("AdapterRAM") or 0) // (1024 * 1024)
+                    gtype = "integrated" if _is_integrated_radeon(name, vram_mb) else "discrete"
+                    gpus.append({
+                        "index": i, "unique_id": None, "pci_bus": None,
+                        "name": name, "type": gtype, "vram_mb": vram_mb,
+                        "device_id": "", "pnp": str(it.get("PNPDeviceID") or ""),
+                    })
+        except Exception:
+            pass
+    gpus.sort(key=lambda g: (0 if g.get("type") == "discrete" else 1, -int(g.get("vram_mb") or 0), int(g.get("index", 0))))
+    return gpus
+
+
+def pick_default_gpu(gpus, preferred_uid=None):
+    """Pick the requested GPU (if still present), otherwise the first discrete AMD GPU (never an iGPU when a dGPU exists)."""
+    if not gpus:
+        return None
+    if preferred_uid is not None and str(preferred_uid).strip() != "":
+        s = str(preferred_uid).strip()
+        for g in gpus:
+            if g.get("unique_id") is not None and str(g["unique_id"]) == s:
+                return g
+            if s.startswith("bus:") and g.get("pci_bus") is not None and f"bus:{g['pci_bus']}" == s:
+                return g
+    for g in gpus:
+        if g.get("type") == "discrete":
+            return g
+    return gpus[0]
+
+
+def _gpu_name_cached(gpu_id=None):
+    key = str(gpu_id) if gpu_id is not None else "default"
+    if key not in _GPU_NAME:
+        _GPU_NAME[key] = detect_radeon_gpu_name(gpu_id=gpu_id)
+    return _GPU_NAME[key]
+
+
+def detect_radeon_gpu_name(gpu_id=None):
+    g = pick_default_gpu(list_radeon_gpus(), preferred_uid=gpu_id)
+    if g and g.get("name"):
+        return g["name"]
     return "AMD Radeon RDNA 4 GPU"
 
 
@@ -343,9 +426,15 @@ class RDNA4AutoTuner:
     def __init__(self, log_callback=None, telemetry_callback=None, safety_mode="balanced",
                  fast_timing=False, power_limit=0, log_fan=False, autostart=True, keep_fan=True,
                  vram_oc=True, power_mode=None, goal_mode="balanced", experimental_rdna23=False,
-                 use_clock_cap=False, smart_mode=True, boost_limit_stock=False, vram_only_min=0):
+                 use_clock_cap=False, smart_mode=True, boost_limit_stock=False, vram_only_min=0,
+                 gpu_id=None, pci_bus=None):
         # vram_oc: search a higher GDDR6 clock (default). Off = only the voltage is tuned, VRAM stays at factory clock.
         # power_mode: "off" (driver default), "manual" (power_limit %), "auto" (efficiency search, see auto_power_limit).
+        self.gpu_id = gpu_id
+        try:
+            self.pci_bus = int(pci_bus) if pci_bus is not None and int(pci_bus) >= 0 else None
+        except Exception:
+            self.pci_bus = None
         self.vram_oc = bool(vram_oc)
         self.use_clock_cap = bool(use_clock_cap)   # boost-clock cap (Stable/Standard), see smart_engine.PRESETS
         self.smart_mode = bool(smart_mode)         # use rdna4_stress + smart_engine when available
@@ -660,15 +749,18 @@ class RDNA4AutoTuner:
         return res
 
     def _call_bridge(self, args, quiet=False):
+        args = [str(a) for a in args]
         if self.is_legacy_rdna and len(args) >= 2 and args[0] == "--set-uv" and "--legacy-abs" not in args:
-            args = list(args) + ["--legacy-abs"]
+            args = args + ["--legacy-abs"]
+        if self.gpu_id is not None and args and args[0] not in ("--gpu", "--list-gpus"):
+            args = ["--gpu", str(self.gpu_id)] + args
         if not os.path.exists(BRIDGE_EXE):
             err = f"Bridge binary missing at: {BRIDGE_EXE}"
             if not quiet:
                 self.log(f"[DEBUG] {err}")
             return {"error": err}
         try:
-            res = subprocess.run([BRIDGE_EXE] + [str(a) for a in args], capture_output=True, text=True, timeout=10, creationflags=CREATE_NO_WINDOW)
+            res = subprocess.run([BRIDGE_EXE] + args, capture_output=True, text=True, timeout=10, creationflags=CREATE_NO_WINDOW)
             out = res.stdout.strip()
             err_out = res.stderr.strip()
             rc = res.returncode
@@ -679,6 +771,11 @@ class RDNA4AutoTuner:
                     parsed = json.loads(out)
                     if "error" in parsed and not quiet:
                         self.log(f"[DEBUG] Bridge reported error on {args}: {parsed['error']}")
+                    elif "error" not in parsed:
+                        if self.gpu_id is None and parsed.get("unique_id") is not None:
+                            self.gpu_id = parsed["unique_id"]
+                        if self.pci_bus is None and parsed.get("pci_bus") is not None and int(parsed["pci_bus"]) >= 0:
+                            self.pci_bus = int(parsed["pci_bus"])
                     return parsed
                 except Exception:
                     pass
@@ -1152,6 +1249,12 @@ class RDNA4AutoTuner:
                 pass
         return None
 
+    def _active_gpu_name(self):
+        n = self.state.get("gpu_name")
+        if n and n != "AMD Radeon RDNA 4 GPU":
+            return n
+        return _gpu_name_cached(self.gpu_id)
+
     def ai_engine(self):
         """Which AI test runs (v3.5.15): a ROCm PyTorch on the PC (most complete: + VAE convolution, VRAM patterns) or the
         built-in AI test pack (ai_pack.py: AMD's hipBLASLt downloaded once by the user, run natively by rdna4_aiprobe –
@@ -1159,7 +1262,7 @@ class RDNA4AutoTuner:
         if self.ai_python() and os.path.exists(AI_STRESS_SCRIPT):
             return "torch", self.ai_python()
         import ai_pack
-        if ai_pack.ready(WORK_DIR, _gpu_name_cached()):
+        if ai_pack.ready(WORK_DIR, self._active_gpu_name()):
             return "native", ai_pack.probe_exe(WORK_DIR)
         st = ai_pack.status(WORK_DIR)
         if st["installed"] and not st["probe"]:
@@ -1177,7 +1280,7 @@ class RDNA4AutoTuner:
             return "skip", what
         if kind == "torch":
             import ai_pack
-            if ai_pack.ready(WORK_DIR, _gpu_name_cached()):
+            if ai_pack.ready(WORK_DIR, self._active_gpu_name()):
                 n = max(20, int(seconds) // 3)
                 v1, d1 = self._run_ai_proc("native", ai_pack.probe_exe(WORK_DIR), n)
                 if v1 not in ("pass", "skip"):
@@ -1196,9 +1299,15 @@ class RDNA4AutoTuner:
         t0 = time.time()
         try:
             import ai_pack
-            cmd = ([what, "--pack", ai_pack.pack_dir(WORK_DIR), "--seconds", str(int(seconds)), "--out", AI_STRESS_RESULT]
+            gpu_args = []
+            if self.pci_bus is not None:
+                gpu_args += ["--pci-bus", str(self.pci_bus)]
+            gname = self._active_gpu_name()
+            if gname and gname != "AMD Radeon RDNA 4 GPU":
+                gpu_args += ["--gpu", gname]
+            cmd = ([what, "--pack", ai_pack.pack_dir(WORK_DIR), "--seconds", str(int(seconds)), "--out", AI_STRESS_RESULT] + gpu_args
                    if kind == "native" else
-                   [py, "-X", "utf8", AI_STRESS_SCRIPT, "--seconds", str(int(seconds)), "--out", AI_STRESS_RESULT])
+                   [py, "-X", "utf8", AI_STRESS_SCRIPT, "--seconds", str(int(seconds)), "--out", AI_STRESS_RESULT] + gpu_args)
             proc = subprocess.Popen(cmd,
                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                     creationflags=0x08000000 if os.name == "nt" else 0)
@@ -1653,8 +1762,14 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
     def driver_version(self):
         """AMD driver version (Win32_VideoController.DriverVersion) – stored with the values; the logon script compares."""
         try:
-            r = subprocess.run(["powershell", "-NoProfile", "-Command",
-                                "(Get-CimInstance Win32_VideoController | Where-Object { $_.Name -like '*Radeon*' } | Select-Object -First 1).DriverVersion"],
+            gname = str(self.state.get("gpu_name") or "").replace("'", "''")
+            ps = (
+                "$c = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | Where-Object { $_.Name -like '*Radeon*' }); "
+                f"$v = ($c | Where-Object {{ '{gname}' -and $_.Name -eq '{gname}' }} | Select-Object -First 1).DriverVersion; "
+                "if (-not $v) { $v = ($c | Where-Object { $_.Name -match 'RX\\s*\\d' } | Select-Object -First 1).DriverVersion }; "
+                "if (-not $v) { $v = ($c | Select-Object -First 1).DriverVersion }; $v"
+            )
+            r = subprocess.run(["powershell", "-NoProfile", "-Command", ps],
                                capture_output=True, text=True, timeout=15, creationflags=CREATE_NO_WINDOW)
             return r.stdout.strip() or None
         except Exception:
@@ -1671,6 +1786,7 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
             "base_vram_mhz": int(self.state.get("base_vram_mhz", 2500)), "power_pct": int(self.power_limit),
             "clock_cap": self.clock_cap, "fan": fa, "heal_mv": 10, "heal_vram_mhz": 15, "heals": 0,
             "legacy_abs": bool(self.is_legacy_rdna),
+            "gpu_id": self.gpu_id, "pci_bus": self.pci_bus, "gpu_name": self.state.get("gpu_name"),
             "driver": self.driver_version(),
             "last_apply": datetime.now().astimezone().isoformat(timespec="seconds"),
         }
@@ -1685,13 +1801,21 @@ $valsFile = Join-Path $dir 'sweetspot_values.json'
 $canary = Join-Path $dir 'boot_canary.lock'
 $log = Join-Path $dir 'watchdog.log'
 function Note($m) { Add-Content -Path $log -Value ("[" + (Get-Date -Format s) + "] " + $m) }
+$v = $null
+$gpuArgs = @()
+if (Test-Path $valsFile) {
+    try {
+        $v = Get-Content $valsFile -Raw | ConvertFrom-Json
+        if ($null -ne $v.gpu_id -and "$($v.gpu_id)" -ne "") { $gpuArgs = @('--gpu', "$($v.gpu_id)") }
+    } catch {}
+}
 if (Test-Path $canary) {
-    & $bridge --reset | Out-Null
+    & $bridge @gpuArgs --reset | Out-Null
     Remove-Item $canary -Force
     Note 'Previous logon crashed right after applying -> factory values this time.'
     exit 1
 }
-$v = Get-Content $valsFile -Raw | ConvertFrom-Json
+if ($null -eq $v) { $v = Get-Content $valsFile -Raw | ConvertFrom-Json }
 $healed = $false
 try {
     $since = [datetime]::Parse($v.last_apply)
@@ -1707,10 +1831,13 @@ try {
     }
 } catch { Note ("Event log check failed: " + $_) }
 New-Item -ItemType File -Path $canary -Force | Out-Null
-& $bridge --reset | Out-Null
+& $bridge @gpuArgs --reset | Out-Null
 # v3.5.7: a new AMD driver can change how far a card undervolts (Reddit reports with 26.11.2). New driver -> safer
 # values once (+15 mV, -25 MHz VRAM) and a message to re-tune.
-$drvNow = (Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | Where-Object { $_.Name -like '*Radeon*' } | Select-Object -First 1).DriverVersion
+$drvCtl = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | Where-Object { $_.Name -like '*Radeon*' })
+$drvNow = ($drvCtl | Where-Object { $v.gpu_name -and $_.Name -eq $v.gpu_name } | Select-Object -First 1).DriverVersion
+if (-not $drvNow) { $drvNow = ($drvCtl | Where-Object { $_.Name -match 'RX\s*\d' } | Select-Object -First 1).DriverVersion }
+if (-not $drvNow) { $drvNow = ($drvCtl | Select-Object -First 1).DriverVersion }
 $drvChanged = $false
 if ($v.driver -and $drvNow -and ($drvNow -ne $v.driver)) {
     $old = "$($v.uv_mv) mV / $($v.vram_mhz) MHz"
@@ -1720,11 +1847,11 @@ if ($v.driver -and $drvNow -and ($drvNow -ne $v.driver)) {
     $v.driver = $drvNow
     $drvChanged = $true
 }
-if ($v.power_pct -ne 0) { & $bridge --set-power $v.power_pct | Out-Null }
-if ($v.legacy_abs) { & $bridge --set-uv $v.uv_mv --legacy-abs | Out-Null } else { & $bridge --set-uv $v.uv_mv | Out-Null }
-if ($v.vram_oc) { & $bridge --set-vram $v.vram_mhz $v.fast_timing | Out-Null }
-if ($null -ne $v.clock_cap) { & $bridge --set-clock $v.clock_cap | Out-Null }
-if ($null -ne $v.fan) { & $bridge --set-fan $v.fan[0] $v.fan[1] | Out-Null }
+if ($v.power_pct -ne 0) { & $bridge @gpuArgs --set-power $v.power_pct | Out-Null }
+if ($v.legacy_abs) { & $bridge @gpuArgs --set-uv $v.uv_mv --legacy-abs | Out-Null } else { & $bridge @gpuArgs --set-uv $v.uv_mv | Out-Null }
+if ($v.vram_oc) { & $bridge @gpuArgs --set-vram $v.vram_mhz $v.fast_timing | Out-Null }
+if ($null -ne $v.clock_cap) { & $bridge @gpuArgs --set-clock $v.clock_cap | Out-Null }
+if ($null -ne $v.fan) { & $bridge @gpuArgs --set-fan $v.fan[0] $v.fan[1] | Out-Null }
 $v.last_apply = (Get-Date).ToString('o')
 $v | ConvertTo-Json | Set-Content -Path $valsFile -Encoding UTF8
 if ($drvChanged) {
@@ -1966,7 +2093,7 @@ Remove-Item $canary -Force -ErrorAction SilentlyContinue
         if "error" in tele:
             self.log(f"[ERROR] Could not read GPU telemetry: {tele['error']}")
             return None
-        gpu_name = tele.get("gpu_name") or detect_radeon_gpu_name()
+        gpu_name = tele.get("gpu_name") or detect_radeon_gpu_name(self.gpu_id)
         self.state["gpu_name"] = gpu_name
         lim = self.call_bridge(["--get-limits"], quiet=True)
         self.drv_limits = lim if "error" not in lim else {}
@@ -1987,11 +2114,12 @@ Remove-Item $canary -Force -ErrorAction SilentlyContinue
                 return None
             if vram == base:
                 vram = None
-        self.log(f"GPU: {gpu_name} | factory memory clock {base} MHz | hotspot now {tele.get('hotspot_c', '?')} °C")
+        bus_tag = f" (PCI bus {self.pci_bus})" if self.pci_bus is not None else ""
+        self.log(f"GPU: {gpu_name}{bus_tag} | factory memory clock {base} MHz | hotspot now {tele.get('hotspot_c', '?')} °C")
         self.call_bridge(["--reset"], quiet=True)
         time.sleep(0.8)
         eng = smart_engine.SmartEngine(self, WORK_DIR, self.safety_mode, vram_oc=vram is not None, use_clock_cap=False,
-                                       base_vram=base, gpu_name=gpu_name)
+                                       base_vram=base, gpu_name=gpu_name, pci_bus=self.pci_bus)
         try:
             res = eng.validate(uv, vram, power, cap, minutes, label)
         finally:
@@ -2051,7 +2179,7 @@ Remove-Item $canary -Force -ErrorAction SilentlyContinue
         self.state = self.load_state()
         self.state.pop("fast_timing_disabled", None)
         admin_status = is_admin()
-        gpu_wmi = detect_radeon_gpu_name()
+        gpu_wmi = detect_radeon_gpu_name(self.gpu_id)
         uv_guard = self.profile_cfg["uv_guard_mv"]
         vram_guard = self.profile_cfg["vram_guard_mhz"]
         min_slope_25 = self.profile_cfg["min_slope_per_25mhz"]
@@ -2138,7 +2266,8 @@ Remove-Item $canary -Force -ErrorAction SilentlyContinue
             self.state["best_stable_vram_mhz"] = detected_vram
 
             self.emit_telemetry(gpu_name=gpu_name, phase="baseline", vram_mhz=detected_vram, uv_mv=0)
-            self.log(f"Detected GPU: {gpu_name} | Base VRAM: {detected_vram} MHz | Hotspot: {tele.get('hotspot_c', '?')}°C")
+            bus_tag = f" (PCI bus {self.pci_bus})" if self.pci_bus is not None else ""
+            self.log(f"Detected GPU: {gpu_name}{bus_tag} | Base VRAM: {detected_vram} MHz | Hotspot: {tele.get('hotspot_c', '?')}°C")
             is_rdna23 = bool(re.search(r'RX\s*[67]\d{3}', str(gpu_name), re.I)) or int(self.drv_limits.get("volt_min") or 0) > 0
             if is_rdna23 and self.drv_limits.get("volt_min") is not None:
                 self.log(f"    -> driver voltage range {self.drv_limits.get('volt_min')}..{self.drv_limits.get('volt_max')} mV "
@@ -2192,7 +2321,7 @@ Remove-Item $canary -Force -ErrorAction SilentlyContinue
                     base_vram=self.state["base_vram_mhz"],
                     vram_max_offset=self.vram_search_offset(),
                     uv_floor=uv_floor, gpu_name=gpu_name, power_mode=self.power_mode, goal_cfg=self.goal_cfg,
-                    manual_power=self.power_limit)
+                    manual_power=self.power_limit, pci_bus=self.pci_bus)
                 eng.boost_limit_stock = bool(getattr(self, 'boost_limit_stock', False))
                 eng.vram_only_min = int(getattr(self, 'vram_only_min', 0) or 0)
                 res = eng.search()

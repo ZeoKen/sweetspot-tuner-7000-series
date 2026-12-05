@@ -78,6 +78,30 @@ def save_theme(theme):
         json.dump(data, f, indent=1)
 
 
+def saved_gpu():
+    try:
+        with open(SETTINGS, encoding="utf-8") as f:
+            v = json.load(f).get("gpu_id")
+        return v if v is not None and str(v).strip() != "" else None
+    except Exception:
+        return None
+
+
+def save_gpu(gpu_id):
+    data = {}
+    try:
+        with open(SETTINGS, encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        pass
+    if gpu_id is None:
+        data.pop("gpu_id", None)
+    else:
+        data["gpu_id"] = gpu_id
+    with open(SETTINGS, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=1)
+
+
 def load(code):
     global LANG, _T
     LANG = code if code in CODES else "en"

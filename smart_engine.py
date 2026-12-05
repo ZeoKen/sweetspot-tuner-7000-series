@@ -98,7 +98,7 @@ def tool_path(work_dir):
     return p if os.path.isfile(p) else None
 
 
-def manual_vram_test(work_dir, minutes, log, reset_since=None, stop=None, fill=85, strict_bw=False):
+def manual_vram_test(work_dir, minutes, log, reset_since=None, stop=None, fill=85, strict_bw=False, extra_args=None):
     """Manual VRAM test (Reddit request): only the VRAM pattern test at the CURRENT settings, for a chosen time, in
     1-minute blocks. Reports pattern errors, driver resets and the GPU-timed bandwidth per minute – a falling bandwidth
     means GDDR6 error correction (retries) or memory retraining, which also causes the big transients that end in
@@ -114,7 +114,8 @@ def manual_vram_test(work_dir, minutes, log, reset_since=None, stop=None, fill=8
         if stop is not None and stop.is_set():
             log("Stopped."); break
         try:
-            p = subprocess.run([tool, "--test", "vram", "--seconds", "60", "--fill", str(fill), "--quiet"], capture_output=True, text=True, timeout=200,
+            cmd = [tool, "--test", "vram", "--seconds", "60", "--fill", str(fill), "--quiet"] + [str(a) for a in (extra_args or [])]
+            p = subprocess.run(cmd, capture_output=True, text=True, timeout=200,
                                creationflags=0x08000000 if os.name == "nt" else 0)
             d = json.loads((p.stdout.strip().splitlines() or ["{}"])[-1])
         except Exception as e:
@@ -180,7 +181,7 @@ def game_reserve_mv(mode, gpu_name):
 class SmartEngine:
     def __init__(self, platform, work_dir, safety_mode, vram_oc=True, use_clock_cap=True,
                  base_vram=2500, vram_max_offset=300, uv_floor=-125, gpu_name="GPU",
-                 power_mode="off", goal_cfg=None, manual_power=0):
+                 power_mode="off", goal_cfg=None, manual_power=0, pci_bus=None):
         missing = [m for m in REQUIRED_PLATFORM_METHODS if not hasattr(platform, m)]
         if missing:
             raise RuntimeError("platform lacks " + ", ".join(missing))
@@ -195,6 +196,11 @@ class SmartEngine:
         self.vram_max = int(base_vram) + int(vram_max_offset)
         self.uv_floor = int(uv_floor)
         self.gpu_name = gpu_name
+        raw_bus = pci_bus if pci_bus is not None else getattr(platform, "pci_bus", None)
+        try:
+            self.pci_bus = int(raw_bus) if raw_bus is not None and int(raw_bus) >= 0 else None
+        except Exception:
+            self.pci_bus = None
         self.rt_ok = True
         self.mat_args = []           # [] = matrix cores if available, ["--mat-f16"] or ["--no-mat"] after a factory failure
         self.mat_mode = "?"
@@ -346,6 +352,10 @@ class SmartEngine:
         """Run rdna4_stress and watch the GPU meanwhile. Returns a dict with 'verdict':
         pass | fail (wrong results) | crash (device lost / hang / driver reset) | thermal | unusable."""
         args = [self.tool, "--test", test, "--seconds", f"{seconds:g}", "--quiet"]
+        if self.pci_bus is not None:
+            args += ["--pci-bus", str(self.pci_bus)]
+            if self.gpu_name and self.gpu_name not in ("GPU", "SIM"):
+                args += ["--gpu-name", str(self.gpu_name)]
         if not self.rt_ok:
             args.append("--no-rt")
         args += self.mat_args
@@ -456,7 +466,13 @@ class SmartEngine:
         try:
             with open(self.profile_file, encoding="utf-8") as f:
                 d = json.load(f)
-            return d if isinstance(d, dict) and d.get("gpu") == self.gpu_name else {}
+            if not isinstance(d, dict) or d.get("gpu") != self.gpu_name:
+                return {}
+            # Multi-GPU safety: if two identical cards exist, never mix card profiles from different PCI slots
+            if self.pci_bus is not None and d.get("pci_bus") is not None:
+                if int(d["pci_bus"]) != int(self.pci_bus):
+                    return {}
+            return d
         except Exception:
             return {}
 
@@ -464,6 +480,8 @@ class SmartEngine:
         """Atomic write + fsync so a hard reboot / black screen right after writing a probe marker never corrupts card_profile.json."""
         d = self.load_profile()
         d.update(kw, gpu=self.gpu_name, updated=time.strftime("%Y-%m-%d %H:%M"))
+        if self.pci_bus is not None:
+            d["pci_bus"] = int(self.pci_bus)
         tmp = self.profile_file + ".tmp"
         try:
             with open(tmp, "w", encoding="utf-8") as f:

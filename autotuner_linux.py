@@ -154,10 +154,13 @@ void main() {
 
 class RDNA4LinuxAutoTuner:
     def __init__(self, safety_mode="rock_solid", power_limit=0, log_fan=False, ai_python=None, persist=True, experimental_legacy=False, stop_event=None,
-                 power_mode=None, goal_mode="balanced", use_clock_cap=False, smart_mode=True, assume_yes=False, boost_limit_stock=False, vram_only_min=0):
+                 power_mode=None, goal_mode="balanced", use_clock_cap=False, smart_mode=True, assume_yes=False, boost_limit_stock=False, vram_only_min=0,
+                 gpu=None):
         self.boost_limit_stock = bool(boost_limit_stock)
         self.vram_only_min = int(vram_only_min or 0)
-        self.bridge = RDNA4LinuxSysfsBridge()
+        self.gpu_spec = gpu
+        self.bridge = RDNA4LinuxSysfsBridge(gpu=gpu)
+        self.pci_bus = self.bridge.pci_bus if getattr(self.bridge, "pci_bus", -1) >= 0 else None
         self.power_mode = power_mode or ("manual" if int(power_limit) else "off")
         self.goal_mode = goal_mode if goal_mode in GOAL_PROFILES else "balanced"
         self.goal_cfg = GOAL_PROFILES[self.goal_mode]
@@ -285,8 +288,14 @@ class RDNA4LinuxAutoTuner:
             if os.path.exists(AI_STRESS_RESULT):
                 os.remove(AI_STRESS_RESULT)
             import ai_pack
-            cmd = ([native, "--pack", ai_pack.pack_dir(WORK_DIR), "--seconds", str(int(seconds)), "--out", AI_STRESS_RESULT]
-                   if native else [py, AI_STRESS_SCRIPT, "--seconds", str(int(seconds)), "--out", AI_STRESS_RESULT])
+            gpu_args = []
+            if self.pci_bus is not None:
+                gpu_args += ["--pci-bus", str(self.pci_bus)]
+            gname = self.state.get("gpu_name")
+            if gname and gname != "AMD Radeon RDNA 4 GPU":
+                gpu_args += ["--gpu", str(gname)]
+            cmd = ([native, "--pack", ai_pack.pack_dir(WORK_DIR), "--seconds", str(int(seconds)), "--out", AI_STRESS_RESULT] + gpu_args
+                   if native else [py, AI_STRESS_SCRIPT, "--seconds", str(int(seconds)), "--out", AI_STRESS_RESULT] + gpu_args)
             proc = subprocess.Popen(cmd,
                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         except Exception as e:
@@ -938,7 +947,8 @@ class RDNA4LinuxAutoTuner:
             self.log("Persistence disabled (--no-persist): values are active until the next reboot.")
             return
         vals = {"uv_mv": int(uv_mv), "vram_mhz": int(vram_mhz), "base_vram_mhz": int(self.state.get("base_vram_mhz", 2500)),
-                "power_pct": int(self.power_limit), "clock_cap": self.clock_cap, "heal_mv": 10, "heal_vram_mhz": 15, "heals": 0}
+                "power_pct": int(self.power_limit), "clock_cap": self.clock_cap, "heal_mv": 10, "heal_vram_mhz": 15, "heals": 0,
+                "gpu": self.bridge.pci_slot or self.bridge.card_name or self.gpu_spec, "pci_bus": self.pci_bus, "gpu_name": gpu_name}
         vals_path = os.path.join(WORK_DIR, "sweetspot_values_linux.json")
         with open(vals_path, "w", encoding="utf-8") as f:
             json.dump(vals, f, indent=2)
@@ -953,10 +963,10 @@ D = {WORK_DIR!r}
 vals_path, canary, log = os.path.join(D, "sweetspot_values_linux.json"), os.path.join(D, "boot_canary_linux.lock"), os.path.join(D, "watchdog_linux.log")
 def note(m):
     open(log, "a").write(time.strftime("[%Y-%m-%dT%H:%M:%S] ") + m + "\\n")
-b = RDNA4LinuxSysfsBridge()
+v = json.load(open(vals_path)) if os.path.exists(vals_path) else {{}}
+b = RDNA4LinuxSysfsBridge(gpu=v.get("gpu"))
 if os.path.exists(canary):
     b.reset(); os.remove(canary); note("Previous boot crashed right after applying -> factory values this time."); sys.exit(1)
-v = json.load(open(vals_path))
 try:
     k = subprocess.run(["journalctl", "-k", "-b", "-1", "--no-pager", "-q"], capture_output=True, text=True, timeout=20).stdout.lower()
     if any(x in k for x in ("gpu reset", "ring gfx", "job timed out", "gpu recovery")) and (v["uv_mv"] < 0 or v["vram_mhz"] > v["base_vram_mhz"]):
@@ -1051,7 +1061,7 @@ WantedBy=multi-user.target
         if vram is not None and int(vram) == base:
             vram = None
         eng = smart_engine.SmartEngine(self, WORK_DIR, self.safety_mode, vram_oc=vram is not None, use_clock_cap=False,
-                                       base_vram=base, gpu_name=gpu_name)
+                                       base_vram=base, gpu_name=gpu_name, pci_bus=self.pci_bus)
         try:
             res = eng.validate(int(uv or 0), vram, int(power or 0), None, minutes, label)
         finally:
@@ -1121,7 +1131,8 @@ WantedBy=multi-user.target
         base_vram = int(lim.get("mclk_cur") or 0) or tele.get("vram_mhz", 2500)
         if base_vram < 300:
             base_vram = 2500
-        self.log(f"Detected GPU: {gpu_name} | stock memory clock {base_vram} MHz (driver range {lim.get('vram_min')}..{lim.get('vram_max')}) | "
+        bus_tag = f" ({self.bridge.card_name}, PCI bus {self.pci_bus})" if self.pci_bus is not None else ""
+        self.log(f"Detected GPU: {gpu_name}{bus_tag} | stock memory clock {base_vram} MHz (driver range {lim.get('vram_min')}..{lim.get('vram_max')}) | "
                  f"voltage offset range {lim.get('vo_min')}..{lim.get('vo_max')} mV")
 
         self.state["base_vram_mhz"] = base_vram
@@ -1147,7 +1158,8 @@ WantedBy=multi-user.target
             eng = smart_engine.SmartEngine(
                 self, WORK_DIR, self.safety_mode, vram_oc=True, use_clock_cap=self.use_clock_cap, base_vram=base_vram,
                 vram_max_offset=self.vram_search_offset(base_vram), uv_floor=uv_floor,
-                gpu_name=gpu_name, power_mode=self.power_mode, goal_cfg=self.goal_cfg, manual_power=self.power_limit)
+                gpu_name=gpu_name, power_mode=self.power_mode, goal_cfg=self.goal_cfg, manual_power=self.power_limit,
+                pci_bus=self.pci_bus)
             eng.boost_limit_stock = bool(getattr(self, 'boost_limit_stock', False))
             eng.vram_only_min = int(getattr(self, 'vram_only_min', 0) or 0)
             resd = eng.search()
@@ -1414,16 +1426,28 @@ if __name__ == "__main__":
     parser.add_argument("--vram", type=int, default=None, help="Memory clock in MHz for --check custom (empty = factory)")
     parser.add_argument("--pl", type=int, default=0, help="Power limit in percent for --check custom")
     parser.add_argument("--minutes", type=int, default=10, help="Duration of --check in minutes (default 10)")
+    parser.add_argument("--list-gpus", action="store_true", help="List detected AMD GPUs (card, PCI bus, type, OverDrive) and exit")
+    parser.add_argument("--gpu", default=None, help="Select GPU by DRM card (e.g. card1), PCI slot (0000:03:00.0) or bus (bus:3)")
     parser.add_argument("--ai-pack-install", metavar="GPU_NAME", nargs="?", const="auto", default=None,
                         help="Download the AI test pack (AMD hipBLASLt, ~90 MB, experimental on Linux) and exit")
     parser.add_argument("--ai-pack-remove", action="store_true", help="Delete the AI test pack and exit")
     parser.add_argument("--reset", action="store_true",
                         help="Back to factory: reset voltage, memory clock, power limit and clock cap, remove the boot service, exit")
     args = parser.parse_args()
+    if args.list_gpus:
+        from linux_sysfs_bridge import list_amd_gpus
+        gpus = list_amd_gpus()
+        if not gpus:
+            print("No AMD GPUs detected.")
+            sys.exit(1)
+        for g in gpus:
+            od = "OverDrive OK" if g["overdrive"] else "no OverDrive"
+            print(f"  {g['card']}  |  bus {g['pci_bus']} ({g['pci_slot']})  |  {g['type']:10s}  |  {g['vram_mb']} MB  |  {od}  |  {g['name']}")
+        sys.exit(0)
     if args.reset:      # v3.5.17: the Linux counterpart of the app's "Back to factory" button
         ok = True
         try:
-            r = RDNA4LinuxSysfsBridge().reset()
+            r = RDNA4LinuxSysfsBridge(gpu=args.gpu).reset()
             if isinstance(r, dict) and r.get("error"):
                 raise RuntimeError(r["error"])
             print("GPU reset to factory values.")
@@ -1448,10 +1472,8 @@ if __name__ == "__main__":
             sys.exit(0)
         name = args.ai_pack_install
         if name == "auto":
-            try:
-                name = open("/sys/class/drm/card1/device/product_name").read().strip()
-            except Exception:
-                name = ""
+            b = RDNA4LinuxSysfsBridge(gpu=args.gpu)
+            name = b.gpu_name() if b.device else ""
             name = name or os.environ.get("RDNA4_GPU_NAME", "AMD Radeon RX 9070 XT")
         ok, msg = ai_pack.install(WORK_DIR, name, progress=lambda f, s: print(f"\r{int(f * 100):3d} %  {s}" + " " * 8, end="", flush=True))
         print("\n" + ("AI test pack ready: " if ok else "AI test pack failed: ") + msg)
@@ -1459,19 +1481,21 @@ if __name__ == "__main__":
     if args.check:
         preset = {"stable": "rock_solid", "standard": "balanced"}.get(args.preset, args.preset)
         t = RDNA4LinuxAutoTuner(safety_mode=preset, persist=False, experimental_legacy=args.experimental_legacy,
-                                ai_python=args.ai_python, assume_yes=args.yes)
+                                ai_python=args.ai_python, assume_yes=args.yes, gpu=args.gpu)
         r = t.run_check(args.check, args.uv, args.vram, args.pl, args.minutes)
         sys.exit(0 if r else (2 if r is False else 1))
     if args.vram_test:
-        t = RDNA4LinuxAutoTuner(persist=False)
-        sys.exit(0 if smart_engine.manual_vram_test(WORK_DIR, args.vram_test, t.log, t.smart_driver_reset_since) else 2)
+        t = RDNA4LinuxAutoTuner(persist=False, gpu=args.gpu)
+        extra = ["--pci-bus", str(t.pci_bus)] if t.pci_bus is not None else []
+        sys.exit(0 if smart_engine.manual_vram_test(WORK_DIR, args.vram_test, t.log, t.smart_driver_reset_since, extra_args=extra) else 2)
     preset = {"stable": "rock_solid", "standard": "balanced"}.get(args.preset, args.preset)
     goal = {"performance": "gamer"}.get(args.goal, args.goal)
     power_mode = args.power or ("manual" if args.power_limit else "auto")
     t = RDNA4LinuxAutoTuner(safety_mode=preset, power_limit=args.power_limit, log_fan=args.log_fan,
                             ai_python=args.ai_python, persist=not args.no_persist, experimental_legacy=args.experimental_legacy,
                             power_mode=power_mode, goal_mode=goal, use_clock_cap=args.clock_cap and not args.no_clock_cap,
-                            smart_mode=not args.classic, assume_yes=args.yes, boost_limit_stock=args.no_boost_above_stock, vram_only_min=args.vram_only)
+                            smart_mode=not args.classic, assume_yes=args.yes, boost_limit_stock=args.no_boost_above_stock,
+                            vram_only_min=args.vram_only, gpu=args.gpu)
     try:
         t.run()
     except KeyboardInterrupt:

@@ -58,6 +58,8 @@ static hipError_t (*hipInit_)(unsigned);
 static hipError_t (*hipGetDeviceCount_)(int*);
 static hipError_t (*hipSetDevice_)(int);
 static hipError_t (*hipDeviceGetName_)(char*, int, int);
+static hipError_t (*hipDeviceGetPCIBusId_)(char*, int, int);
+static hipError_t (*hipDeviceTotalMem_)(size_t*, int);
 static hipError_t (*hipMalloc_)(void**, size_t);
 static hipError_t (*hipFree_)(void*);
 static hipError_t (*hipMemcpy_)(void*, const void*, size_t, int);
@@ -76,7 +78,32 @@ static hipblasStatus_t (*ltMatmul)(void*, void*, const void*, const void*, void*
 static std::string g_out;
 static auto g_t0 = std::chrono::steady_clock::now();
 static std::string g_device;
+static int g_pci_bus = -1;
 static std::string g_modes = "FP16";
+
+static std::string to_lower_ascii(std::string s) {
+    for (char& c : s) if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+    return s;
+}
+static int parse_pci_bus(const char* bdf) {
+    if (!bdf || !bdf[0]) return -1;
+    // Format "0000:03:00.0" or "03:00.0"
+    const char* c1 = strchr(bdf, ':');
+    if (!c1) return -1;
+    const char* c2 = strchr(c1 + 1, ':');
+    const char* bus_str = c2 ? (c1 + 1) : bdf;
+    char* endp = nullptr;
+    long v = strtol(bus_str, &endp, 16);
+    return (endp && endp != bus_str && v >= 0 && v <= 255) ? (int)v : -1;
+}
+static bool looks_integrated(const std::string& name) {
+    std::string lc = to_lower_ascii(name);
+    if (lc.find(" rx ") != std::string::npos || lc.find("pro ") != std::string::npos ||
+        lc.find("instinct") != std::string::npos || lc.find("w7") != std::string::npos || lc.find("w6") != std::string::npos)
+        return false;
+    return lc.find("radeon(tm) graphics") != std::string::npos || lc == "amd radeon graphics" ||
+           lc.find("vega") != std::string::npos || lc.find("780m") != std::string::npos || lc.find("890m") != std::string::npos;
+}
 
 static std::string esc(const std::string& s) {
     std::string o;
@@ -86,9 +113,9 @@ static std::string esc(const std::string& s) {
 static double elapsed() { return std::chrono::duration<double>(std::chrono::steady_clock::now() - g_t0).count(); }
 [[noreturn]] static void finish(int code, bool ok, const std::string& reason, long long cycles) {
     char buf[1024];
-    snprintf(buf, sizeof buf, "{\"ok\": %s, \"reason\": \"%s\", \"cycles\": %lld, \"seconds\": %.1f, \"device\": \"%s\", "
+    snprintf(buf, sizeof buf, "{\"ok\": %s, \"reason\": \"%s\", \"cycles\": %lld, \"seconds\": %.1f, \"device\": \"%s\", \"pci_bus\": %d, "
              "\"engine\": \"hipBLASLt (native)\", \"modes\": \"%s\", \"vram_gb\": 0, \"checked_gb\": 0}",
-             ok ? "true" : "false", esc(reason).c_str(), cycles, elapsed(), esc(g_device).c_str(), g_modes.c_str());
+             ok ? "true" : "false", esc(reason).c_str(), cycles, elapsed(), esc(g_device).c_str(), g_pci_bus, g_modes.c_str());
     printf("%s\n", buf);
     fflush(stdout);
     if (!g_out.empty()) { FILE* f = fopen(g_out.c_str(), "wb"); if (f) { fputs(buf, f); fclose(f); } }
@@ -112,7 +139,7 @@ static uint16_t f2h(float f) {   // float -> IEEE half, round to nearest even (i
 }
 
 int main(int argc, char** argv) {
-    std::string pack, only; double seconds = 60; bool info = false;
+    std::string pack, only, req_gpu; double seconds = 60; bool info = false; int req_pci_bus = -1;
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
         if (a == "--pack" && i + 1 < argc) pack = argv[++i];
@@ -120,6 +147,8 @@ int main(int argc, char** argv) {
         else if (a == "--out" && i + 1 < argc) g_out = argv[++i];
         else if (a == "--info") info = true;
         else if (a == "--only" && i + 1 < argc) only = argv[++i];   // e.g. --only FP16 (diagnosis: the v3.5.15 pattern)
+        else if (a == "--pci-bus" && i + 1 < argc) req_pci_bus = atoi(argv[++i]);
+        else if (a == "--gpu" && i + 1 < argc) req_gpu = argv[++i];
     }
     if (pack.empty()) finish(3, false, "--pack missing", 0);
 #ifdef _WIN32
@@ -154,6 +183,8 @@ int main(int argc, char** argv) {
                load(hip, hipDeviceGetName_, "hipDeviceGetName") && load(hip, hipMalloc_, "hipMalloc") && load(hip, hipFree_, "hipFree") &&
                load(hip, hipMemcpy_, "hipMemcpy") && load(hip, hipDeviceSynchronize_, "hipDeviceSynchronize") &&
                load(hip, hipGetErrorString_, "hipGetErrorString");
+    load(hip, hipDeviceGetPCIBusId_, "hipDeviceGetPCIBusId");
+    load(hip, hipDeviceTotalMem_, "hipDeviceTotalMem");
     bool okl = load(lt, ltCreate, "hipblasLtCreate") && load(lt, ltLayoutCreate, "hipblasLtMatrixLayoutCreate") &&
                load(lt, ltDescCreate, "hipblasLtMatmulDescCreate") && load(lt, ltDescSetAttr, "hipblasLtMatmulDescSetAttribute") &&
                load(lt, ltPrefCreate, "hipblasLtMatmulPreferenceCreate") && load(lt, ltPrefSetAttr, "hipblasLtMatmulPreferenceSetAttribute") &&
@@ -162,10 +193,35 @@ int main(int argc, char** argv) {
 
     int n = 0;
     if (hipInit_(0) != 0 || hipGetDeviceCount_(&n) != 0 || n < 1) finish(3, false, "no AMD GPU visible to HIP", 0);
-    hipSetDevice_(0);
+    int best_dev = -1, best_score = -1, best_bus = -1;
+    size_t best_mem = 0;
+    std::string req_gpu_lc = to_lower_ascii(req_gpu);
+    for (int d = 0; d < n; d++) {
+        char dname[256] = {0};
+        hipDeviceGetName_(dname, sizeof dname, d);
+        int bus = -1;
+        if (hipDeviceGetPCIBusId_) {
+            char bdf[64] = {0};
+            if (hipDeviceGetPCIBusId_(bdf, sizeof bdf, d) == 0) bus = parse_pci_bus(bdf);
+        }
+        size_t mem = 0;
+        if (hipDeviceTotalMem_) hipDeviceTotalMem_(&mem, d);
+        if (req_pci_bus >= 0) {
+            if (bus == req_pci_bus) { best_dev = d; best_bus = bus; break; }
+            continue;
+        }
+        int score = looks_integrated(dname) ? 0 : 100;
+        if (!req_gpu_lc.empty() && to_lower_ascii(dname).find(req_gpu_lc) != std::string::npos) score += 200;
+        if (score > best_score || (score == best_score && mem > best_mem)) {
+            best_dev = d; best_score = score; best_bus = bus; best_mem = mem;
+        }
+    }
+    if (best_dev < 0) finish(3, false, "requested GPU (PCI bus " + std::to_string(req_pci_bus) + ") not visible to HIP", 0);
+    hipSetDevice_(best_dev);
     char name[256] = {0};
-    hipDeviceGetName_(name, sizeof name, 0);
+    hipDeviceGetName_(name, sizeof name, best_dev);
     g_device = name;
+    g_pci_bus = best_bus;
 
     // One "case" per data type. Same shape as ai_stress.py's probe: 768x768, D = S x S (alpha 1, beta 0).
     const int N = 768;

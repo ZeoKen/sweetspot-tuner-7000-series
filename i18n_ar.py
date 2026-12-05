@@ -302,3 +302,14 @@ T.update({
     'Experimental (built primarily for RX 9070 XT).': 'تجريبي (مصمم أساساً لبطاقة RX 9070 XT).',
     'Experimental: allows tuning of older RX 6000 / RX 7000 cards (RDNA 2 / 3). Built & verified primarily for RX 9070 XT (and RDNA 4).': 'تجريبي: يسمح بضبط بطاقات RX 6000 / RX 7000 (RDNA 2 / 3). مصمم ومختبر أساساً لبطاقة RX 9070 XT.',
 })
+
+# v3.5.25 (iGPU auto-skip + multi-GPU selector)
+T.update({
+    'Switch between detected AMD graphics cards. Integrated GPUs are skipped automatically when a discrete card is present.': 'التبديل بين بطاقات رسوميات AMD المكتشفة. يتم تجاهل المعالجات الرسومية المدمجة تلقائياً عند وجود بطاقة منفصلة.',
+    'Switch GPU ▾': 'تبديل GPU ▾',
+    'Graphics card': 'بطاقة الرسوميات',
+    'Choose which AMD graphics card to tune, check or reset.': 'اختر بطاقة رسوميات AMD التي تريد ضبطها أو فحصها أو إعادة تعيينها.',
+    'Choose GPU …': 'اختيار GPU …',
+    'Ignored integrated GPU: {names}': 'معالج رسومي مدمج تم تجاهله: {names}',
+    'Detected: {name} (integrated GPU ignored automatically)': 'تم الاكتشاف: {name} (تم تجاهل المعالج المدمج تلقائياً)',
+})

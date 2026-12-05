@@ -18,17 +18,28 @@ ADLXHelper g_ADLXHelp;
 
 void PrintUsage() {
     std::cout << "Usage:\n"
-              << "  rdna4_adlx_bridge.exe --status\n"
-              << "  rdna4_adlx_bridge.exe --set-uv <offset_mv>\n"
-              << "  rdna4_adlx_bridge.exe --set-vram <freq_mhz> <fast_timing_0_or_1>\n"
-              << "  rdna4_adlx_bridge.exe --set-power <limit_percent>\n"
-              << "  rdna4_adlx_bridge.exe --get-fan\n"
-              << "  rdna4_adlx_bridge.exe --set-fan <zero_rpm_0_or_1> <temp:speed,temp:speed,...>\n"
-              << "  rdna4_adlx_bridge.exe --get-limits\n"
-              << "  rdna4_adlx_bridge.exe --monitor <seconds> [interval_ms]\n"
-              << "  rdna4_adlx_bridge.exe --get-clock\n"
-              << "  rdna4_adlx_bridge.exe --set-clock <max_frequency_value>\n"
-              << "  rdna4_adlx_bridge.exe --reset\n";
+              << "  rdna4_adlx_bridge.exe --list-gpus\n"
+              << "  rdna4_adlx_bridge.exe [--gpu <unique_id|bus:N|idx:N>] --status\n"
+              << "  rdna4_adlx_bridge.exe [--gpu <id>] --set-uv <offset_mv>\n"
+              << "  rdna4_adlx_bridge.exe [--gpu <id>] --set-vram <freq_mhz> <fast_timing_0_or_1>\n"
+              << "  rdna4_adlx_bridge.exe [--gpu <id>] --set-power <limit_percent>\n"
+              << "  rdna4_adlx_bridge.exe [--gpu <id>] --get-fan\n"
+              << "  rdna4_adlx_bridge.exe [--gpu <id>] --set-fan <zero_rpm_0_or_1> <temp:speed,temp:speed,...>\n"
+              << "  rdna4_adlx_bridge.exe [--gpu <id>] --get-limits\n"
+              << "  rdna4_adlx_bridge.exe [--gpu <id>] --monitor <seconds> [interval_ms]\n"
+              << "  rdna4_adlx_bridge.exe [--gpu <id>] --get-clock\n"
+              << "  rdna4_adlx_bridge.exe [--gpu <id>] --set-clock <max_frequency_value>\n"
+              << "  rdna4_adlx_bridge.exe [--gpu <id>] --reset\n";
+}
+
+static const char* GpuTypeName(ADLX_GPU_TYPE t) {
+    if (t == GPUTYPE_DISCRETE) return "discrete";
+    if (t == GPUTYPE_INTEGRATED) return "integrated";
+    return "undefined";
+}
+
+static int PciBusFromUniqueId(adlx_int uid) {
+    return (uid > 0) ? ((uid >> 8) & 0xFF) : -1;
 }
 
 std::string EscapeJson(const char* s) {
@@ -47,6 +58,20 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
+    std::string gpuSpec;
+    int argBase = 1;
+    if (argc >= 3 && std::string(argv[1]) == "--gpu") {
+        gpuSpec = argv[2];
+        argBase = 3;
+    }
+    if (argBase >= argc) {
+        PrintUsage();
+        return 1;
+    }
+    int cmdArgc = argc - argBase;
+    char** cmdArgv = argv + argBase;
+    std::string cmd = cmdArgv[0];
+
     ADLX_RESULT res = g_ADLXHelp.Initialize();
     if (ADLX_FAILED(res)) {
         std::cout << "{\"error\": \"ADLX initialization failed\", \"code\": " << res << "}" << std::endl;
@@ -62,26 +87,103 @@ int main(int argc, char* argv[]) {
         if (ADLX_FAILED(res) || gpus == nullptr || gpus->Empty()) {
             std::cout << "{\"error\": \"No AMD GPUs detected by ADLX\"}" << std::endl;
             exitCode = 1;
-        } else {
-            IADLXGPUPtr gpu;
+        } else if (cmd == "--list-gpus") {
+            std::cout << "{\"status\": \"ok\", \"gpus\": [";
+            bool first = true;
             for (adlx_uint i = 0; i < gpus->Size(); ++i) {
                 IADLXGPUPtr candidate;
                 if (ADLX_SUCCEEDED(gpus->At(i, &candidate)) && candidate != nullptr) {
+                    const char* rawName = nullptr;
+                    const char* rawDevId = nullptr;
+                    const char* rawPnp = nullptr;
                     ADLX_GPU_TYPE gpuType = GPUTYPE_UNDEFINED;
+                    adlx_int uid = -1;
+                    adlx_uint vramMb = 0;
+                    candidate->Name(&rawName);
                     candidate->Type(&gpuType);
-                    if (gpuType == GPUTYPE_DISCRETE) {
-                        gpu = candidate;
-                        break;
+                    candidate->UniqueId(&uid);
+                    candidate->TotalVRAM(&vramMb);
+                    candidate->DeviceId(&rawDevId);
+                    candidate->PNPString(&rawPnp);
+                    if (!first) std::cout << ", ";
+                    first = false;
+                    std::cout << "{\"index\": " << i
+                              << ", \"unique_id\": " << uid
+                              << ", \"pci_bus\": " << PciBusFromUniqueId(uid)
+                              << ", \"name\": \"" << EscapeJson(rawName) << "\""
+                              << ", \"type\": \"" << GpuTypeName(gpuType) << "\""
+                              << ", \"vram_mb\": " << vramMb
+                              << ", \"device_id\": \"" << EscapeJson(rawDevId ? rawDevId : "") << "\""
+                              << ", \"pnp\": \"" << EscapeJson(rawPnp ? rawPnp : "") << "\"}";
+                }
+            }
+            std::cout << "]}" << std::endl;
+        } else {
+            IADLXGPUPtr gpu;
+            if (!gpuSpec.empty()) {
+                bool wantBus = gpuSpec.rfind("bus:", 0) == 0;
+                bool wantUid = gpuSpec.rfind("uid:", 0) == 0;
+                bool wantIdx = gpuSpec.rfind("idx:", 0) == 0;
+                int targetVal = -1;
+                try {
+                    targetVal = std::stoi(wantBus || wantUid || wantIdx ? gpuSpec.substr(4) : gpuSpec);
+                } catch (...) {
+                    targetVal = -999999;
+                }
+                if (wantIdx) {
+                    if (targetVal >= 0 && (adlx_uint)targetVal < gpus->Size()) {
+                        gpus->At((adlx_uint)targetVal, &gpu);
                     }
-                    if (gpu == nullptr) {
-                        gpu = candidate;
+                } else {
+                    for (adlx_uint i = 0; i < gpus->Size(); ++i) {
+                        IADLXGPUPtr candidate;
+                        if (ADLX_SUCCEEDED(gpus->At(i, &candidate)) && candidate != nullptr) {
+                            adlx_int uid = -1;
+                            candidate->UniqueId(&uid);
+                            if (wantBus) {
+                                if (PciBusFromUniqueId(uid) == targetVal) { gpu = candidate; break; }
+                            } else if (uid == targetVal) {
+                                gpu = candidate;
+                                break;
+                            }
+                        }
+                    }
+                    if (gpu == nullptr && !wantBus && !wantUid && targetVal >= 0 && (adlx_uint)targetVal < gpus->Size()) {
+                        gpus->At((adlx_uint)targetVal, &gpu);
+                    }
+                }
+                if (gpu == nullptr) {
+                    std::cout << "{\"error\": \"Requested GPU not found (" << EscapeJson(gpuSpec.c_str()) << ")\"}" << std::endl;
+                    exitCode = 1;
+                }
+            } else {
+                adlx_uint bestVram = 0;
+                for (adlx_uint i = 0; i < gpus->Size(); ++i) {
+                    IADLXGPUPtr candidate;
+                    if (ADLX_SUCCEEDED(gpus->At(i, &candidate)) && candidate != nullptr) {
+                        ADLX_GPU_TYPE gpuType = GPUTYPE_UNDEFINED;
+                        adlx_uint vramMb = 0;
+                        candidate->Type(&gpuType);
+                        candidate->TotalVRAM(&vramMb);
+                        if (gpuType == GPUTYPE_DISCRETE) {
+                            if (gpu == nullptr || vramMb > bestVram) {
+                                gpu = candidate;
+                                bestVram = vramMb;
+                            }
+                        } else if (gpu == nullptr) {
+                            gpu = candidate;
+                        }
                     }
                 }
             }
 
+            if (gpu != nullptr) {
             const char* rawName = nullptr;
             gpu->Name(&rawName);
             std::string gpuName = EscapeJson(rawName);
+            adlx_int gpuUid = -1;
+            gpu->UniqueId(&gpuUid);
+            int gpuBus = PciBusFromUniqueId(gpuUid);
 
             IADLXGPUTuningServicesPtr tuningService;
             res = sys->GetGPUTuningServices(&tuningService);
@@ -89,12 +191,10 @@ int main(int argc, char* argv[]) {
                 std::cout << "{\"error\": \"Failed to get ADLX GPU Tuning Services\", \"code\": " << res << "}" << std::endl;
                 exitCode = 1;
             } else {
-                std::string cmd = argv[1];
-
-                if (cmd == "--monitor" && argc >= 3) {
+                if (cmd == "--monitor" && cmdArgc >= 2) {
                     // --monitor <seconds> [interval_ms]: one JSON line per sample (clock, voltage, power, temps) –
                     // used to compare how the GPU runs under HIP/ROCm vs. Vulkan (diag_ki_takt.py)
-                    double secs = atof(argv[2]); int iv = argc >= 4 ? atoi(argv[3]) : 100;
+                    double secs = atof(cmdArgv[1]); int iv = cmdArgc >= 3 ? atoi(cmdArgv[2]) : 100;
                     if (iv < 20) iv = 20;
                     IADLXPerformanceMonitoringServicesPtr ps;
                     if (ADLX_SUCCEEDED(sys->GetPerformanceMonitoringServices(&ps)) && ps != nullptr) {
@@ -142,6 +242,8 @@ int main(int argc, char* argv[]) {
                             double finalHotspot = (hotspot > 5.0) ? hotspot : edgeTemp;
 
                             std::cout << "{\"status\": \"ok\", \"gpu_name\": \"" << gpuName << "\""
+                                      << ", \"unique_id\": " << gpuUid
+                                      << ", \"pci_bus\": " << gpuBus
                                       << ", \"temp_c\": " << edgeTemp
                                       << ", \"hotspot_c\": " << finalHotspot
                                       << ", \"power_w\": " << finalPower
@@ -158,9 +260,9 @@ int main(int argc, char* argv[]) {
                         exitCode = 1;
                     }
                 }
-                else if (cmd == "--set-uv" && (argc == 3 || (argc == 4 && std::string(argv[3]) == "--legacy-abs"))) {
-                    int uvOffset = std::stoi(argv[2]);
-                    bool legacyAbs = (argc == 4 && std::string(argv[3]) == "--legacy-abs");
+                else if (cmd == "--set-uv" && (cmdArgc == 2 || (cmdArgc == 3 && std::string(cmdArgv[2]) == "--legacy-abs"))) {
+                    int uvOffset = std::stoi(cmdArgv[1]);
+                    bool legacyAbs = (cmdArgc == 3 && std::string(cmdArgv[2]) == "--legacy-abs");
                     IADLXInterfacePtr manualGfxIfc;
                     if (ADLX_SUCCEEDED(tuningService->GetManualGFXTuning(gpu, &manualGfxIfc)) && manualGfxIfc != nullptr) {
                         IADLXManualGraphicsTuning2Ptr manualGfx(manualGfxIfc);
@@ -208,9 +310,9 @@ int main(int argc, char* argv[]) {
                         exitCode = 1;
                     }
                 }
-                else if (cmd == "--set-vram" && argc == 4) {
-                    int vramFreq = std::stoi(argv[2]);
-                    bool fastTiming = (std::stoi(argv[3]) == 1);
+                else if (cmd == "--set-vram" && cmdArgc == 3) {
+                    int vramFreq = std::stoi(cmdArgv[1]);
+                    bool fastTiming = (std::stoi(cmdArgv[2]) == 1);
 
                     IADLXInterfacePtr manualVramIfc;
                     if (ADLX_SUCCEEDED(tuningService->GetManualVRAMTuning(gpu, &manualVramIfc)) && manualVramIfc != nullptr) {
@@ -241,8 +343,8 @@ int main(int argc, char* argv[]) {
                         exitCode = 1;
                     }
                 }
-                else if (cmd == "--set-power" && argc == 3) {
-                    int powerPct = std::stoi(argv[2]);
+                else if (cmd == "--set-power" && cmdArgc == 2) {
+                    int powerPct = std::stoi(cmdArgv[1]);
                     IADLXInterfacePtr manualPowerIfc;
                     if (ADLX_SUCCEEDED(tuningService->GetManualPowerTuning(gpu, &manualPowerIfc)) && manualPowerIfc != nullptr) {
                         IADLXManualPowerTuningPtr manualPower(manualPowerIfc);
@@ -271,7 +373,7 @@ int main(int argc, char* argv[]) {
                         exitCode = 1;
                     }
                 }
-                else if (cmd == "--get-fan" || (cmd == "--set-fan" && argc == 4)) {
+                else if (cmd == "--get-fan" || (cmd == "--set-fan" && cmdArgc == 3)) {
                     IADLXInterfacePtr manualFanIfc;
                     if (ADLX_SUCCEEDED(tuningService->GetManualFanTuning(gpu, &manualFanIfc)) && manualFanIfc != nullptr) {
                         IADLXManualFanTuningPtr manualFan(manualFanIfc);
@@ -297,7 +399,7 @@ int main(int argc, char* argv[]) {
                             } else {
                                 // Parse "temp:speed,temp:speed,..." and write it into the driver's fan states in order.
                                 std::vector<std::pair<int, int>> pts;
-                                std::string spec = argv[3];
+                                std::string spec = cmdArgv[2];
                                 size_t pos = 0;
                                 while (pos < spec.size()) {
                                     size_t comma = spec.find(',', pos);
@@ -325,7 +427,7 @@ int main(int argc, char* argv[]) {
                                     res = manualFan->IsValidFanTuningStates(states, &errorIndex);
                                     if (ADLX_SUCCEEDED(res)) res = manualFan->SetFanTuningStates(states);
                                     if (ADLX_SUCCEEDED(res)) {
-                                        if (zeroSupported) manualFan->SetZeroRPMState(std::stoi(argv[2]) == 1);
+                                        if (zeroSupported) manualFan->SetZeroRPMState(std::stoi(cmdArgv[1]) == 1);
                                         std::cout << "{\"status\": \"ok\", \"fan_points\": " << count << "}" << std::endl;
                                     } else {
                                         std::cout << "{\"error\": \"Fan curve rejected by driver\", \"code\": " << res
@@ -374,7 +476,7 @@ int main(int argc, char* argv[]) {
                     }
                     std::cout << "}" << std::endl;
                 }
-                else if (cmd == "--get-clock" || (cmd == "--set-clock" && argc == 3)) {
+                else if (cmd == "--get-clock" || (cmd == "--set-clock" && cmdArgc == 2)) {
                     // Boost-clock cap (Adrenalin "Max Frequency"). RDNA 4 exposes it as an offset (range includes
                     // negative values), older generations as an absolute MHz value – the range tells the tuner which.
                     IADLXInterfacePtr manualGfxIfc;
@@ -395,7 +497,7 @@ int main(int argc, char* argv[]) {
                                           << ", \"step\": " << r.step << ", \"current\": " << cur
                                           << ", \"default\": " << (hasDef ? def : cur) << ", \"has_default\": " << (hasDef ? "true" : "false") << "}" << std::endl;
                             } else {
-                                int v = std::stoi(argv[2]);
+                                int v = std::stoi(cmdArgv[1]);
                                 if (v < r.minValue || v > r.maxValue) {
                                     std::cout << "{\"error\": \"Max frequency outside driver range\", \"min\": " << r.minValue << ", \"max\": " << r.maxValue << "}" << std::endl;
                                     exitCode = 1;
@@ -427,6 +529,7 @@ int main(int argc, char* argv[]) {
                     PrintUsage();
                     exitCode = 1;
                 }
+            }
             }
         }
     }
