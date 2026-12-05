@@ -23,7 +23,7 @@ import smart_engine
 CREATE_NO_WINDOW = 0x08000000
 
 APP_NAME = "RDNA 4 Sweet-Spot Tuner"
-APP_VERSION = "v3.5.25"
+APP_VERSION = "v3.5.26"
 APP_AUTHOR = "Patrik Mozejko (SpawnItems)"
 APP_COPYRIGHT = "© 2026 Patrik Mozejko · MIT License"
 GITLAB_REPO_URL = "https://gitlab.com/spawnitems-group/sweetspot-tuner"
