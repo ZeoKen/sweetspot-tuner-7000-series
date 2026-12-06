@@ -235,6 +235,23 @@ def is_rdna3(gpu_name, limits):
     (positive) voltage range - RDNA 4 reports an offset range (volt_min <= 0)."""
     return bool(RDNA3_NAME_RE.search(str(gpu_name or ""))) and int((limits or {}).get("volt_min") or 0) > 0
 
+# RX 7000 power-limit range when the driver cannot be asked (RX 7800 XT: -10 % ... +15 %, TechPowerUp review)
+RDNA3_PL_RANGE = (-10, 15)
+
+
+def power_limit_range(gpu_id=None):
+    """(min %, max %) the driver accepts for the power limit (bridge --get-limits); RDNA3_PL_RANGE if unknown."""
+    args = [BRIDGE_EXE] + (["--gpu", str(gpu_id)] if gpu_id is not None else []) + ["--get-limits"]
+    try:
+        r = json.loads(subprocess.run(args, capture_output=True, text=True, timeout=10,
+                                      creationflags=CREATE_NO_WINDOW).stdout.strip() or "{}")
+        lo, hi = int(r["power_min"]), int(r["power_max"])
+        if lo < hi:
+            return lo, hi
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        pass
+    return RDNA3_PL_RANGE
+
 
 class PIXELFORMATDESCRIPTOR(ctypes.Structure):
     _fields_ = [

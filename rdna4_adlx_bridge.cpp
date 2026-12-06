@@ -473,6 +473,18 @@ int main(int argc, char* argv[]) {
                                       << ", \"vram_default\": " << (hm ? md : 0);
                         }
                     }
+                    IADLXInterfacePtr pIfc;
+                    if (ADLX_SUCCEEDED(tuningService->GetManualPowerTuning(gpu, &pIfc)) && pIfc != nullptr) {
+                        IADLXManualPowerTuningPtr p(pIfc);
+                        if (p != nullptr) {
+                            ADLX_IntRange pr = {0, 0, 0}; adlx_int pc = 0;
+                            if (ADLX_SUCCEEDED(p->GetPowerLimitRange(&pr)) && (pr.minValue != 0 || pr.maxValue != 0)) {
+                                p->GetPowerLimit(&pc);
+                                std::cout << ", \"power_min\": " << pr.minValue << ", \"power_max\": " << pr.maxValue
+                                          << ", \"power_cur\": " << pc;
+                            }
+                        }
+                    }
                     std::cout << "}" << std::endl;
                 }
                 else if (cmd == "--get-applied") {

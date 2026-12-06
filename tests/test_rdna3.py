@@ -145,6 +145,20 @@ class TestRdna3Units(unittest.TestCase):
         t.call_bridge = (lambda orig: lambda a, quiet=False: dict(lim) if a[0] == "--get-limits" else orig(a, quiet))(t.call_bridge)
         self.assertFalse(t.at_factory())
 
+    def test_power_limit_range_from_driver_or_fallback(self):
+        class R:
+            stdout = '{"status": "ok", "volt_min": 700, "power_min": -10, "power_max": 15, "power_cur": 0}'
+        orig = autotuner.subprocess.run
+        try:
+            autotuner.subprocess.run = lambda *a, **k: R()
+            self.assertEqual(autotuner.power_limit_range(3072), (-10, 15))
+            R.stdout = '{"status": "ok", "volt_min": 700}'                     # old bridge without power keys
+            self.assertEqual(autotuner.power_limit_range(3072), autotuner.RDNA3_PL_RANGE)
+            R.stdout = '{"status": "ok", "power_min": -20, "power_max": 20}'   # another card / driver
+            self.assertEqual(autotuner.power_limit_range(), (-20, 20))
+        finally:
+            autotuner.subprocess.run = orig
+
     def test_crash_info_classifies_cpu_whea(self):
         class R:
             stdout = "KP41 0\nWHEA-WDT 18\nWHEA-CPU 18\nMicrosoft-Windows-WHEA-Logger 18\nEventLog 6008\n"

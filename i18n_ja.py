@@ -25,7 +25,6 @@ T = {
     'How long the final memory-only test runs (minutes). Longer = more certain.': '最後のメモリ専用テストの長さ（分）。長いほど確実です。',
     'Automatic: the power limit is chosen from your goal (Max FPS / Balanced / Quiet & cool) by measuring speed and power at several limits.': '自動：目標（Max FPS / バランス / 静音・低温）に合わせ、複数の制限値で速度と消費電力を測って電力制限を選びます。',
     "Don't change: the power limit stays as it is now (factory or what you set in Adrenalin).": '変更しない：電力制限は現在のまま（工場出荷時か Adrenalin で設定した値）。',
-    'Manual: you set the power limit yourself (−30 % … +10 %). The voltage is still tested at full power, so a lower limit never buys a deeper undervolt.': '手動：電力制限を自分で設定します（−30 % … +10 %）。電圧は常にフルパワーでテストされるため、制限を下げてもアンダーボルトが深くなることはありません。',
     'The tuned card never boosts higher than it did at factory settings. For games that already crash at stock clocks – less power and heat, no extra clock risk.': '調整後のカードが工場出荷時より高くブーストすることはありません。標準クロックですでにクラッシュするゲーム向け – 消費電力と発熱が減り、クロックの追加リスクはありません。',
     'Lowers the highest light-load boost step a little. Only needed if a game crashes in menus, loading screens or cutscenes (light load = highest clock). Costs < 1 % FPS.': '軽負荷時の最上位ブーストを少し下げます。メニュー、ロード画面、ムービーでゲームがクラッシュする場合のみ必要です（軽負荷 = 最高クロック）。FPS の低下は 1 % 未満。',
     'Keeps your own Adrenalin fan curve during and after tuning. Off = the tuner uses the driver default.': '調整中と調整後も、Adrenalin の自分のファンカーブを維持します。オフ = チューナーはドライバーの標準カーブを使います。',

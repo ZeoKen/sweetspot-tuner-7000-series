@@ -25,7 +25,6 @@ T = {
     'How long the final memory-only test runs (minutes). Longer = more certain.': '最终纯显存测试的时长（分钟）。越长越可靠。',
     'Automatic: the power limit is chosen from your goal (Max FPS / Balanced / Quiet & cool) by measuring speed and power at several limits.': '自动：根据你的目标（Max FPS / 均衡 / 安静凉爽），在多个上限下测量速度和功耗来选择功耗上限。',
     "Don't change: the power limit stays as it is now (factory or what you set in Adrenalin).": '不更改：功耗上限保持现状（出厂值或你在 Adrenalin 中设置的值）。',
-    'Manual: you set the power limit yourself (−30 % … +10 %). The voltage is still tested at full power, so a lower limit never buys a deeper undervolt.': '手动：由你自己设置功耗上限（−30 % … +10 %）。电压仍在满功耗下测试，因此更低的上限永远不会换来更深的降压。',
     'The tuned card never boosts higher than it did at factory settings. For games that already crash at stock clocks – less power and heat, no extra clock risk.': '调校后的显卡加速频率永远不会高于出厂设置。适合在默认频率下就会崩溃的游戏——更低功耗和温度，没有额外的频率风险。',
     'Lowers the highest light-load boost step a little. Only needed if a game crashes in menus, loading screens or cutscenes (light load = highest clock). Costs < 1 % FPS.': '略微降低轻负载时的最高加速档。只有当游戏在菜单、加载画面或过场动画中崩溃时才需要（轻负载 = 最高频率）。FPS 损失 < 1 %。',
     'Keeps your own Adrenalin fan curve during and after tuning. Off = the tuner uses the driver default.': '在调校期间和之后保留你自己的 Adrenalin 风扇曲线。关闭 = 调校器使用驱动默认曲线。',

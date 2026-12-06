@@ -13,7 +13,7 @@ import webbrowser
 from tkinter import messagebox
 
 from autotuner import (APP_NAME, AUTOSTART_TASKS, BRIDGE_EXE, LOG_FILE, PLACEHOLDER_GPU, WORK_DIR, RDNA4AutoTuner,
-                       detect_radeon_gpu_name, is_admin, list_radeon_gpus, pick_default_gpu)
+                       detect_radeon_gpu_name, is_admin, list_radeon_gpus, pick_default_gpu, power_limit_range)
 import ai_pack
 import i18n
 import preflight
@@ -165,7 +165,6 @@ PHASE_TEXT = {"baseline": (_("Measuring your card"), _("First the factory values
               "power": (_("Choosing the power limit"), _("Looking for the limit that saves power without costing speed.")),
               "ai_hardening": (_("Final safety test"), _("Everything again with a safety margin, hot and cold, game-like and AI-like loads.")),
               "completed": (_("Done"), "")}
-PL_MIN, PL_MAX = -30, 10
 
 
 def apply_titlebar_theme(win, dark=None):
@@ -497,8 +496,8 @@ TIPS = {
     "pl_auto": _("Automatic: the power limit is chosen from your goal (Max FPS / Balanced / Quiet & cool) by measuring "
                "speed and power at several limits."),
     "pl_off": _("Don't change: the power limit stays as it is now (factory or what you set in Adrenalin)."),
-    "pl_manual": _("Manual: you set the power limit yourself (−30 % … +10 %). The voltage is still tested at full power, so a "
-                 "lower limit never buys a deeper undervolt."),
+    "pl_manual": _("Manual: you set the power limit yourself, within the range your driver allows (RX 7800 XT: −10 % … +15 %). "
+                 "The voltage is still tested at full power, so a lower limit never buys a deeper undervolt."),
     "nostock": _("The tuned card never boosts higher than it did at factory settings. For games that already crash at stock "
                "clocks – less power and heat, no extra clock risk."),
     "cap": _("Lowers the highest light-load boost step a little. Only needed if a game crashes in menus, loading screens or "
@@ -1256,6 +1255,7 @@ class SweetSpotApp:
         if not isinstance(gpu_entry, dict):
             return
         self.selected_gpu = dict(gpu_entry)
+        self._pl_range = None              # the next power-limit step asks this card's driver range
         i18n.save_gpu(self.selected_gpu.get("unique_id"))
         disp = self._gpu_display_name()
         self.write_log(f"[i] Selected GPU: {disp}" + (f" (PCI bus {self._pci_bus()})" if self._pci_bus() is not None else ""))
@@ -1912,7 +1912,10 @@ class SweetSpotApp:
     def bump_power(self, step):
         if self.is_running:
             return
-        self.power_limit = max(PL_MIN, min(PL_MAX, self.power_limit + step))
+        if getattr(self, "_pl_range", None) is None:
+            self._pl_range = power_limit_range(self._gpu_id())
+        lo, hi = self._pl_range
+        self.power_limit = max(lo, min(hi, self.power_limit + step))
         self.pl_label.config(text=f"{self.power_limit:+d} %" if self.power_limit else "0 %")
 
     def set_phase(self, active):
