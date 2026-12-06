@@ -62,6 +62,8 @@ AI_PYTHON_CANDIDATES = _ai_python_candidates()
 AUTOSTART_TASKS = ["RX7000_SweetSpot_AutoApply", "RDNA4_SweetSpot_AutoApply", "RX9070XT_SweetSpot_AutoApply"]
 # v4: seconds the card gets before and after a memory clock change (the GDDR6 retrains; done at the stock core voltage)
 VRAM_SWITCH_SETTLE_S = 1.5
+# v4: bridge commands that retrain the GPU memory (--reset, --set-vram) may take far longer than the 10 s read timeout
+BRIDGE_SLOW_TIMEOUT_S = 60
 
 MAX_HOTSPOT_TEMP_C = 94.0
 VRAM_MAX_OFFSET_MHZ = 350
@@ -1065,7 +1067,10 @@ class RDNA4AutoTuner:
                 self.log(f"[DEBUG] {err}")
             return {"error": err}
         try:
-            res = subprocess.run([BRIDGE_EXE] + args, capture_output=True, text=True, timeout=10, creationflags=CREATE_NO_WINDOW)
+            # memory retraining (reset / memory clock or timing change) can keep the driver busy far longer than a read
+            cmd = next((a for a in args if a.startswith("--") and a != "--gpu"), "")
+            tmo = BRIDGE_SLOW_TIMEOUT_S if cmd in ("--reset", "--set-vram") else 10
+            res = subprocess.run([BRIDGE_EXE] + args, capture_output=True, text=True, timeout=tmo, creationflags=CREATE_NO_WINDOW)
             out = res.stdout.strip()
             err_out = res.stderr.strip()
             rc = res.returncode
@@ -1905,6 +1910,16 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
             self.state["fast_timing_disabled"] = True
         return True
 
+    def at_factory(self):
+        """True when the driver reports factory voltage, memory clock / timing and power limit (read back, not assumed)."""
+        ap, lim = self.call_bridge(["--get-applied"], quiet=True), self.call_bridge(["--get-limits"], quiet=True)
+        try:
+            return ("error" not in ap and "error" not in lim and int(ap["volt_mv"]) == int(lim["volt_default"])
+                    and abs(int(ap["vram_mhz"]) - int(lim["vram_default"])) <= 5 and int(ap.get("fast_timing", 0)) == 0
+                    and int(ap.get("power_pct", 0)) == 0)
+        except (KeyError, TypeError, ValueError):
+            return False
+
     def smart_reset(self):
         self.call_bridge(["--reset"], quiet=True)
         time.sleep(1.0)
@@ -2202,11 +2217,22 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
                              "Keeping your custom fan curve active during tuning and at every logon.")
                 else:
                     self.log("[!] Fan curve could not be read (needs the rebuilt bridge from Build_Windows.bat) - fan settings are not carried over.")
+            # v4 (owner's RX 7800 XT, 2026-12-06): the start reset after a run with Fast timing (2578 MHz, -78 mV) hung for
+            # ~28 s in ResetToFactory – the memory retrains (clock AND timing change) while the core is undervolted. The
+            # core goes to stock voltage first (same rule as every memory switch), the reset gets a long timeout, and a
+            # timeout only aborts the run if the card is really not back at factory values.
+            self.call_bridge(["--set-uv", 0], quiet=True)
+            time.sleep(VRAM_SWITCH_SETTLE_S)
             reset_res = self.call_bridge(["--reset"])
             if "error" in reset_res:
-                self.log(f"[ERROR] ADLX Bridge reset failed: {reset_res['error']}")
-                self.open_log_on_failure()
-                return False
+                time.sleep(3)
+                if self.at_factory():
+                    self.log(f"[!] The driver answered the reset slowly ({str(reset_res['error'])[:100]}) – the card is "
+                             "back at factory values, continuing.")
+                else:
+                    self.log(f"[ERROR] ADLX Bridge reset failed: {reset_res['error']}")
+                    self.open_log_on_failure()
+                    return False
 
             time.sleep(0.8)
             if self.power_limit != 0:

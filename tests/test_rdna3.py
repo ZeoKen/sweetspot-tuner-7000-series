@@ -115,6 +115,36 @@ class TestRdna3Units(unittest.TestCase):
         finally:
             autotuner.VRAM_SWITCH_SETTLE_S = orig
 
+    def test_slow_bridge_commands_get_long_timeout(self):
+        t = autotuner.RDNA4AutoTuner.__new__(autotuner.RDNA4AutoTuner)
+        t.gpu_id, t.pci_bus = 3072, 12
+        seen = {}
+
+        class R:
+            stdout, stderr, returncode = '{"status": "ok"}', "", 0
+
+        def run(argv, **k):
+            seen[argv[3]] = k["timeout"]
+            return R()
+        orig_run, orig_exists = autotuner.subprocess.run, autotuner.os.path.exists
+        autotuner.subprocess.run, autotuner.os.path.exists = run, (lambda p: True)
+        try:
+            for c in (["--reset"], ["--set-vram", 2588, 0], ["--status"], ["--set-uv", -78]):
+                t._call_bridge(c, quiet=True)
+        finally:
+            autotuner.subprocess.run, autotuner.os.path.exists = orig_run, orig_exists
+        self.assertEqual(seen, {"--reset": autotuner.BRIDGE_SLOW_TIMEOUT_S, "--set-vram": autotuner.BRIDGE_SLOW_TIMEOUT_S,
+                                "--status": 10, "--set-uv": 10})
+
+    def test_at_factory_reads_back(self):
+        lim = {"status": "ok", "volt_default": 1150, "vram_default": 2438}
+        t, _ = self._tuner_calls({"status": "ok", "volt_mv": 1150, "vram_mhz": 2438, "fast_timing": 0, "power_pct": 0})
+        t.call_bridge = (lambda orig: lambda a, quiet=False: dict(lim) if a[0] == "--get-limits" else orig(a, quiet))(t.call_bridge)
+        self.assertTrue(t.at_factory())
+        t, _ = self._tuner_calls({"status": "ok", "volt_mv": 1072, "vram_mhz": 2578, "fast_timing": 1, "power_pct": -10})
+        t.call_bridge = (lambda orig: lambda a, quiet=False: dict(lim) if a[0] == "--get-limits" else orig(a, quiet))(t.call_bridge)
+        self.assertFalse(t.at_factory())
+
     def test_crash_info_classifies_cpu_whea(self):
         class R:
             stdout = "KP41 0\nWHEA-WDT 18\nWHEA-CPU 18\nMicrosoft-Windows-WHEA-Logger 18\nEventLog 6008\n"
