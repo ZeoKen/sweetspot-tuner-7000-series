@@ -1693,8 +1693,13 @@ class SmartEngine:
         near = [k for k, m in front.items() if score(m) >= top * (1 - tol)]
         if obj == "edp":
             pick = max(near, key=lambda k: front[k]["gflops"])
+        elif obj == "perf":
+            # v4 (owner's RX 7800 XT, Max FPS 2026-12-06 and v3.5.24): +5 % power limit measured 0.3 % SLOWER at 204 vs 206 W
+            # and was picked because "less power" won the tie – a 2 W gap is noise. Within the noise band Max FPS now takes
+            # the least aggressive setting (lowest power limit, then lowest max clock): no extra load-jump peaks for nothing.
+            pick = min(near, key=lambda k: (k[0], k[1], front[k]["power_w"]))
         else:
-            pick = min(near, key=lambda k: front[k]["power_w"])  # Max FPS / Quiet: equal speed -> less power
+            pick = min(near, key=lambda k: front[k]["power_w"])  # Quiet: equal speed -> less power
         # Refinement along the clock axis (owner logs 2026-11-24 18:42 / 19:09): the coarse grid left gains on the table –
         # Quiet & cool: -200 MHz -5.7 % at 216 W, -400 MHz -11.7 % at 167 W (just over the 10 % limit, 44 vs 37 GF/W);
         # Max FPS: +200 MHz still gave +1.7 % over +100 MHz. Speed-per-watt goals have their optimum AT the speed limit,
