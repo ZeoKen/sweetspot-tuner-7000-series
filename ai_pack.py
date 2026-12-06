@@ -22,7 +22,7 @@ import zipfile
 
 ROCM_VERSION = "10.2.0"                                       # pinned: the same build every user gets (reproducible)
 INDEX = "https://stable.repo.amd.com/rocm/whl-next/"          # AMD's official ROCm wheel index (TheRock)
-PACK_FORMAT = 3                                               # 2: + origami.dll; 3 (v3.5.16): + FP8 / INT8 kernels
+PACK_FORMAT = 4                                               # 2: + origami.dll; 3: + FP8 / INT8; 4: whole kernel folder
 USER_AGENT = "RDNA4-SweetSpot-Tuner (AI test pack)"
 
 # GPU name -> LLVM target. RDNA 3 (RX 7000) is the only supported family.
@@ -142,14 +142,10 @@ def _selection(arch, windows):
         return any(n.startswith(p) for p in libs) or ("/share/doc/hipblaslt" in n and "LICENSE" in n.upper())
 
     def dev_pick(n):
-        if n == f"_rocm_sdk_libraries/.kpack/blas_lib_{arch}.kpack":
-            return True
-        if not n.startswith(libdir):
-            return False
-        f = n[len(libdir):]
-        # FP16 in/out (HH), FP8 in / FP16 out (F8F8_HF8) and INT8 in / INT32 out (I8I8_II8) kernels + the index, transform
-        # and helper files; all other data types are skipped (v3.5.16: FP8/INT8 added, ComfyUI uses them on RDNA 3)
-        return ("_Type_" not in f) or f.startswith(("TensileLibrary_HH_", "TensileLibrary_F8F8_HF8_", "TensileLibrary_I8I8_II8_"))
+        # v4 (owner's RX 7800 XT, gfx1101): the old subset (FP16 / FP8 / INT8 kernels + index files) crashed hipBLASLt with an
+        # access violation in the kernel lookup (hipblasLtMatmulAlgoGetHeuristic) – the lazy index references kernel
+        # libraries outside that subset. With the whole folder (114 files, +4 MB download) the probe passes FP16+INT8.
+        return n == f"_rocm_sdk_libraries/.kpack/blas_lib_{arch}.kpack" or n.startswith(libdir)
     return [("rocm-sdk-core", core_pick), ("rocm-sdk-libraries", libs_pick), (f"rocm-sdk-device-{arch}", dev_pick)]
 
 
@@ -157,7 +153,7 @@ def install(work_dir, gpu_name, progress=None, log=print, stop=None):
     """Download + unpack. progress(fraction, text). Returns (ok, message)."""
     arch = arch_for_gpu(gpu_name)
     if not arch:
-        return False, f"no AI test pack for this GPU ({gpu_name or 'unknown'}) – RX 9000 / RX 7000 only"
+        return False, f"no AI test pack for this GPU ({gpu_name or 'unknown'}) – RX 7000 only"
     windows = os.name == "nt"
     plat = "win_amd64" if windows else "manylinux"
     final, tmp = pack_dir(work_dir), pack_dir(work_dir) + ".download"
@@ -203,7 +199,7 @@ def install(work_dir, gpu_name, progress=None, log=print, stop=None):
                        "created": time.strftime("%Y-%m-%d %H:%M"), "mb": mb, "files": files}, f, indent=1)
         with open(os.path.join(tmp, "README.txt"), "w", encoding="utf-8") as f:
             f.write("AI test pack of the RX 7000 Sweet-Spot Tuner.\n"
-                    f"Parts of AMD's official ROCm {ROCM_VERSION} wheels (HIP runtime, hipBLASLt and its FP16 kernels for {arch}),\n"
+                    f"Parts of AMD's official ROCm {ROCM_VERSION} wheels (HIP runtime, hipBLASLt and its kernels for {arch}),\n"
                     f"downloaded unchanged from {INDEX}. License texts of the components are in the share/doc folders.\n"
                     "Used only by rdna4_aiprobe for the AI test. Safe to delete (the tuner can download it again).\n")
         shutil.rmtree(final, ignore_errors=True)
