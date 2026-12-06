@@ -132,6 +132,17 @@ class TestLogonScript(unittest.TestCase):
         self.assertEqual(v["uv_mv"], -50)
         self.assertFalse(os.path.exists(self.canary))
 
+    def test_canary_after_cpu_crash_not_counted(self):
+        self.set_canary("vram")
+        r = self.run_script(probe="cpu")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr + self.log_text())
+        v = self.vals()
+        self.assertEqual(v["bad_logons"], 0)
+        self.assertTrue(v["vram_oc"])
+        self.assertFalse(v["disabled"])
+        self.assertIn("CPU machine-check", self.log_text())
+        self.assertIn("logon apply verified", self.log_text())
+
     def test_disabled_does_nothing(self):
         self.update_vals(disabled=True)
         r = self.run_script()

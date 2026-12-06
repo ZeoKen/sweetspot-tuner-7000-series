@@ -408,7 +408,7 @@ _LOGON_SCRIPT = r"""# RX 7000 Sweet-Spot Tuner - staged logon apply (generated, 
 # Stages: wait, reset, power_uv, vram, clock, fan, verify, desktop. The canary file holds the stage in progress;
 # if the PC hangs or goes black, the next logon degrades the values; two failed logons switch auto-apply off.
 param([string]$Dir = '__DIR__', [string]$Bridge = '', [string]$Stress = '', [string]$TaskName = '__TASK__', [switch]$Fast,
-       [ValidateSet('auto','crash','clean')][string]$ShutdownProbe = 'auto')
+       [ValidateSet('auto','crash','clean','cpu')][string]$ShutdownProbe = 'auto')
 if (-not $Bridge) { $Bridge = Join-Path $Dir 'rdna4_adlx_bridge.exe' }
 $valsFile = Join-Path $Dir 'sweetspot_values.json'
 $canary = Join-Path $Dir 'boot_canary.lock'
@@ -481,13 +481,24 @@ function FailNow([string]$why, [string]$degradeStage = '') {
 }
 # was the last shutdown unexpected (Kernel-Power 41 / EventLog 6008 after the canary was written)?
 function UncleanShutdownSince([datetime]$t) {
-    if ($ShutdownProbe -eq 'crash') { return $true }
+    if ($ShutdownProbe -in 'crash','cpu') { return $true }
     if ($ShutdownProbe -eq 'clean') { return $false }
     try {
         $e = @(Get-WinEvent -FilterHashtable @{LogName='System'; StartTime=$t} -ErrorAction SilentlyContinue |
                Where-Object { ($_.Id -eq 41 -and $_.ProviderName -match 'Kernel-Power') -or ($_.Id -eq 6008 -and $_.ProviderName -eq 'EventLog') })
         return ($e.Count -gt 0)
     } catch { return $true }
+}
+# fatal CPU machine-check error (WHEA, processor core: the event carries an MCA bank) = the CPU crashed, not the GPU
+function IsCpuMce($e) { [bool](([xml]$e.ToXml()).Event.EventData.Data | Where-Object { $_.Name -eq 'MCABank' }) }
+function CpuCrashSince([datetime]$t) {
+    if ($ShutdownProbe -eq 'cpu') { return $true }
+    if ($ShutdownProbe -ne 'auto') { return $false }
+    try {
+        $e = @(Get-WinEvent -FilterHashtable @{LogName='System'; ProviderName='Microsoft-Windows-WHEA-Logger'; StartTime=$t} -ErrorAction SilentlyContinue |
+               Where-Object { $_.Level -in 1,2 -and (IsCpuMce $_) })
+        return ($e.Count -gt 0)
+    } catch { return $false }
 }
 
 # 1. disabled after repeated failures
@@ -502,6 +513,10 @@ if (Test-Path $canary) {
     $cwhen = (Get-Item $canary).LastWriteTime
     if ($st -eq 'wait' -or -not (UncleanShutdownSince $cwhen)) {
         Note "leftover canary (stage $st) without an unexpected shutdown - ignored, not counted"
+        Remove-Item $canary -Force -ErrorAction SilentlyContinue
+    } elseif (CpuCrashSince $cwhen) {
+        Note "leftover canary (stage $st): Windows logged a CPU machine-check error (WHEA, processor core) - the CPU / system crashed, not the GPU values; not counted (check BIOS PBO / Curve Optimizer and memory overclock)"
+        SetProp 'events_checked' (Get-Date).ToString('o')
         Remove-Item $canary -Force -ErrorAction SilentlyContinue
     } else {
         $v.bad_logons = [int]$v.bad_logons + 1
@@ -525,6 +540,12 @@ try {
                            ($_.ProviderName -match 'amdkmdag|amduw' -and $_.Level -in 1,2) -or
                            ($_.Id -eq 41 -and $_.ProviderName -match 'Kernel-Power') -or
                            ($_.ProviderName -match 'WHEA' -and $_.Level -in 1,2) })
+    $cpuMce = @($ev | Where-Object { $_.ProviderName -match 'WHEA' -and (IsCpuMce $_) })
+    if ($cpuMce.Count -gt 0) {
+        # a CPU crash also leaves Kernel-Power 41 - none of these events is held against the GPU values
+        Note ("CPU machine-check error(s) in the event log (" + $cpuMce.Count + "x since last apply) - CPU / system instability, GPU values kept (check BIOS PBO / Curve Optimizer and memory overclock)")
+        $ev = @()
+    }
     if ($ev.Count -gt 0 -and ($v.uv_mv -lt 0 -or ($v.vram_oc -and $v.vram_mhz -gt $v.base_vram_mhz))) {
         $old = "$($v.uv_mv) mV / $($v.vram_mhz) MHz"
         $v.uv_mv = [math]::Min(0, $v.uv_mv + $v.heal_mv)
@@ -887,9 +908,12 @@ class RDNA4AutoTuner:
     # incl. CORRECTED hardware errors (WHEA 17/19/47, level 3 = warning – e.g. PCIe link corrections, common on some
     # boards/risers, harmless) and display hot-plug messages (monitors switched off). On such a PC EVERY test "failed"
     # even at 0 mV / factory memory clock, the stress tool was declared unusable, and the result was "NOT STABLE".
+    # v4 (owner's Ryzen 7 5800X3D): a fatal WHEA "Processor Core / Machine Check Exception" is the CPU crashing (its event
+    # carries an MCA bank) – it is never a GPU driver reset or a GPU hardware error, so it is excluded everywhere.
+    _CPU_MCE = "([bool](([xml]$_.ToXml()).Event.EventData.Data | Where-Object { $_.Name -eq 'MCABank' }))"
     _TDR_FILTER = ("($_.Id -eq 4101 -and $_.ProviderName -eq 'Display') -or "
                    "($_.ProviderName -match 'amdkmdag|amduw' -and $_.Level -in 1,2) -or "
-                   "($_.ProviderName -match 'WHEA' -and $_.Level -in 1,2)")
+                   "($_.ProviderName -match 'WHEA' -and $_.Level -in 1,2 -and -not " + _CPU_MCE + ")")
 
     def _win_events(self, since_seconds, where):
         ps_cmd = (
@@ -912,6 +936,7 @@ class RDNA4AutoTuner:
             "Where-Object { ($_.Id -eq 41 -and $_.ProviderName -match 'Kernel-Power') -or ($_.Id -eq 1001 -and $_.ProviderName -match 'BugCheck') "
             "-or ($_.Id -eq 6008) -or ($_.ProviderName -match 'WHEA' -and $_.Level -in 1,2) -or ($_.Id -eq 4101 -and $_.ProviderName -eq 'Display') } | "
             "Select-Object -First 8 | ForEach-Object { if ($_.Id -eq 41) { 'KP41 ' + ('{0:X}' -f [int64]$_.Properties[0].Value) } "
+            "elseif ($_.ProviderName -match 'WHEA' -and " + self._CPU_MCE + ") { 'WHEA-CPU ' + $_.Id } "
             "else { $_.ProviderName + ' ' + $_.Id } }"
         )
         try:
@@ -930,6 +955,8 @@ class RDNA4AutoTuner:
                 else:
                     gpu = " – GPU driver timeout" if code.upper() in ("116", "117", "141") else ""
                     out.append(f"Kernel-Power 41 after a blue screen (stop code 0x{code}{gpu})")
+            elif l.startswith("WHEA-CPU "):
+                out.insert(0, f"CPU machine-check error (WHEA {l[9:]}, processor core) – the CPU crashed, not the graphics card")
             elif "WHEA" in l:
                 out.append(f"hardware error reported ({l})")
             elif l.endswith(" 4101"):
@@ -954,17 +981,37 @@ class RDNA4AutoTuner:
                 self.log(f" [i] Windows event log: {key} -> counted as driver reset / hardware error.")
         return n > 0
 
+    def cpu_mce_count(self, days=30):
+        """Fatal CPU machine-check errors (WHEA 18, processor core) in the last `days` days, newest timestamp."""
+        ps_cmd = (
+            "$e = @(Get-WinEvent -FilterHashtable @{LogName='System'; ProviderName='Microsoft-Windows-WHEA-Logger'; "
+            f"StartTime=(Get-Date).AddDays(-{int(days)})}} -ErrorAction SilentlyContinue | "
+            "Where-Object { $_.Level -in 1,2 -and " + self._CPU_MCE + " }); $e.Count; "
+            "$e | Select-Object -First 1 | ForEach-Object { $_.TimeCreated.ToString('yyyy-MM-dd HH:mm') }"
+        )
+        res = subprocess.run(["powershell", "-NoProfile", "-Command", ps_cmd], capture_output=True, text=True, timeout=20,
+                             creationflags=CREATE_NO_WINDOW)
+        lines = [l.strip() for l in (res.stdout or "").splitlines() if l.strip()]
+        return (int(lines[0]) if lines and lines[0].isdigit() else 0), (lines[1] if len(lines) > 1 else "")
+
     def preflight_event_log(self):
-        """Before tuning: real driver resets in the last 30 min (card already unstable?) and harmless noise that is ignored."""
+        """Before tuning: real driver resets in the last 30 min (card already unstable?), CPU machine-check crashes in the
+        last 30 days (system unstable on its own) and harmless noise that is ignored."""
         try:
             n, what = self._win_events(1800, self._TDR_FILTER)
             noise, nw = self._win_events(1800, "($_.ProviderName -match 'Display|WHEA|amdkmdag|amduw') -and -not ("
-                                         + self._TDR_FILTER + ")")
+                                         + self._TDR_FILTER + ") -and -not ($_.Level -in 1,2 -and " + self._CPU_MCE + ")")
+            cpu, cpu_last = self.cpu_mce_count(30)
         except Exception:
             return
         if n:
             self.log(f"[!] Windows logged {n} real driver reset(s) / hardware error(s) in the last 30 min BEFORE tuning "
                      f"({'; '.join(what)}). If they happened at factory settings, run More options -> Stability check -> Factory.")
+        if cpu:
+            self.log(f"[!] Windows logged {cpu} fatal CPU machine-check error(s) (WHEA 18, processor core) in the last 30 days "
+                     f"(latest {cpu_last}). The CPU / system crashes on its own, so a restart during tuning may not be the "
+                     "graphics card. Check the BIOS (PBO / Curve Optimizer, memory overclock DOCP / EXPO), CPU temperatures, "
+                     "and test the CPU alone (OCCT, y-cruncher) before trusting the GPU results.")
         if noise:
             self.log(f"[i] {noise} harmless Windows events in the last 30 min (corrected hardware errors / display messages, "
                      f"e.g. {'; '.join(nw[:2])}) – ignored, they are not driver resets.")

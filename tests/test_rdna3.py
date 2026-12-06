@@ -71,6 +71,26 @@ class TestRdna3Units(unittest.TestCase):
         self.assertNotIn("pl", hang)
         self.assertEqual(e.pl_ceiling, 999)
 
+    def test_cpu_machine_check_not_stored_as_gpu_limit(self):
+        probe = {"uv": -102, "vram": 2663, "pl": 0, "clk": 0, "stage": "vram", "auto": True, "test": "x", "t": "", "ts": 1}
+        why = ("CPU machine-check error (WHEA 18, processor core) – the CPU crashed, not the graphics card; " + WHY_PSU)
+        e, hang = self._guard(why, probe)
+        self.assertEqual(hang, {})
+        self.assertEqual(e.pl_ceiling, 999)
+
+    def test_crash_info_classifies_cpu_whea(self):
+        class R:
+            stdout = "KP41 0\nWHEA-CPU 18\nMicrosoft-Windows-WHEA-Logger 18\nEventLog 6008\n"
+        t = autotuner.RDNA4AutoTuner.__new__(autotuner.RDNA4AutoTuner)
+        orig = autotuner.subprocess.run
+        autotuner.subprocess.run = lambda *a, **k: R()
+        try:
+            why = t.smart_crash_info(1)
+        finally:
+            autotuner.subprocess.run = orig
+        self.assertTrue(why.startswith("CPU machine-check error (WHEA 18"), why)
+        self.assertIn("hardware error reported (Microsoft-Windows-WHEA-Logger 18)", why)
+
 
 @unittest.skipIf(os.environ.get("SKIP_SIM") == "1", "SKIP_SIM=1")
 class TestRdna3Sim(unittest.TestCase):

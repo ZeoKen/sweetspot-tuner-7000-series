@@ -324,7 +324,11 @@ class SmartEngine:
                 self.log(f"    -> Windows event log: {why}")
             restarts = int(prof.get("restarts") or 0) + 1
             why_l = why.lower()
-            if (pl > 0 or clk > 0) and "hardware error" not in why_l and (stg == "power" or "sudden power-off" in why_l):
+            if "cpu machine-check" in why_l:
+                self.log("    -> NOT stored as a GPU limit: Windows logged a CPU machine-check error – the processor crashed, not "
+                         "the graphics card. Check the BIOS (PBO / Curve Optimizer, memory overclock DOCP / EXPO) and CPU "
+                         "temperatures, and test the CPU alone (OCCT, y-cruncher); GPU results are unreliable until it is stable.")
+            elif (pl > 0 or clk > 0) and "hardware error" not in why_l and (stg == "power" or "sudden power-off" in why_l):
                 if pl > 0:
                     hang["pl"] = min(int(hang.get("pl") or 999), pl)
                 if clk > 0:
