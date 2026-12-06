@@ -13,7 +13,6 @@ if ROOT not in sys.path:
 import ai_stress
 import autotuner
 import i18n
-import linux_sysfs_bridge
 import smart_engine
 
 
@@ -120,11 +119,6 @@ class TestGpuSelection(unittest.TestCase):
         idx, err = ai_stress._select_torch_device(ft, 99, "")
         self.assertIsNone(idx)
         self.assertIn("99", err)
-
-    def test_linux_igpu_classification(self):
-        self.assertTrue(linux_sysfs_bridge._is_integrated_name("AMD Radeon(TM) Graphics", 512))
-        self.assertTrue(linux_sysfs_bridge._is_integrated_name("AMD Raphael", 512))
-        self.assertFalse(linux_sysfs_bridge._is_integrated_name("AMD Radeon RX 9070 XT", 16384))
 
     def test_all_i18n_new_keys_present(self):
         keys = [

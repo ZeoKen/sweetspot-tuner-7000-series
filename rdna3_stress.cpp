@@ -1,14 +1,14 @@
-// rdna4_stress – GPU stability test engine for the RDNA 4 Sweet-Spot Tuner (MIT License).
+// rdna3_stress – GPU stability test engine for the RDNA 3 / RX 7000 Sweet-Spot Tuner (MIT License).
 //
 // Goal: detect an unstable undervolt / memory clock by COUNTING WRONG RESULTS, long before a driver crash.
 // Every test computes something whose result is reproducible bit for bit and re-checks it on a different part
 // of the GPU ("mirror verification"). A single wrong bit = unstable.
 //
-// No dependencies: Vulkan is loaded at run time from the graphics driver (vulkan-1.dll / libvulkan.so.1).
+// No dependencies: Vulkan is loaded at run time from the graphics driver (vulkan-1.dll).
 // The Vulkan headers are vendored in third_party/vulkan (Apache-2.0 OR MIT), the shaders are pre-compiled into
-// rdna4_stress_spirv.h (see shaders/compile_shaders.py). Builds with MSVC, MinGW, GCC and Clang.
+// rdna3_stress_spirv.h (see shaders/compile_shaders.py). Builds with MSVC, MinGW and Clang on Windows.
 //
-// Usage:  rdna4_stress --test <info|selfcheck|screen|suite|alu|boost|transient|desktop|resonance|stutter|rt|vram|mat|matjump>
+// Usage:  rdna3_stress --test <info|selfcheck|screen|suite|alu|boost|transient|desktop|resonance|stutter|rt|vram|mat|matjump>
 //                      [--seconds N] [--load PCT] [--fill PCT] [--fill-gb GB] [--focus HZ] [--seed N]
 //                      [--no-rt] [--no-mat] [--mat-f16] [--keep-going] [--rt-tris N] [--quiet]
 // (also --test matfull: sustained FP16 matrix full load; --test gemm / gemmfull: real FP16 GEMM from VRAM on the matrix
@@ -27,16 +27,12 @@
 
 #define VK_NO_PROTOTYPES
 #include "vulkan/vulkan_core.h"
-#include "rdna4_stress_spirv.h"
+#include "rdna3_stress_spirv.h"
 
-#ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
 #include <windows.h>
-#else
-#include <dlfcn.h>
-#endif
 
 #include <algorithm>
 #include <chrono>
@@ -131,7 +127,7 @@ static std::string jesc(const std::string& s) {
 }
 [[noreturn]] static void finish(int code) {
     Result& r = g_res;
-    std::string j = "{\"tool\":\"rdna4_stress\",\"version\":\"" + std::string(TOOL_VERSION) + "\",\"test\":\"" + jesc(r.test) + "\"";
+    std::string j = "{\"tool\":\"rdna3_stress\",\"version\":\"" + std::string(TOOL_VERSION) + "\",\"test\":\"" + jesc(r.test) + "\"";
     char buf[512];
     std::snprintf(buf, sizeof buf, ",\"ok\":%s,\"errors\":%llu,\"checks\":%llu,\"seconds\":%.2f,\"device_lost\":%s,\"hang\":%s,"
                   "\"gops\":%.3f,\"vram_gbps\":%.2f,\"vram_gb\":%.2f,\"pcie_gbps\":%.2f,\"pcie_errors\":%llu,\"rt\":\"%s\",\"mat\":\"%s\",\"gemm\":\"%s\",\"gfx\":\"%s\"",
@@ -189,16 +185,9 @@ struct Ctx {
 
 static void* g_lib = nullptr;
 static void load_vulkan() {
-#ifdef _WIN32
     g_lib = (void*)LoadLibraryA("vulkan-1.dll");
     if (!g_lib) fail_init("vulkan-1.dll not found – the AMD graphics driver ships it; please (re)install the driver");
     vkGetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)(void*)GetProcAddress((HMODULE)g_lib, "vkGetInstanceProcAddr");
-#else
-    g_lib = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
-    if (!g_lib) g_lib = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
-    if (!g_lib) fail_init("libvulkan.so.1 not found – install the Vulkan loader of your distribution (Mesa RADV)");
-    vkGetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)dlsym(g_lib, "vkGetInstanceProcAddr");
-#endif
     if (!vkGetInstanceProcAddr) fail_init("vkGetInstanceProcAddr missing in the Vulkan loader");
 #define LOADG(name) name = (PFN_##name)vkGetInstanceProcAddr(VK_NULL_HANDLE, #name);
     VK_GLOBAL(LOADG)
@@ -218,7 +207,7 @@ static std::string to_lower_ascii(std::string s) {
 
 static void create_context(bool want_rt, int req_pci_bus = -1, const std::string& req_gpu_name = "") {
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
-    app.pApplicationName = "rdna4_stress"; app.apiVersion = VK_API_VERSION_1_2;
+    app.pApplicationName = "rdna3_stress"; app.apiVersion = VK_API_VERSION_1_2;
     VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     ici.pApplicationInfo = &app;
     check_vk(vkCreateInstance(&ici, nullptr, &C.inst), "vkCreateInstance");
@@ -231,7 +220,7 @@ static void create_context(bool want_rt, int req_pci_bus = -1, const std::string
     std::vector<VkPhysicalDevice> pds(n);
     vkEnumeratePhysicalDevices(C.inst, &n, pds.data());
     std::string want_name_lc = to_lower_ascii(req_gpu_name);
-    // Query PCI bus per device: VK_EXT_pci_bus_info (Linux/RADV) or AMD Windows deviceUUID (bytes [4]=bus when driverUUID=="AMD-WIN-DRV")
+    // Query PCI bus per device: VK_EXT_pci_bus_info or AMD Windows deviceUUID (bytes [4]=bus when driverUUID=="AMD-WIN-DRV")
     struct DevCand { VkPhysicalDeviceProperties p{}; int bus = -1; uint64_t vram = 0; };
     std::vector<DevCand> cands(n);
     bool any_bus = false;
@@ -1197,8 +1186,8 @@ static void t_steady(double seconds, double load_pct, double burst_ms = 40) {
     double t_end = now_s() + seconds;
     while (!should_stop(t_end)) { begin(); for (int k = 0; k < 3; ++k) A.record(g, it); submit_wait("steady load"); }
 }
-// Transcendental unit (shaders/trans.comp). Diagnosis 2026-11-22 (RX 9070 XT, -113 mV): a single FP16 4096 matmul
-// never failed in 6730 runs, but tanh(S @ S) and tanh chains produced random wrong values in 1-2 % of runs. The
+// Transcendental unit (shaders/trans.comp). Under undervolt a single FP16 4096 matmul
+// never failed in thousands of runs, but tanh(S @ S) and tanh chains produced random wrong values in 1-2 % of runs. The
 // matrix cores were fine – the exp/rcp path behind tanh was not, and none of the earlier tests used it.
 static void t_trans(double seconds) {                          // sustained full load, queue never drains
     uint32_t it = T.iters_for(T.full_groups, 8);
@@ -1297,7 +1286,7 @@ static void t_ai_cycle(double seconds) {
 static void t_gfx(double seconds) {
     if (!X.ready) return;
     // v1.6.1: 3 frame pairs per submit (the queue never drains) and 3x longer pixel shaders – v1.6.0 reached only
-    // 125-156 W on an RX 9070 XT (the GPU waited for the CPU after every pair)
+    // 125-156 W on an earlier card (the GPU waited for the CPU after every pair)
     uint32_t q = X.quads_for(10);
     double t_end = now_s() + seconds;
     while (!should_stop(t_end)) { begin(); for (int k = 0; k < 3; ++k) X.record(q, 24); submit_wait("gfx full load"); }
@@ -1310,7 +1299,7 @@ static void t_gfx_burst(double seconds) {
     while (!should_stop(t_end)) {
         double l_end = std::min(t_end, now_s() + 0.25 + 0.5 * rnd01());
         // v1.7.1: light frames back to back like a menu at uncapped fps – keeps the boost clock high (with 5 ms gaps the
-        // RX 9070 XT dropped to ~1600 MHz and the "explosion" never hit a card at full boost)
+        // GPU dropped to ~1600 MHz and the "explosion" never hit a card at full boost)
         while (now_s() < l_end && !should_stop(t_end)) X.run(X.quads_for(0.4), 4, "gfx light frame");
         double h_end = std::min(t_end, now_s() + 0.15 + 0.35 * rnd01());
         while (now_s() < h_end && !should_stop(t_end)) {
@@ -1497,7 +1486,7 @@ int main(int argc, char** argv) {
         else if (a == "--inject") O.inject = true;      // developer self-test: proves that a corrupted result is detected
         else if (a == "--quiet") g_quiet = true;
         else if (a == "--help" || a == "-h") {
-            std::printf("rdna4_stress %s – see the header of rdna4_stress.cpp for usage\n", TOOL_VERSION);
+            std::printf("rdna3_stress %s – see the header of rdna3_stress.cpp for usage\n", TOOL_VERSION);
             return 0;
         }
     }

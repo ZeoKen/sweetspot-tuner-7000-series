@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Simulated rdna4_stress for engine tests: errors depend on the simulated voltage / VRAM clock written by run_sim.py.
+# Simulated rdna3_stress for engine tests: errors depend on the simulated voltage / VRAM clock written by run_sim.py.
 import json, os, sys, random, time, tempfile
 st = json.load(open(os.path.join(tempfile.gettempdir(), "sweetspot_sim_hw.json")))
 a = sys.argv; t = a[a.index("--test")+1]; sec = float(a[a.index("--seconds")+1])

@@ -91,7 +91,7 @@ class TestRdna3Units(unittest.TestCase):
         self.assertEqual(hang.get("vram"), 2663)
 
     def _tuner_calls(self, applied):
-        t = autotuner.RDNA4AutoTuner.__new__(autotuner.RDNA4AutoTuner)
+        t = autotuner.RDNA3AutoTuner.__new__(autotuner.RDNA3AutoTuner)
         t.ft = 0
         t.emit_telemetry = lambda **k: None
         calls = []
@@ -116,7 +116,7 @@ class TestRdna3Units(unittest.TestCase):
             autotuner.VRAM_SWITCH_SETTLE_S = orig
 
     def test_slow_bridge_commands_get_long_timeout(self):
-        t = autotuner.RDNA4AutoTuner.__new__(autotuner.RDNA4AutoTuner)
+        t = autotuner.RDNA3AutoTuner.__new__(autotuner.RDNA3AutoTuner)
         t.gpu_id, t.pci_bus = 3072, 12
         seen = {}
 
@@ -162,7 +162,7 @@ class TestRdna3Units(unittest.TestCase):
     def test_crash_info_classifies_cpu_whea(self):
         class R:
             stdout = "KP41 0\nWHEA-WDT 18\nWHEA-CPU 18\nMicrosoft-Windows-WHEA-Logger 18\nEventLog 6008\n"
-        t = autotuner.RDNA4AutoTuner.__new__(autotuner.RDNA4AutoTuner)
+        t = autotuner.RDNA3AutoTuner.__new__(autotuner.RDNA3AutoTuner)
         orig = autotuner.subprocess.run
         autotuner.subprocess.run = lambda *a, **k: R()
         try:

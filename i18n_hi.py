@@ -154,7 +154,7 @@ T = {
     'Not now': 'अभी नहीं',
     'Downloading from AMD …': 'AMD से डाउनलोड हो रहा है …',
     'Setting up …': 'सेट किया जा रहा है …',
-    'rdna4_aiprobe.exe is missing next to the program – please download the tuner again': 'प्रोग्राम के साथ rdna4_aiprobe.exe नहीं है – कृपया ट्यूनर फिर से डाउनलोड करें',
+    'rdna3_aiprobe.exe is missing next to the program – please download the tuner again': 'प्रोग्राम के साथ rdna3_aiprobe.exe नहीं है – कृपया ट्यूनर फिर से डाउनलोड करें',
     'Done – the AI test is ready.': 'हो गया – AI टेस्ट तैयार है।',
     'Testing for 10 seconds …': '10 सेकंड जाँच हो रही है …',
     'factory settings': 'फ़ैक्टरी सेटिंग्स',

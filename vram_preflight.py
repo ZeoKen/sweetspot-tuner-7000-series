@@ -1,5 +1,5 @@
 CREATE_NO_WINDOW = 0x08000000
-"""Zero-Dependency Pre-Flight VRAM Check & Cleanup fuer RDNA 4 SweetSpot Tuner v2."""
+"""Zero-Dependency Pre-Flight VRAM Check & Cleanup fuer RX 7000 Sweet-Spot Tuner."""
 import gc
 import subprocess
 

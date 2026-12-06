@@ -12,7 +12,7 @@ import urllib.parse
 import webbrowser
 from tkinter import messagebox
 
-from autotuner import (APP_NAME, AUTOSTART_TASKS, BRIDGE_EXE, LOG_FILE, PLACEHOLDER_GPU, WORK_DIR, RDNA4AutoTuner,
+from autotuner import (APP_NAME, AUTOSTART_TASKS, BRIDGE_EXE, LOG_FILE, PLACEHOLDER_GPU, WORK_DIR, RDNA3AutoTuner,
                        detect_radeon_gpu_name, is_admin, list_radeon_gpus, pick_default_gpu, power_limit_range)
 import ai_pack
 import i18n
@@ -22,7 +22,7 @@ import smart_engine
 
 CREATE_NO_WINDOW = 0x08000000
 
-APP_VERSION = "v3.5.26"
+APP_VERSION = "v4.0.0"
 APP_AUTHOR = "Patrik Mozejko (SpawnItems)"
 APP_COPYRIGHT = "© 2026 Patrik Mozejko · MIT License"
 GITLAB_REPO_URL = "https://gitlab.com/spawnitems-group/sweetspot-tuner"
@@ -133,7 +133,7 @@ def apply_palette(name="dark"):
         Led.HALO = {LED_OK: HALO_OK, LED_WARN: HALO_WARN, LED_BAD: HALO_BAD, LED_OFF: SURFACE}
 
 
-apply_palette(os.environ.get("RDNA4_THEME") or i18n.saved_theme())
+apply_palette(os.environ.get("RDNA3_THEME") or i18n.saved_theme())
 
 F_TITLE = ("Bahnschrift", 19, "bold")
 F_HEAD = ("Bahnschrift", 11, "bold")
@@ -1397,7 +1397,7 @@ class SweetSpotApp:
     def _run_probe(self, extra, timeout):
         exe = ai_pack.probe_exe(WORK_DIR)
         if not os.path.exists(exe):
-            return {"ok": False, "reason": _("rdna4_aiprobe.exe is missing next to the program – please download the tuner again")}
+            return {"ok": False, "reason": _("rdna3_aiprobe.exe is missing next to the program – please download the tuner again")}
         try:
             gpu_args = []
             bus = self._pci_bus()
@@ -1544,7 +1544,7 @@ class SweetSpotApp:
 
         def worker():
             try:     # v3.5.19: an exception in the check must never leave the UI locked with a "Stop" button
-                self.tuner = RDNA4AutoTuner(log_callback=self.append_log, telemetry_callback=self.on_telemetry,
+                self.tuner = RDNA3AutoTuner(log_callback=self.append_log, telemetry_callback=self.on_telemetry,
                                             safety_mode=self.preset,
                                             fast_timing=self.t_fast.get(), keep_fan=self.t_keepfan.get(), autostart=self.t_auto.get(),
                                             gpu_id=self._gpu_id(), pci_bus=self._pci_bus())
@@ -2122,7 +2122,7 @@ class SweetSpotApp:
         def worker():
             ok = False
             try:     # v3.5.19: an exception in the tuner must never leave the UI locked with a "Stop" button
-                self.tuner = RDNA4AutoTuner(log_callback=self.append_log, telemetry_callback=self.on_telemetry,
+                self.tuner = RDNA3AutoTuner(log_callback=self.append_log, telemetry_callback=self.on_telemetry,
                                             gpu_id=self._gpu_id(), pci_bus=self._pci_bus(), **opts)
                 ok = self.tuner.run()
             except Exception as e:
@@ -2308,7 +2308,7 @@ class SweetSpotApp:
 
         def worker():
             try:
-                t = RDNA4AutoTuner(log_callback=self.append_log, telemetry_callback=self.on_telemetry,
+                t = RDNA3AutoTuner(log_callback=self.append_log, telemetry_callback=self.on_telemetry,
                                    gpu_id=self._gpu_id(), pci_bus=self._pci_bus())
                 extra = ["--pci-bus", str(self._pci_bus())] if self._pci_bus() is not None else []
                 smart_engine.manual_vram_test(WORK_DIR, minutes, self.append_log, t.smart_driver_reset_since, self.vram_stop, extra_args=extra)

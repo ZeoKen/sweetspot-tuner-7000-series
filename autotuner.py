@@ -24,7 +24,7 @@ else:
 
 LOG_FILE = os.path.join(WORK_DIR, "tuner_debug.log")
 STATE_FILE = os.path.join(WORK_DIR, "tuner_state.json")
-BRIDGE_EXE = os.path.join(WORK_DIR, "rdna4_adlx_bridge.exe")
+BRIDGE_EXE = os.path.join(WORK_DIR, "rdna3_adlx_bridge.exe")
 APP_NAME = "RX 7000 Sweet-Spot Tuner"
 PLACEHOLDER_GPU = "AMD Radeon RDNA 3 GPU"
 CHEATSHEET_PATH = os.path.join(WORK_DIR, "Adrenalin_Manuelle_Werte.txt")
@@ -32,12 +32,12 @@ AI_STRESS_SCRIPT = os.path.join(WORK_DIR, "ai_stress.py")
 AI_STRESS_RESULT = os.path.join(WORK_DIR, "ai_stress_result.json")
 TELEMETRY_CSV = os.path.join(WORK_DIR, "telemetry_log.csv")
 THERMAL_CONFIRM_SAMPLES = 4    # a single bogus sensor sample must not abort the run
-# Python mit ROCm-PyTorch für den KI-Stresstest (überschreibbar per Umgebungsvariable RDNA4_AI_PYTHON)
+# Python mit ROCm-PyTorch für den KI-Stresstest (überschreibbar per Umgebungsvariable RDNA3_AI_PYTHON)
 def _ai_python_candidates():
     r"""ROCm-PyTorch Python for the optional AI soak. v3.5.6 only looked at <parent of the program folder>\06_ComfyUI_Studio
     \venv_rocm – started from another folder (e.g. Portable_Release) the soak silently disappeared. Now: env variable,
     then every parent folder (up to 4 levels) and E:\AI, the venv the AI Studio currently uses first."""
-    out = [os.environ.get("RDNA4_AI_PYTHON", "")]
+    out = [os.environ.get("RDNA3_AI_PYTHON", "")]
     roots, d = [], WORK_DIR
     for _ in range(5):
         roots.append(d)
@@ -59,7 +59,7 @@ def _ai_python_candidates():
 
 
 AI_PYTHON_CANDIDATES = _ai_python_candidates()
-AUTOSTART_TASKS = ["RX7000_SweetSpot_AutoApply", "RDNA4_SweetSpot_AutoApply", "RX9070XT_SweetSpot_AutoApply"]
+AUTOSTART_TASKS = ["RX7000_SweetSpot_AutoApply"]
 # v4: seconds the card gets before and after a memory clock change (the GDDR6 retrains; done at the stock core voltage)
 VRAM_SWITCH_SETTLE_S = 1.5
 # v4: bridge commands that retrain the GPU memory (--reset, --set-vram) may take far longer than the 10 s read timeout
@@ -138,7 +138,7 @@ def _is_integrated_radeon(name, vram_mb=0):
 
 def list_radeon_gpus():
     """Return all detected AMD GPUs, sorted with discrete GPUs first (largest VRAM first) and iGPUs last.
-    Primary source: rdna4_adlx_bridge.exe --list-gpus (exact GPUTYPE_DISCRETE + unique_id + pci_bus).
+    Primary source: rdna3_adlx_bridge.exe --list-gpus (exact GPUTYPE_DISCRETE + unique_id + pci_bus).
     Fallback: WMI Win32_VideoController (classified so AM5 iGPUs never shadow a discrete RX card)."""
     gpus = []
     if os.path.exists(BRIDGE_EXE):
@@ -232,7 +232,7 @@ RDNA3_NAME_RE = re.compile(r'RX\s*7\d{3}', re.I)
 
 def is_rdna3(gpu_name, limits):
     """This build supports AMD Radeon RX 7000 only: the name matches RX 7xxx AND the driver reports an absolute
-    (positive) voltage range - RDNA 4 reports an offset range (volt_min <= 0)."""
+    (positive) voltage range (a driver reporting an offset range, volt_min <= 0, is not an RX 7000)."""
     return bool(RDNA3_NAME_RE.search(str(gpu_name or ""))) and int((limits or {}).get("volt_min") or 0) > 0
 
 # RX 7000 power-limit range when the driver cannot be asked (RX 7800 XT: -10 % ... +15 %, TechPowerUp review)
@@ -430,7 +430,7 @@ _LOGON_SCRIPT = r"""# RX 7000 Sweet-Spot Tuner - staged logon apply (generated, 
 # if the PC hangs or goes black, the next logon degrades the values; two failed logons switch auto-apply off.
 param([string]$Dir = '__DIR__', [string]$Bridge = '', [string]$Stress = '', [string]$TaskName = '__TASK__', [switch]$Fast,
        [ValidateSet('auto','crash','clean','cpu')][string]$ShutdownProbe = 'auto')
-if (-not $Bridge) { $Bridge = Join-Path $Dir 'rdna4_adlx_bridge.exe' }
+if (-not $Bridge) { $Bridge = Join-Path $Dir 'rdna3_adlx_bridge.exe' }
 $valsFile = Join-Path $Dir 'sweetspot_values.json'
 $canary = Join-Path $Dir 'boot_canary.lock'
 $log = Join-Path $Dir 'watchdog.log'
@@ -454,7 +454,7 @@ if ($null -eq $v) { Note 'sweetspot_values.json missing or unreadable - nothing 
 if ($null -eq $v.PSObject.Properties['bad_logons']) { $v | Add-Member -NotePropertyName bad_logons -NotePropertyValue 0 }
 if ($null -eq $v.PSObject.Properties['disabled']) { $v | Add-Member -NotePropertyName disabled -NotePropertyValue $false }
 if (-not $Stress) {
-    $se = if ($v.stress_exe) { "$($v.stress_exe)" } else { 'rdna4_stress.exe' }
+    $se = if ($v.stress_exe) { "$($v.stress_exe)" } else { 'rdna3_stress.exe' }
     $Stress = Join-Path $Dir $se
 }
 function SetProp([string]$n, $val) { $v | Add-Member -NotePropertyName $n -NotePropertyValue $val -Force }
@@ -694,7 +694,7 @@ if (Test-Path $Stress) {
         FailNow "desktop light-load check failed (exit $code) -> factory values" 'desktop'
     }
 } else {
-    Note 'desktop check skipped (rdna4_stress.exe missing)'
+    Note 'desktop check skipped (rdna3_stress.exe missing)'
 }
 
 # 12. idle window with the canary still in place, then done
@@ -722,7 +722,7 @@ def render_logon_script(work_dir, task_name, extra_wait_s=0):
             .replace("__EXTRA__", str(int(extra_wait_s))))
 
 
-class RDNA4AutoTuner:
+class RDNA3AutoTuner:
     def __init__(self, log_callback=None, telemetry_callback=None, safety_mode="balanced",
                  fast_timing=False, power_limit=0, log_fan=False, autostart=True, keep_fan=True,
                  vram_oc=True, power_mode=None, goal_mode="balanced",
@@ -1136,7 +1136,7 @@ class RDNA4AutoTuner:
         opengl32.glGetString.restype = ctypes.c_char_p
         opengl32.glGetString.argtypes = [ctypes.c_uint]
 
-        hwnd = user32.CreateWindowExW(0, "STATIC", "RDNA4Compute", 0, 0, 0, 64, 64, 0, 0, 0, 0)
+        hwnd = user32.CreateWindowExW(0, "STATIC", "RDNA3Compute", 0, 0, 0, 64, 64, 0, 0, 0, 0)
         hdc = user32.GetDC(hwnd)
 
         pfd = PIXELFORMATDESCRIPTOR()
@@ -1584,7 +1584,7 @@ class RDNA4AutoTuner:
 
     def ai_engine(self):
         """Which AI test runs (v3.5.15): a ROCm PyTorch on the PC (most complete: + VAE convolution, VRAM patterns) or the
-        built-in AI test pack (ai_pack.py: AMD's hipBLASLt downloaded once by the user, run natively by rdna4_aiprobe –
+        built-in AI test pack (ai_pack.py: AMD's hipBLASLt downloaded once by the user, run natively by rdna3_aiprobe –
         the same FP16 matrix kernel that failed under undervolt). Returns ("torch", python) | ("native", exe) | (None, why)."""
         if self.ai_python() and os.path.exists(AI_STRESS_SCRIPT):
             return "torch", self.ai_python()
@@ -1593,7 +1593,7 @@ class RDNA4AutoTuner:
             return "native", ai_pack.probe_exe(WORK_DIR)
         st = ai_pack.status(WORK_DIR)
         if st["installed"] and not st["probe"]:
-            return None, "rdna4_aiprobe.exe missing next to the program"
+            return None, "rdna3_aiprobe.exe missing next to the program"
         if st["installed"]:
             return None, f"the AI test pack is for {st['arch']}, not for this GPU – set it up again"
         return None, "AI test not set up – press \"Set up AI test\" in the app (one-time ~90 MB download from AMD)"
@@ -1845,7 +1845,7 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
             "clock_cap": self.clock_cap, "fan": fa, "heal_mv": 10, "heal_vram_mhz": 15, "heals": 0,
             "gpu_id": self.gpu_id, "pci_bus": self.pci_bus, "gpu_name": self.state.get("gpu_name"),
             "driver": self.driver_version(),
-            "bad_logons": 0, "disabled": False, "stress_exe": "rdna4_stress.exe",
+            "bad_logons": 0, "disabled": False, "stress_exe": "rdna3_stress.exe",
             "last_apply": datetime.now().astimezone().isoformat(timespec="seconds"),
         }
         values["events_checked"] = values["last_apply"]
@@ -1884,10 +1884,10 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
             self.log(f"[!] Logon task could not be created: {(r.stderr or r.stdout).strip()[:160]}")
 
     # ------------------------------------------------------------------------------------------------
-    # Smart engine platform contract (see smart_engine.REQUIRED_PLATFORM_METHODS) – Linux implements the same.
+    # Smart engine platform contract (see smart_engine.REQUIRED_PLATFORM_METHODS).
     # ------------------------------------------------------------------------------------------------
     def vram_search_offset(self):
-        """VRAM search span: preset offset, never above the driver's maximum (RX 6000/7000 have much lower limits)."""
+        """VRAM search span: preset offset, never above the driver's maximum (RX 7000 cards have lower limits than the preset span)."""
         off = int(self.profile_cfg.get("vram_max_offset_mhz", VRAM_MAX_OFFSET_MHZ))
         dmax = int((getattr(self, "drv_limits", {}) or {}).get("vram_max") or 0)
         if dmax > 0:
@@ -2090,7 +2090,7 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
         self.log(f" STABILITY CHECK – {label} ({int(minutes)} min, no tuning)")
         self.log("=" * 72)
         if not smart_engine.tool_path(WORK_DIR):
-            self.log("[ERROR] The test engine rdna4_stress.exe is missing next to the program.")
+            self.log("[ERROR] The test engine rdna3_stress.exe is missing next to the program.")
             return None
         cap = None
         if mode == "tuned":
@@ -2204,7 +2204,7 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
         uv_floor = self.profile_cfg["max_uv_floor_mv"]
 
         self.log("=" * 72)
-        self.log(f" {APP_NAME.upper()} (SMART SEARCH: ERROR-COUNTING rdna4_stress ENGINE)")
+        self.log(f" {APP_NAME.upper()} (SMART SEARCH: ERROR-COUNTING rdna3_stress ENGINE)")
         self.log(" Hardware      : Built for AMD Radeon RX 7000 (RDNA 3, RX 7800 XT tested)")
         self.log(f" Goal / Mode   : {self.goal_cfg['label']} | Stability: {self.profile_cfg['label']}")
         sc = smart_engine.PRESETS.get(self.safety_mode, smart_engine.PRESETS["balanced"])
@@ -2256,7 +2256,7 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
                 pl_res = self.call_bridge(["--set-power", self.power_limit], quiet=True)
                 if "error" in pl_res:
                     self.log(f"[!] Power limit {self.power_limit:+d}% could not be set ({str(pl_res['error'])[:120]}). "
-                             "Rebuild rdna4_adlx_bridge.exe (Build_Windows.bat) - continuing at the driver default.")
+                             "Rebuild rdna3_adlx_bridge.exe (Build_Windows.bat) - continuing at the driver default.")
                     self.power_limit = 0
                 else:
                     self.log(f"Power limit set to {self.power_limit:+d}% - all tests run (and are only valid) at this limit.")
@@ -2273,7 +2273,7 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
             self.state["gpu_name"] = gpu_name
             detected_vram = tele.get("vram_mhz", 2500)
             # Driver ranges + factory defaults (bridge --get-limits). Idle telemetry often reads ~100 MHz VRAM, and
-            # RX 6000 cards have a 2000 MHz stock clock – the old 2500 MHz fallback would have been an overclock.
+            # a 2500 MHz fallback could be an overclock on some cards.
             lim = self.call_bridge(["--get-limits"], quiet=True)
             self.drv_limits = lim if "error" not in lim else {}
             if int(self.drv_limits.get("vram_default") or 0) >= 1000:
@@ -2323,10 +2323,10 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
             self.push_progress(0.14, phase="undervolt")
 
             # ==================================================================
-            # SMART ENGINE (rdna4_stress): error-counting search of voltage, VRAM, power limit + hardening.
+            # SMART ENGINE (rdna3_stress): error-counting search of voltage, VRAM, power limit + hardening.
             # ==================================================================
             if not smart_engine.tool_path(WORK_DIR):
-                self.log("[ERROR] rdna4_stress.exe is missing next to the tuner – run Build_Windows.bat.")
+                self.log("[ERROR] rdna3_stress.exe is missing next to the tuner – run Build_Windows.bat.")
                 self.open_log_on_failure()
                 return False
             eng = smart_engine.SmartEngine(
@@ -2465,14 +2465,14 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
                     pl_line = (f"{self.power_limit:+d} % (auto, {self.goal_mode})"
                                + (" - card too hot at 0 %, lower limit chosen for heat" if r.get("thermal") else
                                   (f" - {r['pwr0']} W -> {r['pwr']} W, compute {r['loss']:+.1f} %" if r.get("pwr") and r.get("pwr0") else "")))
-                    # v3.5.23 (Reddit GreenManStrolling, RX 9060 XT: "122 W -> 107 W" in the result, but the final voltage was
+                    # v3.5.23 (user report: "122 W -> 107 W" in the result, but the final voltage was
                     # 56 mV higher than during that measurement and the same-temperature comparison showed 112 -> 111 W)
                     if r.get("pwr") and r.get("pwr0") and "uv" in r and final_uv - int(r["uv"]) >= 10:
                         pl_line += (f" (measured during the search at {int(r['uv'])} mV – the final voltage is "
                                     f"{final_uv - int(r['uv'])} mV higher, see Real Telemetry for the result)")
                 self.log(f"   * Power Limit    : {pl_line}")
                 self.log("   * Max Clock      : " + ((f"{self.cap_mhz:+d} MHz offset (" + ("more clock for Max FPS" if self.cap_mhz > 0 else "goal optimizer / light-load spike protection") + ")") if self.clock_cap is not None and self.cap_mhz else "driver default"))
-                self.log("   * Verified by    : rdna4_stress – zero wrong results (compute, FP16 matrix, ray tracing, VRAM patterns, transients)")
+                self.log("   * Verified by    : rdna3_stress – zero wrong results (compute, FP16 matrix, ray tracing, VRAM patterns, transients)")
                 self.log(f"   * Real Telemetry : {summary}")
                 self.log("=" * 72)
                 archive_run_outputs(WORK_DIR, gpu_name, self.profile_cfg["label"])
@@ -2531,4 +2531,4 @@ def archive_run_outputs(base_dir, gpu_name="GPU", preset_name="Preset"):
 
 
 if __name__ == "__main__":
-    RDNA4AutoTuner().run()
+    RDNA3AutoTuner().run()

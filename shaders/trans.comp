@@ -1,9 +1,9 @@
 #version 460
-// RDNA4 Sweet-Spot Tuner – transcendental-unit stress (exp, log, rcp, rsqrt, sqrt, sin, cos, tanh) with mirror
+// RX 7000 Sweet-Spot Tuner – transcendental-unit stress (exp, log, rcp, rsqrt, sqrt, sin, cos, tanh) with mirror
 // verification (MIT). Same buffers / push constants / modes as alu.comp.
-// Why: diagnosis 2026-11-22 on an RX 9070 XT at -113 mV – a plain FP16 4096x4096 matmul never failed (6730 runs),
+// Why: under deep undervolt a plain FP16 4096x4096 matmul never failed in thousands of runs,
 // but tanh(S @ S) and tanh-chains failed in 1-2 % of runs with real, random wrong values (up to 1.13 off). The
-// matrix cores were fine; the transcendental path (v_exp/v_log/v_rcp/v_rsq/v_sin on RDNA 3/4's TRANS unit) was not.
+// matrix cores were fine; the transcendental path (v_exp/v_log/v_rcp/v_rsq/v_sin on RDNA 3's TRANS unit) was not.
 // alu.comp is FMA/integer only and never touched that unit.
 layout(local_size_x = 256) in;
 layout(std430, binding = 0) buffer Out { uvec2 res[]; };

@@ -1,6 +1,6 @@
-"""Smart search engine of the RX 7000 Sweet-Spot Tuner – shared by Windows (autotuner.py) and Linux (autotuner_linux.py).
+"""Smart search engine of the RX 7000 Sweet-Spot Tuner (Windows, autotuner.py).
 
-Idea in one sentence: instead of waiting for a crash, the native test tool `rdna4_stress` counts WRONG RESULTS
+Idea in one sentence: instead of waiting for a crash, the native test tool `rdna3_stress` counts WRONG RESULTS
 (mirror-verified compute, hardware ray tracing and VRAM patterns). The first wrong bit marks the edge, so the search is
 fast and precise, and the final values are proven with zero errors under every load pattern.
 Since engine 1.1 the screen also runs FP16 matrix chains (WMMA matrix cores when the driver offers them) at partial
@@ -26,7 +26,7 @@ import time
 
 ENGINE_VERSION = "1.8"   # bump whenever the screen changes: card-profile hints are only reused with the same version
 
-# Platform contract – autotuner.py and autotuner_linux.py both implement these:
+# Platform contract – autotuner.py implements these:
 REQUIRED_PLATFORM_METHODS = (
     "log",                  # log(msg)
     "smart_apply",          # smart_apply(uv_mv, vram_mhz|None, clock_cap|None) -> bool  (power limit is kept by the platform)
@@ -56,15 +56,15 @@ PRESETS = {
 MAX_HOTSPOT_C = 94.0
 # v3.5.8 "hot testing" (owner 23:22: components must be hot for the whole test, zero VRAM errors for users). Real log
 # 23:03: the VRAM steps ran at ~45 W with a cold card, and the warm bandwidth then fell 665 -> 656 GB/s at the edge
-# found cold. Every phase is now preheated to the thermal plateau and the VRAM test heats continuously (rdna4_stress 1.8).
+# found cold. Every phase is now preheated to the thermal plateau and the VRAM test heats continuously (rdna3_stress 1.8).
 PREHEAT_PLATEAU_C = 1.0      # rise per 10 s chunk below this = plateau reached
 PREHEAT_HOT_C = 86.0         # or the hotspot is already this hot
 VRAM_STEP_S = 8              # VRAM search step (was 5 s): long enough for a hot, settled bandwidth number
 VRAM_STEP_MHZ = 25          # VRAM search coarse step; a hang while switching memory clocks is stored one step lower
 VRAM_SOAK_DROP_PCT = 1.0     # hot VRAM soak: a bandwidth drop above this = GDDR error-correction retries -> lower clock
 STAIR_MV = 20
-# v3.5.20 (Reddit, AriGrandeisQT, RX 9070 XT, v3.5.19 Balanced / Maximum: "computer restarting a few minutes after the
-# software is working on it"): the 8 s VRAM step at 2818 MHz took 75 s and returned 1,812,326 wrong results, all counted
+# Finding (v3.5.20): a computer restart a few minutes into a run was traced to the VRAM step:
+# the 8 s VRAM step at an extreme memory clock took 75 s and returned 1,812,326 wrong results, all counted
 # in the graphics heater (which reads its data from the same VRAM). The engine took that as "core voltage x memory clock"
 # and bisected right next to it (2803 MHz) -> Windows rebooted. A count this large or a test that stalls is a collapse of
 # the memory / driver, never a marginal undervolt: reset at once, no probing next to it, remember it as unsafe.
@@ -96,8 +96,11 @@ def estimate_seconds(safety_mode, vram_oc=True, power_mode="off"):
 
 
 def tool_path(work_dir):
-    p = os.path.join(work_dir, "rdna4_stress.exe" if os.name == "nt" else "rdna4_stress")
-    return p if os.path.isfile(p) else None
+    for ext in (".exe", ".bat"):      # .bat: the offline simulator's wrapper around fake_stress.py
+        p = os.path.join(work_dir, "rdna3_stress" + ext)
+        if os.path.isfile(p):
+            return p
+    return None
 
 
 def manual_vram_test(work_dir, minutes, log, reset_since=None, stop=None, fill=85, strict_bw=False, extra_args=None):
@@ -107,7 +110,7 @@ def manual_vram_test(work_dir, minutes, log, reset_since=None, stop=None, fill=8
     driver timeouts. Settings are not changed. Returns True if clean."""
     tool = tool_path(work_dir)
     if not tool:
-        log("[X] rdna4_stress not found next to the program – run Build_Windows.bat / build_linux.sh.")
+        log("[X] rdna3_stress not found next to the program – run Build_Windows.bat.")
         return False
     minutes = max(1, int(minutes))
     log(f"VRAM test: {minutes} min at the current settings, {fill} % of the free VRAM, pattern test + GPU-timed bandwidth per minute...")
@@ -133,7 +136,7 @@ def manual_vram_test(work_dir, minutes, log, reset_since=None, stop=None, fill=8
         if reset_since is not None:
             try:
                 if reset_since(t0):
-                    log("[X] Windows/Linux logged a GPU driver reset during the test."); ok = False; break
+                    log("[X] Windows logged a GPU driver reset during the test."); ok = False; break
             except Exception:
                 pass
     if bws and ok:
@@ -150,19 +153,18 @@ def manual_vram_test(work_dir, minutes, log, reset_since=None, stop=None, fill=8
     return ok
 
 
-# The reserves below (AI edge, no-AI extras) were calibrated on RDNA 4 (RX 9070 XT); provisional on RDNA 3 (RX 7000).
+# The reserves below (AI edge, no-AI extras) are provisional for RX 7000: recalibrate from owner logs.
 # Reserve after a MEASURED AI edge (ROCm probe found the first error and the first clean value): small, because the
-# edge is known. Without the AI probe the native tests miss the HIP-only weak spot (2026-11-22 diagnosis: native clean
-# to -125 mV, PyTorch 768 matmul wrong down to ~-85 mV on an RX 9070 XT) -> a larger extra reserve when the native
+# edge is known. Without the AI probe the native tests miss the HIP-only weak spot (finding: native tests clean
+# far below the voltage at which a PyTorch 768 matmul already returns wrong results) -> a larger extra reserve when the native
 # search hits the preset floor without any error. Owner rule: Stable must never be unstable.
 AI_EDGE_RESERVE_MV = {"rock_solid": 10, "balanced": 5, "aggressive": 0}
 NO_AI_EXTRA_MV = {"rock_solid": 35, "balanced": 25, "aggressive": 10}
 # Log 2026-11-23 15:37: FP16 matrix pack edge -94 mV, AI probe FAIL at -82 (= pack edge + 12 reserve), PASS at -77 / -72;
 # the native diag at -82 did not see it. Without an AI judge the pack edge needs this much more than the preset reserve.
-# v3.5.17 (Reddit staticm00nlight, v3.5.14 + v3.5.16, Efficiency/Standard, no AI test, RX 9070 XT running at 93-98 °C):
-# FP16 matrix edge -110 mV + 12 + 12 = -86 mV failed Stellar Blade twice (-87 in v3.5.14); his older -62 mV run was
-# game-stable. Without an AI judge the game edge can sit >24 mV above the pack edge -> doubled (provisional, collect logs).
-NO_AI_PACK_EXTRA_MV = {"rock_solid": 36, "balanced": 24, "aggressive": 12}   # owner 21:44: +25 Standard until the graphics test (rdna4_stress gfx) is validated – Reddit game crashes on v3.4.8
+# Finding (v3.5.17): a game failed at the FP16 matrix edge + 12 + 12 mV while a shallower setting was game-stable.
+# Without an AI judge the game edge can sit >24 mV above the pack edge -> doubled (provisional, collect logs).
+NO_AI_PACK_EXTRA_MV = {"rock_solid": 36, "balanced": 24, "aggressive": 12}   # owner 21:44: +25 Standard until the graphics test (rdna3_stress gfx) is validated – Reddit game crashes on v3.4.8
 # RDNA 3 game reserve. On RDNA 3 the voltage setting is a maximum voltage that shifts the WHOLE voltage/frequency curve
 # (AMD DH3-020: 1150 -> 1125 mV = -25 mV on the entire curve), so idle, desktop, video and capped / variable game loads lose
 # voltage too. Full-load tests (TechPowerUp RX 7800 XT review: 850-970 mV minimums in short benchmarks, TechPowerUp adds 50 mV
@@ -203,7 +205,7 @@ class SmartEngine:
         self.rt_ok = True
         self.mat_args = []           # [] = matrix cores if available, ["--mat-f16"] or ["--no-mat"] after a factory failure
         self.mat_mode = "?"
-        self.diag_left = 2           # AI-soak failures that get a native cross-check (is rdna4_stress blind there?)
+        self.diag_left = 2           # AI-soak failures that get a native cross-check (is rdna3_stress blind there?)
         self.uv = 0
         self.vram = int(base_vram)
         self.cap = None              # value passed to the bridge (offset or absolute), None = driver default
@@ -387,7 +389,7 @@ class SmartEngine:
             self.log(f"    -> max-clock search stays at or below {self.clk_ceiling:+d} MHz (delete card_profile.json to forget it).")
 
     def _run(self, test, seconds, extra=None, label=None, hot=True):
-        """Run rdna4_stress and watch the GPU meanwhile. Returns a dict with 'verdict':
+        """Run rdna3_stress and watch the GPU meanwhile. Returns a dict with 'verdict':
         pass | fail (wrong results) | crash (device lost / hang / driver reset) | thermal | unusable."""
         args = [self.tool, "--test", test, "--seconds", f"{seconds:g}", "--quiet"]
         if self.pci_bus is not None:
@@ -397,7 +399,7 @@ class SmartEngine:
         if not self.rt_ok:
             args.append("--no-rt")
         args += self.mat_args
-        if hot and test not in ("boost", "info"):        # v3.5.8: heat DURING the test, not only before (rdna4_stress --hot)
+        if hot and test not in ("boost", "info"):        # v3.5.8: heat DURING the test, not only before (rdna3_stress --hot)
             args.append("--hot")
         args += [str(a) for a in (extra or [])]
         flags = 0x08000000 if os.name == "nt" else 0      # CREATE_NO_WINDOW
@@ -406,7 +408,7 @@ class SmartEngine:
         try:
             proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, creationflags=flags)
         except Exception as e:
-            return {"verdict": "unusable", "note": f"cannot start rdna4_stress: {e}"}
+            return {"verdict": "unusable", "note": f"cannot start rdna3_stress: {e}"}
         out = {"text": ""}
         reader = threading.Thread(target=lambda: out.__setitem__("text", proc.stdout.read()), daemon=True)
         reader.start()
@@ -796,7 +798,7 @@ class SmartEngine:
         (mixed screen, full suite, near-full VRAM, game load with spikes, AI probe if hipBLASLt/ROCm is there) until the
         time is up or the first wrong result; at the end a cold-boost test. Returns {"ok": True|False|None, "why", "rounds"}."""
         if not self.tool:
-            return {"ok": None, "why": "test engine rdna4_stress missing", "rounds": 0}
+            return {"ok": None, "why": "test engine rdna3_stress missing", "rounds": 0}
         self.hang_guard()
         try:
             return self._validate_body(uv=uv, vram=vram, power=power, cap=cap, minutes=minutes, label=label)
@@ -1446,11 +1448,11 @@ class SmartEngine:
     def ai_probe(self, seconds):
         """Targeted ROCm probe: only PyTorch's 768x768 FP16 matmul (the one kernel that failed under undervolt in the
         2026-11-22 diagnosis), ~400 runs/s with sync + 2 ms. Same platform call as the AI soak, switched by env var."""
-        os.environ["RDNA4_AI_PROBE"] = "1"
+        os.environ["RDNA3_AI_PROBE"] = "1"
         try:
             return self.p.smart_ai_soak(seconds)
         finally:
-            os.environ.pop("RDNA4_AI_PROBE", None)
+            os.environ.pop("RDNA3_AI_PROBE", None)
 
     def ai_edge_probe(self, uv):
         """With ROCm + PyTorch: short AI checks (15 s) in 10 mV steps up from the reserve value before hardening, so the
@@ -1489,7 +1491,7 @@ class SmartEngine:
 
     def diag_native(self, uv):
         """The AI soak found an error the voltage search did not see. Re-run the native FP16 matrix tests at exactly this
-        voltage and log whether they detect it, so every log shows if rdna4_stress is still blind somewhere."""
+        voltage and log whether they detect it, so every log shows if rdna3_stress is still blind somewhere."""
         if self.diag_left <= 0 or "--no-mat" in self.mat_args:
             return
         self.diag_left -= 1
@@ -1504,7 +1506,7 @@ class SmartEngine:
             if r["verdict"] in ("fail", "crash"):
                 hits.append(test)
         self.log(f"    [diag] native FP16 matrix tests at {uv} mV after the AI-soak error: "
-                 + (f"DETECTED ({', '.join(hits)})" if hits else "not detected (rdna4_stress blind here - please share this log)"))
+                 + (f"DETECTED ({', '.join(hits)})" if hits else "not detected (rdna3_stress blind here - please share this log)"))
         prof = self.load_profile()
         self.save_profile(diag_seen=int(prof.get("diag_seen", 0)) + 1, diag_hit=int(prof.get("diag_hit", 0)) + (1 if hits else 0))
 
@@ -1767,7 +1769,7 @@ class SmartEngine:
                  f"(was {ref['gflops'] / max(1.0, ref['power_w']):.2f}; {len(pts)} points measured, {len(front)} Pareto-optimal).")
 
     def _hot_power_fallback(self, g, base_off, measure, setp):
-        """v3.5.19 (Reddit staticm00nlight, v3.5.18 Quiet & cool / Standard, RX 9070 XT at >94 °C hotspot): the reference
+        """Finding (v3.5.19): the reference
         reading at 0 % hit the hotspot limit even with the fans at full speed, so the goal optimizer kept 0 % – the one
         goal that exists to make the card cooler did nothing. A card that reaches the limit at the factory power limit
         is exactly the case a lower limit fixes: walk down the goal's power-limit grid (at the current max clock) and take
@@ -1924,7 +1926,7 @@ class SmartEngine:
                 self.log(f"Card profile: hardening needed +{learned} mV last time -> starting it at {final_uv} mV "
                          f"(+{pre} mV, 4 mV deeper than last time's result).")
         # Safety net (v3.5.7): the native tests found NO error down to the preset floor and there is no AI judge. Real logs
-        # (RX 9070 XT, 4 runs): native clean to -125 mV, AI soak wrong results down to -93 mV. A floor reached without
+        # (finding: native tests clean to the floor while the AI soak already returned wrong results). A floor reached without
         # any error is no edge – keep a calibrated extra reserve until the native tests see the AI edge themselves.
         if not self.cfg.get("ai_s") and b2 <= self.uv_floor + 2 and not pre_used:
             extra = NO_AI_EXTRA_MV.get(self.mode, 30)

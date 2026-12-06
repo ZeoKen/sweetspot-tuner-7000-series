@@ -1,19 +1,13 @@
 """Offline test of smart_engine.py with a simulated GPU (no hardware needed).
-Usage: python tests/run_sim.py <rock_solid|balanced|aggressive> [seed]   (Windows + Linux/macOS)"""
+Usage: python tests/run_sim.py <rock_solid|balanced|aggressive> [seed]   (Windows)"""
 import json, os, sys, threading, random, tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 import smart_engine as se
 d = os.path.join(tempfile.gettempdir(), "sweetspot_sim_work"); os.makedirs(d, exist_ok=True)
-if os.name == "nt":
-    w = os.path.join(d, "rdna4_stress.bat")
-    with open(w, "w", encoding="utf-8") as _f:
-        _f.write(f'@echo off\r\n"{sys.executable}" "{os.path.join(HERE, "fake_stress.py")}" %*\r\n')
-else:
-    w = os.path.join(d, "rdna4_stress")
-    with open(w, "w", encoding="utf-8") as _f:
-        _f.write("#!/bin/sh\nexec python3 " + os.path.join(HERE, "fake_stress.py") + " \"$@\"\n")
-    os.chmod(w, 0o755)
+w = os.path.join(d, "rdna3_stress.bat")
+with open(w, "w", encoding="utf-8") as _f:
+    _f.write(f'@echo off\r\n"{sys.executable}" "{os.path.join(HERE, "fake_stress.py")}" %*\r\n')
 st = {"uv":0,"vram":2425,"pl":0,"cap":None,"cap_off":0}
 def save(): json.dump(st, open(os.path.join(tempfile.gettempdir(), "sweetspot_sim_hw.json"),"w"))
 save()
@@ -21,7 +15,7 @@ class P:
     stop_event = threading.Event()
     def log(self, m): print(m)
     def smart_apply(self, uv, vram, cap):
-        vmax = int(os.environ.get("SIM_VMAX", "99999"))      # driver VRAM maximum (RX 6000/7000 are much lower)
+        vmax = int(os.environ.get("SIM_VMAX", "99999"))      # driver VRAM maximum (the RX 7000 driver maximum is much lower)
         if vram and vram > vmax:
             return False
         st.update(uv=uv, vram=vram, cap=cap, cap_off=((cap - 2565) if cap is not None else 0)); save(); return True

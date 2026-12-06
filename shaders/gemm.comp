@@ -1,8 +1,8 @@
 #version 460
-// RDNA4 Sweet-Spot Tuner – real FP16 GEMM from VRAM on the matrix cores (WMMA), checked against its own first result (MIT).
+// RX 7000 Sweet-Spot Tuner – real FP16 GEMM from VRAM on the matrix cores (WMMA), checked against its own first result (MIT).
 // Compiled in 4 variants (compile_shaders.py): gemm (FP32 accumulate), gemm_t (B column-major -> transposed operand
 // loads), gemm_h (FP16 accumulate – what PyTorch allows by default for FP16 matmuls, "reduced precision reduction"),
-// gemm_ht (both). Diagnosis 2026-11-22 (RX 9070 XT): at -113 mV PyTorch's 768x768 S @ S was wrong in 26/4889 runs
+// gemm_ht (both). Finding under deep undervolt: PyTorch's 768x768 S @ S was occasionally wrong
 // (diff up to 322) while tanh/exp/memory kernels and the 4096 matmul were clean, and FP32-accumulate WMMA tests never
 // failed – the small-GEMM kernel path is the weak spot, so it is replicated here as closely as Vulkan allows.
 //   mode 0: fill A (scale sa) and B (scale sb)    mode 1: C = A @ B (N x N, K = N)    mode 2: compare C with Cref bitwise

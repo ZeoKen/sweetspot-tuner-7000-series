@@ -1,19 +1,18 @@
-// rdna4_aiprobe – the precise AI test of the RDNA 4 Sweet-Spot Tuner, without Python or PyTorch.
+// rdna3_aiprobe – the precise AI test of the RDNA 3 / RX 7000 Sweet-Spot Tuner, without Python or PyTorch.
 //
-// Why it exists: in 7 diagnosis runs on an RX 9070 XT (2026-11-22) exactly one thing computed wrong under undervolt:
-// PyTorch's small FP16 matrix multiply (768x768), which runs on AMD's hipBLASLt library (-113 mV: 26/4889 wrong,
-// -100 mV: ~2-6/6000, -88 mV: ~1/5000, factory 0). Exact Vulkan re-implementations of the same math stayed clean.
+// Why it exists: in diagnosis runs exactly one thing computed wrong under undervolt:
+// PyTorch's small FP16 matrix multiply (768x768), which runs on AMD's hipBLASLt library (wrong results only under deep undervolt,
+// factory 0). Exact Vulkan re-implementations of the same math stayed clean.
 // This program calls the very same library directly: amdhip64 + hipBLASLt from AMD's official ROCm wheels, which the
 // tuner downloads on request into its own "ai_pack" folder (ai_pack.py). Nothing is installed system-wide.
 //
-// Libraries are loaded at run time (LoadLibrary / dlopen), so this file needs no ROCm headers or SDK to build:
-//   Windows: cl /nologo /EHsc /O2 /std:c++17 rdna4_aiprobe.cpp /Fe:rdna4_aiprobe.exe
-//   Linux:   g++ -O2 -std=c++17 rdna4_aiprobe.cpp -ldl -o rdna4_aiprobe
+// Libraries are loaded at run time (LoadLibrary), so this file needs no ROCm headers or SDK to build:
+// Build: cl /nologo /EHsc /O2 /std:c++17 rdna3_aiprobe.cpp /Fe:rdna3_aiprobe.exe
 //
 // v3.5.16: besides FP16 it also runs FP8 (E4M3 in, FP16 out) and INT8 (in, INT32 out) matrices on the same matrix cores
-// (RDNA 4 WMMA) - ComfyUI's newer kernels and FP8/INT8 checkpoints use those paths (suggestion from r/ROCm). A data type
-// whose kernels hipBLASLt cannot find (e.g. RDNA 3 has no FP8) is skipped, FP16 is required.
-// Usage: rdna4_aiprobe --pack <ai_pack dir> [--seconds 60] [--out result.json] [--info]
+// (WMMA) - ComfyUI's newer kernels and FP8/INT8 checkpoints use those paths (suggestion from r/ROCm). A data type
+// whose kernels hipBLASLt cannot find (RDNA 3 has no FP8) is skipped, FP16 is required.
+// Usage: rdna3_aiprobe --pack <ai_pack dir> [--seconds 60] [--out result.json] [--info]
 // Output: one JSON line {"ok":..,"reason":..,"cycles":..,"seconds":..,"device":..}; exit 0 = clean, 2 = wrong result,
 //         3 = not usable (library missing, no GPU, ...). Same contract as ai_stress.py.
 // License: MIT (same as the tuner).
@@ -26,20 +25,12 @@
 #include <string>
 #include <thread>
 #include <vector>
-#ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 typedef HMODULE lib_t;
 static lib_t open_lib(const std::string& p) { return LoadLibraryExA(p.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH); }
 static void* sym(lib_t l, const char* n) { return (void*)GetProcAddress(l, n); }
 static const char* SEP = "\\";
-#else
-#include <dlfcn.h>
-typedef void* lib_t;
-static lib_t open_lib(const std::string& p) { return dlopen(p.c_str(), RTLD_NOW | RTLD_GLOBAL); }
-static void* sym(lib_t l, const char* n) { return dlsym(l, n); }
-static const char* SEP = "/";
-#endif
 
 // ---- the few HIP / hipBLASLt declarations we need (values from hip/library_types.h, hipblas-common.h, hipblaslt.h)
 typedef int hipError_t;
@@ -151,7 +142,6 @@ int main(int argc, char** argv) {
         else if (a == "--gpu" && i + 1 < argc) req_gpu = argv[++i];
     }
     if (pack.empty()) finish(3, false, "--pack missing", 0);
-#ifdef _WIN32
     {   // v3.5.16: Windows sleeps in 15.6 ms steps by default - the "2 ms pause" was really ~16 ms (62 runs/s, the GPU
         // idled at ~800 MHz, owner test 20:33: clean even at -190 mV). 1 ms timer resolution = real 2 ms pauses.
         HMODULE wm = LoadLibraryA("winmm.dll");
@@ -172,13 +162,6 @@ int main(int argc, char** argv) {
             finish(3, false, "the Microsoft Visual C++ runtime is missing - install it from https://aka.ms/vs/17/release/vc_redist.x64.exe", 0);
         finish(3, false, "libhipblaslt.dll not loadable from the AI test pack (error " + std::to_string(err) + ") - set the AI test up again", 0);
     }
-#else
-    std::string core = pack + SEP + "_rocm_sdk_core" + SEP + "lib", libs = pack + SEP + "_rocm_sdk_libraries" + SEP + "lib";
-    lib_t hip = open_lib(core + SEP + "libamdhip64.so.7");
-    if (!hip) finish(3, false, std::string("libamdhip64.so.7 not loadable: ") + dlerror(), 0);
-    lib_t lt = open_lib(libs + SEP + "libhipblaslt.so.1");
-    if (!lt) finish(3, false, std::string("libhipblaslt.so.1 not loadable: ") + dlerror(), 0);
-#endif
     bool okh = load(hip, hipInit_, "hipInit") && load(hip, hipGetDeviceCount_, "hipGetDeviceCount") && load(hip, hipSetDevice_, "hipSetDevice") &&
                load(hip, hipDeviceGetName_, "hipDeviceGetName") && load(hip, hipMalloc_, "hipMalloc") && load(hip, hipFree_, "hipFree") &&
                load(hip, hipMemcpy_, "hipMemcpy") && load(hip, hipDeviceSynchronize_, "hipDeviceSynchronize") &&

@@ -154,7 +154,7 @@ T = {
     'Not now': '暂不',
     'Downloading from AMD …': '正在从 AMD 下载 …',
     'Setting up …': '正在设置 …',
-    'rdna4_aiprobe.exe is missing next to the program – please download the tuner again': '程序旁缺少 rdna4_aiprobe.exe——请重新下载调校器',
+    'rdna3_aiprobe.exe is missing next to the program – please download the tuner again': '程序旁缺少 rdna3_aiprobe.exe——请重新下载调校器',
     'Done – the AI test is ready.': '完成——AI 测试已就绪。',
     'Testing for 10 seconds …': '正在测试 10 秒 …',
     'factory settings': '出厂设置',

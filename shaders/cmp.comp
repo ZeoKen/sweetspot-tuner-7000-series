@@ -1,5 +1,5 @@
 #version 460
-// RDNA4 Sweet-Spot Tuner – compares two buffers word by word (graphics test: frame A vs. frame B) (MIT).
+// RX 7000 Sweet-Spot Tuner – compares two buffers word by word (graphics test: frame A vs. frame B) (MIT).
 layout(local_size_x = 256) in;
 layout(std430, binding = 0) readonly buffer BA { uint a[]; };
 layout(std430, binding = 1) readonly buffer BB { uint b[]; };

@@ -154,7 +154,7 @@ T = {
     'Not now': 'Ahora no',
     'Downloading from AMD …': 'Descargando de AMD …',
     'Setting up …': 'Configurando …',
-    'rdna4_aiprobe.exe is missing next to the program – please download the tuner again': 'Falta rdna4_aiprobe.exe junto al programa – vuelve a descargar el tuner',
+    'rdna3_aiprobe.exe is missing next to the program – please download the tuner again': 'Falta rdna3_aiprobe.exe junto al programa – vuelve a descargar el tuner',
     'Done – the AI test is ready.': 'Listo – la prueba de IA está preparada.',
     'Testing for 10 seconds …': 'Probando durante 10 segundos …',
     'factory settings': 'los valores de fábrica',

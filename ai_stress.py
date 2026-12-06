@@ -92,8 +92,8 @@ def main():
         res["reason"] = f"PyTorch nicht nutzbar: {e}"
         finish(3)
 
-    if os.environ.get("RDNA4_AI_PROBE") == "1":
-        # Gezielte Probe (v3.5.7): Diagnose 2026-11-22 auf einer RX 9070 XT – von allen PyTorch-Kernen rechnete nur die
+    if os.environ.get("RDNA3_AI_PROBE") == "1":
+        # Gezielte Probe (v3.5.7): Befund: von allen PyTorch-Kernen rechnete nur die
         # kleine FP16-Matrixmultiplikation (768x768, hipBLASLt) bei Undervolt falsch (-113 mV: 26/4889, -100 mV: 2-6/6000,
         # -88 mV: ~1/5000), Werkseinstellung fehlerfrei. Diese Probe macht nur das, ~400-mal pro Sekunde, mit
         # Synchronisierung und 2 ms Pause wie der Teillast-Schritt – viel empfindlicher als der volle Soak.

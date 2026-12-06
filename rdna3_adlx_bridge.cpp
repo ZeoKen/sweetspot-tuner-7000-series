@@ -1,3 +1,4 @@
+// rdna3_adlx_bridge – ADLX command-line bridge of the RDNA 3 / RX 7000 Sweet-Spot Tuner (MIT License).
 #include <iostream>
 #include <string>
 #include <vector>
@@ -18,19 +19,19 @@ ADLXHelper g_ADLXHelp;
 
 void PrintUsage() {
     std::cout << "Usage:\n"
-              << "  rdna4_adlx_bridge.exe --list-gpus\n"
-              << "  rdna4_adlx_bridge.exe [--gpu <unique_id|bus:N|idx:N>] --status\n"
-              << "  rdna4_adlx_bridge.exe [--gpu <id>] --set-uv <offset_mv>   (RDNA 3: offset from stock max voltage)\n"
-              << "  rdna4_adlx_bridge.exe [--gpu <id>] --set-vram <freq_mhz> <fast_timing_0_or_1>\n"
-              << "  rdna4_adlx_bridge.exe [--gpu <id>] --set-power <limit_percent>\n"
-              << "  rdna4_adlx_bridge.exe [--gpu <id>] --get-fan\n"
-              << "  rdna4_adlx_bridge.exe [--gpu <id>] --set-fan <zero_rpm_0_or_1> <temp:speed,temp:speed,...>\n"
-              << "  rdna4_adlx_bridge.exe [--gpu <id>] --get-limits\n"
-              << "  rdna4_adlx_bridge.exe [--gpu <id>] --get-applied\n"
-              << "  rdna4_adlx_bridge.exe [--gpu <id>] --monitor <seconds> [interval_ms]\n"
-              << "  rdna4_adlx_bridge.exe [--gpu <id>] --get-clock\n"
-              << "  rdna4_adlx_bridge.exe [--gpu <id>] --set-clock <max_frequency_value>\n"
-              << "  rdna4_adlx_bridge.exe [--gpu <id>] --reset\n";
+              << "  rdna3_adlx_bridge.exe --list-gpus\n"
+              << "  rdna3_adlx_bridge.exe [--gpu <unique_id|bus:N|idx:N>] --status\n"
+              << "  rdna3_adlx_bridge.exe [--gpu <id>] --set-uv <offset_mv>   (RDNA 3: offset from stock max voltage)\n"
+              << "  rdna3_adlx_bridge.exe [--gpu <id>] --set-vram <freq_mhz> <fast_timing_0_or_1>\n"
+              << "  rdna3_adlx_bridge.exe [--gpu <id>] --set-power <limit_percent>\n"
+              << "  rdna3_adlx_bridge.exe [--gpu <id>] --get-fan\n"
+              << "  rdna3_adlx_bridge.exe [--gpu <id>] --set-fan <zero_rpm_0_or_1> <temp:speed,temp:speed,...>\n"
+              << "  rdna3_adlx_bridge.exe [--gpu <id>] --get-limits\n"
+              << "  rdna3_adlx_bridge.exe [--gpu <id>] --get-applied\n"
+              << "  rdna3_adlx_bridge.exe [--gpu <id>] --monitor <seconds> [interval_ms]\n"
+              << "  rdna3_adlx_bridge.exe [--gpu <id>] --get-clock\n"
+              << "  rdna3_adlx_bridge.exe [--gpu <id>] --set-clock <max_frequency_value>\n"
+              << "  rdna3_adlx_bridge.exe [--gpu <id>] --reset\n";
 }
 
 static const char* GpuTypeName(ADLX_GPU_TYPE t) {
@@ -522,7 +523,7 @@ int main(int argc, char* argv[]) {
                 }
                 else if (cmd == "--get-clock" || (cmd == "--set-clock" && cmdArgc == 2)) {
                     // Boost-clock cap (Adrenalin "Max Frequency"). RDNA 3 exposes it as an absolute MHz value; the
-                    // range lets the tuner verify that (a negative minimum would mean an offset-style RDNA 4 card).
+                    // range lets the tuner verify that (a negative minimum would mean an offset-style (non-RDNA 3) card).
                     IADLXInterfacePtr manualGfxIfc;
                     if (ADLX_SUCCEEDED(tuningService->GetManualGFXTuning(gpu, &manualGfxIfc)) && manualGfxIfc != nullptr) {
                         IADLXManualGraphicsTuning2Ptr manualGfx(manualGfxIfc);

@@ -5,7 +5,7 @@ which runs on AMD's hipBLASLt library. This module downloads exactly the parts o
 test needs (HIP runtime, hipBLASLt, the FP16 / FP8 / INT8 kernels for the user's GPU) from AMD's own package server into the tuner's
 "ai_pack" folder. Only the needed files are fetched (HTTP range requests into the wheel archives, ~85 MB instead of
 ~1.3 GB); every file is CRC-checked by zipfile. Nothing is installed system-wide; "Remove" deletes the folder.
-rdna4_aiprobe(.exe) then runs the test natively. Standard library only.
+rdna3_aiprobe(.exe) then runs the test natively. Standard library only.
 
 CLI (for testing):  python ai_pack.py --install [--gpu "AMD Radeon RX 7800 XT"] | --status | --remove
 """
@@ -23,7 +23,7 @@ import zipfile
 ROCM_VERSION = "10.2.0"                                       # pinned: the same build every user gets (reproducible)
 INDEX = "https://stable.repo.amd.com/rocm/whl-next/"          # AMD's official ROCm wheel index (TheRock)
 PACK_FORMAT = 4                                               # 2: + origami.dll; 3: + FP8 / INT8; 4: whole kernel folder
-USER_AGENT = "RDNA4-SweetSpot-Tuner (AI test pack)"
+USER_AGENT = "RX7000-SweetSpot-Tuner (AI test pack)"
 
 # GPU name -> LLVM target. RDNA 3 (RX 7000) is the only supported family.
 _ARCH = [(r"RX\s*7900\s*GRE", "gfx1100"), (r"RX\s*7900|RX\s*7950", "gfx1100"), (r"RX\s*7800|RX\s*7700", "gfx1101"), (r"RX\s*7600|RX\s*7650", "gfx1102")]
@@ -41,7 +41,7 @@ def pack_dir(work_dir):
 
 
 def probe_exe(work_dir):
-    return os.path.join(work_dir, "rdna4_aiprobe.exe" if os.name == "nt" else "rdna4_aiprobe")
+    return os.path.join(work_dir, "rdna3_aiprobe.exe")
 
 
 def status(work_dir):
@@ -120,20 +120,13 @@ def _wheel_url(package, plat):
     return urllib.parse.urljoin(base, pick[-1])
 
 
-def _selection(arch, windows):
+def _selection(arch):
     """Which members of which wheel. Names are relative to site-packages (same layout as a pip install)."""
-    if windows:
-        core = ["_rocm_sdk_core/bin/amdhip64_7.dll", "_rocm_sdk_core/bin/rocm_kpack.dll", "_rocm_sdk_core/bin/amd_comgr.dll"]
-        # import chain: libhipblaslt -> libtensilelite-host -> origami -> amdhip64_7 -> rocm_kpack
-        libs = ["_rocm_sdk_libraries/bin/libhipblaslt.dll", "_rocm_sdk_libraries/bin/libtensilelite-host.dll",
-                "_rocm_sdk_libraries/bin/origami.dll"]
-        libdir = f"_rocm_sdk_libraries/bin/hipblaslt/library/{arch}/"
-    else:   # experimental: same parts from the manylinux wheels
-        core = ["_rocm_sdk_core/lib/libamdhip64.so", "_rocm_sdk_core/lib/librocm_kpack.so", "_rocm_sdk_core/lib/libamd_comgr.so",
-                "_rocm_sdk_core/lib/libhsa-runtime64.so", "_rocm_sdk_core/lib/rocm_sysdeps/"]
-        libs = ["_rocm_sdk_libraries/lib/libhipblaslt.so", "_rocm_sdk_libraries/lib/libtensilelite-host.so",
-                "_rocm_sdk_libraries/lib/liborigami.so"]
-        libdir = f"_rocm_sdk_libraries/lib/hipblaslt/library/{arch}/"
+    core = ["_rocm_sdk_core/bin/amdhip64_7.dll", "_rocm_sdk_core/bin/rocm_kpack.dll", "_rocm_sdk_core/bin/amd_comgr.dll"]
+    # import chain: libhipblaslt -> libtensilelite-host -> origami -> amdhip64_7 -> rocm_kpack
+    libs = ["_rocm_sdk_libraries/bin/libhipblaslt.dll", "_rocm_sdk_libraries/bin/libtensilelite-host.dll",
+            "_rocm_sdk_libraries/bin/origami.dll"]
+    libdir = f"_rocm_sdk_libraries/bin/hipblaslt/library/{arch}/"
 
     def core_pick(n):
         return any(n.startswith(p) for p in core) or ("/share/doc/" in n and "LICENSE" in n.upper())
@@ -154,8 +147,7 @@ def install(work_dir, gpu_name, progress=None, log=print, stop=None):
     arch = arch_for_gpu(gpu_name)
     if not arch:
         return False, f"no AI test pack for this GPU ({gpu_name or 'unknown'}) – RX 7000 only"
-    windows = os.name == "nt"
-    plat = "win_amd64" if windows else "manylinux"
+    plat = "win_amd64"
     final, tmp = pack_dir(work_dir), pack_dir(work_dir) + ".download"
     shutil.rmtree(tmp, ignore_errors=True)
     os.makedirs(tmp, exist_ok=True)
@@ -167,7 +159,7 @@ def install(work_dir, gpu_name, progress=None, log=print, stop=None):
 
     try:
         plan = []
-        for i, (pkg, pick) in enumerate(_selection(arch, windows)):
+        for i, (pkg, pick) in enumerate(_selection(arch)):
             if stop and stop():
                 return False, "cancelled"
             say(0.02 + 0.03 * i, f"Asking AMD's server for {pkg} {ROCM_VERSION} …")
@@ -191,8 +183,6 @@ def install(work_dir, gpu_name, progress=None, log=print, stop=None):
                 files.append(m.filename)
                 done += m.compress_size
                 say(0.10 + 0.88 * done / total, f"Downloading the AI test pack from AMD … {done / 1e6:.0f} / {total / 1e6:.0f} MB")
-        if not windows:
-            _linux_sonames(tmp)
         mb = round(sum(os.path.getsize(os.path.join(tmp, *f.split("/"))) for f in files) / 1e6)
         with open(os.path.join(tmp, "pack.json"), "w", encoding="utf-8") as f:
             json.dump({"format": PACK_FORMAT, "rocm": ROCM_VERSION, "arch": arch, "gpu": gpu_name, "source": INDEX,
@@ -201,7 +191,7 @@ def install(work_dir, gpu_name, progress=None, log=print, stop=None):
             f.write("AI test pack of the RX 7000 Sweet-Spot Tuner.\n"
                     f"Parts of AMD's official ROCm {ROCM_VERSION} wheels (HIP runtime, hipBLASLt and its kernels for {arch}),\n"
                     f"downloaded unchanged from {INDEX}. License texts of the components are in the share/doc folders.\n"
-                    "Used only by rdna4_aiprobe for the AI test. Safe to delete (the tuner can download it again).\n")
+                    "Used only by rdna3_aiprobe for the AI test. Safe to delete (the tuner can download it again).\n")
         shutil.rmtree(final, ignore_errors=True)
         os.replace(tmp, final)
         say(1.0, "AI test pack ready")
@@ -210,20 +200,6 @@ def install(work_dir, gpu_name, progress=None, log=print, stop=None):
         return False, f"download failed: {e}"
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
-
-
-def _linux_sonames(root):
-    """manylinux wheels ship libfoo.so.X.Y.Z – add the .so.N names the probe and the libraries look for."""
-    for d, _dirs, fs in os.walk(root):
-        for f in fs:
-            m = re.match(r"(.+\.so)\.(\d+)(\.\d+)+$", f)
-            if m:
-                link = os.path.join(d, f"{m.group(1)}.{m.group(2)}")
-                if not os.path.exists(link):
-                    try:
-                        os.symlink(f, link)
-                    except OSError:
-                        shutil.copy2(os.path.join(d, f), link)
 
 
 def remove(work_dir):

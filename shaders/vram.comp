@@ -1,5 +1,5 @@
 #version 460
-// RDNA4 Sweet-Spot Tuner – GDDR memory pattern test, executed on the GPU (MIT).
+// RX 7000 Sweet-Spot Tuner – GDDR memory pattern test, executed on the GPU (MIT).
 // op 0 write P, 1 verify P, 2 verify P then write ~P, 3 verify ~P.
 layout(local_size_x = 256) in;
 layout(std430, binding = 0) buffer Data { uint d[]; };

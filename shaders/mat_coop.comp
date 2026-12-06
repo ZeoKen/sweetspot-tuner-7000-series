@@ -1,5 +1,5 @@
 #version 460
-// RDNA4 Sweet-Spot Tuner – FP16 matrix-core stress (WMMA via VK_KHR_cooperative_matrix) with mirror verification (MIT).
+// RX 7000 Sweet-Spot Tuner – FP16 matrix-core stress (WMMA via VK_KHR_cooperative_matrix) with mirror verification (MIT).
 // Mirrors what AI workloads do (tanh(A @ B) chains in FP16): every subgroup owns one 16x16 tile, multiplies it with four
 // fixed B tiles (FP16 in, FP32 accumulate), applies tanh, rounds back to FP16 and repeats `iters` times. Every
 // intermediate FP32 result is folded into a per-lane hash. mode 0 stores the hashes, mode 1 recomputes a permuted tile

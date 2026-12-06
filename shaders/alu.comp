@@ -1,5 +1,5 @@
 #version 460
-// RDNA4 Sweet-Spot Tuner – ALU / LDS stress with mirror verification (MIT).
+// RX 7000 Sweet-Spot Tuner – ALU / LDS stress with mirror verification (MIT).
 // mode 0: every invocation computes K(group, lane) and stores it.
 // mode 1: workgroup g recomputes the block of workgroup (g*perm+offset)%groups and compares bit-exactly.
 // A different CU/SIMD usually recomputes the block, so a marginal voltage shows up as a mismatch long before a crash.

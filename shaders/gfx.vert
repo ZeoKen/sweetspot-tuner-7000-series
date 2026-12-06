@@ -1,5 +1,5 @@
 #version 460
-// RDNA4 Sweet-Spot Tuner – graphics-pipeline stress, vertex stage (MIT). No vertex buffer: every quad is generated
+// RX 7000 Sweet-Spot Tuner – graphics-pipeline stress, vertex stage (MIT). No vertex buffer: every quad is generated
 // from its index – big overlapping "particles" like an explosion (overdraw, blending, rasterizer + ROP load).
 layout(push_constant) uniform PC { uint seed; uint quads; uint iters; uint flags; } pc;
 layout(location = 0) out vec2 uv;

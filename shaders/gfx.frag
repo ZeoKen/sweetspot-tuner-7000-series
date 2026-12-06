@@ -1,5 +1,5 @@
 #version 460
-// RDNA4 Sweet-Spot Tuner – graphics-pipeline stress, fragment stage (MIT): 4 texture taps at different LODs (TMUs,
+// RX 7000 Sweet-Spot Tuner – graphics-pipeline stress, fragment stage (MIT): 4 texture taps at different LODs (TMUs,
 // filtering), a short ALU chain, soft particle falloff; additive blending into an FP16 target (ROPs). Rasterization
 // and blending follow primitive order (Vulkan rule), so two renders of the same frame are bit-identical.
 layout(push_constant) uniform PC { uint seed; uint quads; uint iters; uint flags; } pc;

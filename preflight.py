@@ -1,7 +1,6 @@
 """Pre-flight check: finds programs that falsify GPU tuning measurements and closes them – only after the user
-confirmed it. Shared by Windows (app_ui.py) and Linux (autotuner_linux.py). Standard library only."""
+confirmed it. Used by app_ui.py. Standard library only."""
 import os
-import signal
 import subprocess
 import sys
 import time
@@ -40,7 +39,7 @@ KNOWN = {
 NEVER = {"system", "idle", "dwm", "explorer", "csrss", "winlogon", "services", "lsass", "svchost", "smss", "wininit",
          "fontdrvhost", "sihost", "taskhostw", "ctfmon", "searchhost", "startmenuexperiencehost", "textinputhost",
          "shellexperiencehost", "applicationframehost", "runtimebroker", "rx7000_sweetspot_tuner", "python", "pythonw",
-         "rdna4_stress", "rdna4_adlx_bridge", "xorg", "xwayland", "gnome-shell", "kwin_wayland", "kwin_x11", "plasmashell",
+         "rdna3_stress", "rdna3_adlx_bridge", "xorg", "xwayland", "gnome-shell", "kwin_wayland", "kwin_x11", "plasmashell",
          "systemd", "sddm", "gdm", "radeonsoftware", "amdrsserv", "amdow", "atieclxx", "atiesrxx"}
 
 
@@ -80,49 +79,19 @@ def _windows_vram_mb():
     return use
 
 
-def _linux_processes():
-    procs = []
-    for d in os.listdir("/proc"):
-        if d.isdigit():
-            try:
-                procs.append((int(d), open(f"/proc/{d}/comm").read().strip()))
-            except OSError:
-                pass
-    return procs
-
-
-def _linux_vram_mb(pid):
-    total = 0
-    try:
-        for fd in os.listdir(f"/proc/{pid}/fdinfo"):
-            try:
-                for line in open(f"/proc/{pid}/fdinfo/{fd}"):
-                    if line.startswith("drm-memory-vram:"):
-                        total += int(line.split()[1]) // 1024          # KiB -> MiB
-            except (OSError, ValueError, IndexError):
-                pass
-    except OSError:
-        pass
-    return total
-
-
 def scan():
     """Returns a list of dicts {pid, name, reason, vram_mb} – one entry per program (grouped by name)."""
     me = os.getpid()
     found = {}
-    if os.name == "nt":
-        procs = _windows_processes()
-        vram = _windows_vram_mb()
-    else:
-        procs = _linux_processes()
-        vram = {}
+    procs = _windows_processes()
+    vram = _windows_vram_mb()
     for pid, name in procs:
         if pid == me:
             continue
         n = _norm(name)
         if n in NEVER:
             continue
-        mb = vram.get(pid, 0) if os.name == "nt" else _linux_vram_mb(pid)
+        mb = vram.get(pid, 0)
         reason = KNOWN.get(n)
         if not reason and mb >= VRAM_FLAG_MB:
             reason = f"holds {mb} MB of graphics memory"
@@ -139,44 +108,19 @@ def close(entries, force=False, wait_s=6.0):
     for e in entries:
         for pid in e["pids"]:
             try:
-                if os.name == "nt":
-                    subprocess.run(["taskkill", "/PID", str(pid)] + (["/F"] if force else []), capture_output=True,
-                                   creationflags=CREATE_NO_WINDOW)
-                else:
-                    os.kill(pid, signal.SIGKILL if force else signal.SIGTERM)
+                subprocess.run(["taskkill", "/PID", str(pid)] + (["/F"] if force else []), capture_output=True,
+                               creationflags=CREATE_NO_WINDOW)
             except Exception:
                 pass
     t0 = time.time()
     left = entries
     while time.time() - t0 < wait_s:
         time.sleep(0.5)
-        alive = {pid for pid, _n in (_windows_processes() if os.name == "nt" else _linux_processes())}
+        alive = {pid for pid, _n in _windows_processes()}
         left = [e for e in entries if any(p in alive for p in e["pids"])]
         if not left:
             break
     return [e["name"] for e in left]
-
-
-def cli_prompt(assume_yes=False):
-    """Linux / command-line flow: list, ask, close."""
-    items = scan()
-    if not items:
-        print("[Pre-flight] No interfering programs found.")
-        return True
-    print("[Pre-flight] These programs falsify GPU measurements:")
-    for e in items:
-        print(f"   - {e['name']}: {e['reason']}" + (f" ({e['vram_mb']} MB VRAM)" if e["vram_mb"] else ""))
-    ans = "y" if assume_yes else input("Close them now? Unsaved work in them may be lost. [y/N] ").strip().lower()
-    if ans != "y":
-        print("[Pre-flight] Continuing without closing – results may be less precise.")
-        return True
-    left = close(items)
-    if left:
-        ans = "y" if assume_yes else input(f"Still running: {', '.join(left)}. Force-close? [y/N] ").strip().lower()
-        if ans == "y":
-            left = close([e for e in items if e["name"] in left], force=True)
-    print("[Pre-flight] Done." + (f" Still running: {', '.join(left)}" if left else ""))
-    return True
 
 
 if __name__ == "__main__":

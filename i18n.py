@@ -147,4 +147,4 @@ def name_of(code):
     return dict(LANGS).get(code, code)
 
 
-load(os.environ.get("RDNA4_LANG") or saved_lang() or _system_lang())
+load(os.environ.get("RDNA3_LANG") or saved_lang() or _system_lang())

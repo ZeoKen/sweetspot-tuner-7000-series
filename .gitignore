@@ -9,24 +9,23 @@ telemetry_log*.csv
 ai_stress_result*.json
 boot_canary.lock
 apply_sweetspot.bat
-RDNA4_SweetSpot_Adrenalin.xml
+history/
 Adrenalin_Manuelle_Werte.txt
-rdna4_adlx_bridge_old.exe
+rdna3_adlx_bridge_old.exe
+rdna3_stress_old.exe
+rdna3_aiprobe_old.exe
 *.obj
 
 # binaries are published as release downloads, not in the repository
 *.exe
 release/
 
-# local build output of build_linux.sh / generated logon files
-/rdna4_stress
-/rdna4_aiprobe
+# generated logon files
 # v3.5.15 AI test pack (downloaded from AMD by the app, never committed)
 ai_pack/
 ai_pack.download/
 sweetspot_values*.json
 apply_sweetspot.ps1
-apply_sweetspot_linux.py
 watchdog*.log
 card_profile.json
 boot_canary*.lock
