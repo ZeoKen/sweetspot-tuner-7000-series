@@ -78,9 +78,43 @@ class TestRdna3Units(unittest.TestCase):
         self.assertEqual(hang, {})
         self.assertEqual(e.pl_ceiling, 999)
 
+    def test_watchdog_timeout_in_vram_step_stored_as_vram_limit(self):
+        probe = {"uv": -102, "vram": 2663, "pl": 0, "clk": 0, "stage": "vram", "auto": True,
+                 "test": "applied (between tests)", "t": "", "ts": 1}
+        why = ("CPU core watchdog timeout (WHEA 18, MCA bank 5) – a core waited too long on a device, typically the graphics "
+               "card hanging = system hang; " + WHY_PSU)
+        e, hang = self._guard(why, probe)
+        self.assertEqual(hang.get("vram"), 2663)
+        self.assertEqual(e.vram_max, 2638)
+
+    def _tuner_calls(self, applied):
+        t = autotuner.RDNA4AutoTuner.__new__(autotuner.RDNA4AutoTuner)
+        t.ft = 0
+        t.emit_telemetry = lambda **k: None
+        calls = []
+
+        def bridge(args, quiet=False):
+            calls.append([str(a) for a in args])
+            return dict(applied) if args[0] == "--get-applied" else {"status": "ok"}
+        t.call_bridge = bridge
+        return t, calls
+
+    def test_vram_switch_at_stock_voltage(self):
+        orig = autotuner.VRAM_SWITCH_SETTLE_S
+        autotuner.VRAM_SWITCH_SETTLE_S = 0
+        try:
+            t, calls = self._tuner_calls({"status": "ok", "vram_mhz": 2613, "fast_timing": 0})
+            self.assertTrue(t.smart_apply(-102, 2638, None))
+            self.assertEqual(calls, [["--get-applied"], ["--set-uv", "0"], ["--set-vram", "2638", "0"], ["--set-uv", "-102"]])
+            t, calls = self._tuner_calls({"status": "ok", "vram_mhz": 2638, "fast_timing": 0})
+            self.assertTrue(t.smart_apply(-110, 2638, None))
+            self.assertEqual(calls, [["--get-applied"], ["--set-uv", "-110"]])
+        finally:
+            autotuner.VRAM_SWITCH_SETTLE_S = orig
+
     def test_crash_info_classifies_cpu_whea(self):
         class R:
-            stdout = "KP41 0\nWHEA-CPU 18\nMicrosoft-Windows-WHEA-Logger 18\nEventLog 6008\n"
+            stdout = "KP41 0\nWHEA-WDT 18\nWHEA-CPU 18\nMicrosoft-Windows-WHEA-Logger 18\nEventLog 6008\n"
         t = autotuner.RDNA4AutoTuner.__new__(autotuner.RDNA4AutoTuner)
         orig = autotuner.subprocess.run
         autotuner.subprocess.run = lambda *a, **k: R()
@@ -90,6 +124,7 @@ class TestRdna3Units(unittest.TestCase):
             autotuner.subprocess.run = orig
         self.assertTrue(why.startswith("CPU machine-check error (WHEA 18"), why)
         self.assertIn("hardware error reported (Microsoft-Windows-WHEA-Logger 18)", why)
+        self.assertIn("CPU core watchdog timeout (WHEA 18, MCA bank 5)", why)
 
 
 @unittest.skipIf(os.environ.get("SKIP_SIM") == "1", "SKIP_SIM=1")

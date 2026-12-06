@@ -100,7 +100,7 @@ class TestLogonScript(unittest.TestCase):
         r = self.run_script()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr + self.log_text())
         cmds = self.call_cmds()
-        order = ["--status", "--reset", "--set-power", "--set-uv", "--set-vram", "--set-clock", "--get-applied"]
+        order = ["--status", "--reset", "--set-vram", "--set-power", "--set-uv", "--set-clock", "--get-applied"]
         pos = []
         for c in order:
             self.assertIn(c, cmds)
@@ -140,7 +140,7 @@ class TestLogonScript(unittest.TestCase):
         self.assertEqual(v["bad_logons"], 0)
         self.assertTrue(v["vram_oc"])
         self.assertFalse(v["disabled"])
-        self.assertIn("CPU machine-check", self.log_text())
+        self.assertIn("CPU fault", self.log_text())
         self.assertIn("logon apply verified", self.log_text())
 
     def test_disabled_does_nothing(self):

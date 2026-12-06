@@ -60,6 +60,8 @@ def _ai_python_candidates():
 
 AI_PYTHON_CANDIDATES = _ai_python_candidates()
 AUTOSTART_TASKS = ["RX7000_SweetSpot_AutoApply", "RDNA4_SweetSpot_AutoApply", "RX9070XT_SweetSpot_AutoApply"]
+# v4: seconds the card gets before and after a memory clock change (the GDDR6 retrains; done at the stock core voltage)
+VRAM_SWITCH_SETTLE_S = 1.5
 
 MAX_HOTSPOT_TEMP_C = 94.0
 VRAM_MAX_OFFSET_MHZ = 350
@@ -484,19 +486,27 @@ function UncleanShutdownSince([datetime]$t) {
     if ($ShutdownProbe -in 'crash','cpu') { return $true }
     if ($ShutdownProbe -eq 'clean') { return $false }
     try {
-        $e = @(Get-WinEvent -FilterHashtable @{LogName='System'; StartTime=$t} -ErrorAction SilentlyContinue |
+        $e = @(Get-WinEvent -FilterHashtable @{LogName='System'; Id=41,6008; StartTime=$t} -ErrorAction SilentlyContinue |
                Where-Object { ($_.Id -eq 41 -and $_.ProviderName -match 'Kernel-Power') -or ($_.Id -eq 6008 -and $_.ProviderName -eq 'EventLog') })
         return ($e.Count -gt 0)
     } catch { return $true }
 }
-# fatal CPU machine-check error (WHEA, processor core: the event carries an MCA bank) = the CPU crashed, not the GPU
-function IsCpuMce($e) { [bool](([xml]$e.ToXml()).Event.EventData.Data | Where-Object { $_.Name -eq 'MCABank' }) }
+# WHEA machine checks: a core WATCHDOG TIMEOUT (MCA bank 5 = execution unit on Ryzen, extended error code 0) means a core
+# waited too long on a device - typically the GPU hanging while its settings change; it counts like any other crash.
+# Every other machine check (cache / register parity ...) is a real CPU fault and is never held against the GPU values.
+function IsCpuWdt($e) {
+    $d = ([xml]$e.ToXml()).Event.EventData.Data
+    $b = ($d | Where-Object { $_.Name -eq 'MCABank' }).'#text'
+    $s = ($d | Where-Object { $_.Name -eq 'MciStat' }).'#text'
+    return [bool]($b -eq '5' -and $s -and ((([Convert]::ToUInt64($s.Substring(2), 16)) -shr 16) -band 0x3F) -eq 0)
+}
+function IsCpuFault($e) { [bool](([xml]$e.ToXml()).Event.EventData.Data | Where-Object { $_.Name -eq 'MCABank' }) -and -not (IsCpuWdt $e) }
 function CpuCrashSince([datetime]$t) {
     if ($ShutdownProbe -eq 'cpu') { return $true }
     if ($ShutdownProbe -ne 'auto') { return $false }
     try {
         $e = @(Get-WinEvent -FilterHashtable @{LogName='System'; ProviderName='Microsoft-Windows-WHEA-Logger'; StartTime=$t} -ErrorAction SilentlyContinue |
-               Where-Object { $_.Level -in 1,2 -and (IsCpuMce $_) })
+               Where-Object { $_.Level -in 1,2 -and (IsCpuFault $_) })
         return ($e.Count -gt 0)
     } catch { return $false }
 }
@@ -515,7 +525,7 @@ if (Test-Path $canary) {
         Note "leftover canary (stage $st) without an unexpected shutdown - ignored, not counted"
         Remove-Item $canary -Force -ErrorAction SilentlyContinue
     } elseif (CpuCrashSince $cwhen) {
-        Note "leftover canary (stage $st): Windows logged a CPU machine-check error (WHEA, processor core) - the CPU / system crashed, not the GPU values; not counted (check BIOS PBO / Curve Optimizer and memory overclock)"
+        Note "leftover canary (stage $st): Windows logged a CPU fault (WHEA machine check, not a watchdog timeout) - the CPU / system crashed, not the GPU values; not counted (check BIOS PBO / Curve Optimizer and memory overclock)"
         SetProp 'events_checked' (Get-Date).ToString('o')
         Remove-Item $canary -Force -ErrorAction SilentlyContinue
     } else {
@@ -535,15 +545,15 @@ $healed = $false
 try {
     $since = if ($v.events_checked) { [datetime]::Parse($v.events_checked) } else { [datetime]::Parse($v.last_apply) }
     SetProp 'events_checked' (Get-Date).ToString('o')
-    $ev = @(Get-WinEvent -FilterHashtable @{LogName='System'; StartTime=$since} -ErrorAction SilentlyContinue |
-            Where-Object { ($_.Id -eq 4101 -and $_.ProviderName -eq 'Display') -or
-                           ($_.ProviderName -match 'amdkmdag|amduw' -and $_.Level -in 1,2) -or
-                           ($_.Id -eq 41 -and $_.ProviderName -match 'Kernel-Power') -or
-                           ($_.ProviderName -match 'WHEA' -and $_.Level -in 1,2) })
-    $cpuMce = @($ev | Where-Object { $_.ProviderName -match 'WHEA' -and (IsCpuMce $_) })
+    # filtered by level / id inside the event log service: an unfiltered scan of a weeks-long window took minutes
+    $ev = @(@(Get-WinEvent -FilterHashtable @{LogName='System'; Level=1,2; StartTime=$since} -ErrorAction SilentlyContinue |
+              Where-Object { ($_.ProviderName -match 'amdkmdag|amduw|WHEA') -or ($_.Id -eq 41 -and $_.ProviderName -match 'Kernel-Power') }) +
+            @(Get-WinEvent -FilterHashtable @{LogName='System'; Id=4101; StartTime=$since} -ErrorAction SilentlyContinue |
+              Where-Object { $_.ProviderName -eq 'Display' }))
+    $cpuMce = @($ev | Where-Object { $_.ProviderName -match 'WHEA' -and (IsCpuFault $_) })
     if ($cpuMce.Count -gt 0) {
         # a CPU crash also leaves Kernel-Power 41 - none of these events is held against the GPU values
-        Note ("CPU machine-check error(s) in the event log (" + $cpuMce.Count + "x since last apply) - CPU / system instability, GPU values kept (check BIOS PBO / Curve Optimizer and memory overclock)")
+        Note ("CPU fault(s) in the event log (" + $cpuMce.Count + "x since last apply, WHEA machine check) - CPU / system instability, GPU values kept (check BIOS PBO / Curve Optimizer and memory overclock)")
         $ev = @()
     }
     if ($ev.Count -gt 0 -and ($v.uv_mv -lt 0 -or ($v.vram_oc -and $v.vram_mhz -gt $v.base_vram_mhz))) {
@@ -592,21 +602,22 @@ if ($v.driver -and $drvNow -and ($drvNow -ne $v.driver)) {
     $drvChanged = $true
 }
 
-# 6. power limit + voltage
-Stage 'power_uv'
-if ($v.power_pct -ne 0) { Call @('--set-power', $v.power_pct) | Out-Null }
-$r = Call @('--set-uv', $v.uv_mv)
-if ($r.error) { FailNow "set-uv rejected: $($r.error)" }
-$absMv = $r.readback_mv
-Nap 3
-
-# 7. VRAM
+# 6. VRAM - switched right after the reset, at the STOCK core voltage (owner's RX 7800 XT: every restart came while a new
+# memory clock was applied under an undervolt; the GDDR6 retrains on every memory clock change)
 Stage 'vram'
 if ($v.vram_oc) {
     $r = Call @('--set-vram', $v.vram_mhz, $v.fast_timing)
     if ($r.error) { FailNow "set-vram rejected: $($r.error)" 'vram' }
 }
 Nap 5
+
+# 7. power limit + voltage
+Stage 'power_uv'
+if ($v.power_pct -ne 0) { Call @('--set-power', $v.power_pct) | Out-Null }
+$r = Call @('--set-uv', $v.uv_mv)
+if ($r.error) { FailNow "set-uv rejected: $($r.error)" }
+$absMv = $r.readback_mv
+Nap 3
 
 # 8. clock cap
 Stage 'clock'
@@ -638,7 +649,7 @@ if ($null -eq $applied.PSObject.Properties['error']) {
             Note "readback mismatch ($b): applied = $($applied | ConvertTo-Json -Compress) - re-issuing once"
             switch ($b) {
                 'uv'    { Call @('--set-uv', $v.uv_mv) | Out-Null }
-                'vram'  { Call @('--set-vram', $v.vram_mhz, $v.fast_timing) | Out-Null }
+                'vram'  { Call @('--set-uv', 0) | Out-Null; Nap 2; Call @('--set-vram', $v.vram_mhz, $v.fast_timing) | Out-Null; Nap 2; Call @('--set-uv', $v.uv_mv) | Out-Null }
                 'power' { Call @('--set-power', $v.power_pct) | Out-Null }
                 'clock' { Call @('--set-clock', $v.clock_cap) | Out-Null }
             }
@@ -908,12 +919,19 @@ class RDNA4AutoTuner:
     # incl. CORRECTED hardware errors (WHEA 17/19/47, level 3 = warning – e.g. PCIe link corrections, common on some
     # boards/risers, harmless) and display hot-plug messages (monitors switched off). On such a PC EVERY test "failed"
     # even at 0 mV / factory memory clock, the stress tool was declared unusable, and the result was "NOT STABLE".
-    # v4 (owner's Ryzen 7 5800X3D): a fatal WHEA "Processor Core / Machine Check Exception" is the CPU crashing (its event
-    # carries an MCA bank) – it is never a GPU driver reset or a GPU hardware error, so it is excluded everywhere.
+    # Fatal WHEA machine checks (owner's Ryzen 7 5800X3D + RX 7800 XT, 2026-12-05): all were MCA bank 5 (execution unit on
+    # Ryzen) with extended error code 0 = core WATCHDOG TIMEOUT – a core waited too long on a device. They came only while
+    # the tuner switched the GPU memory clock under an undervolt (a run without VRAM overclock was clean, OCCT CPU+RAM
+    # 60 min clean), so a watchdog timeout is a system hang caused by the GPU step, not a CPU fault. Every OTHER machine
+    # check (cache / register parity, ...) is a real CPU fault and is never held against the GPU.
     _CPU_MCE = "([bool](([xml]$_.ToXml()).Event.EventData.Data | Where-Object { $_.Name -eq 'MCABank' }))"
+    _CPU_WDT = ("(& { $d = ([xml]$_.ToXml()).Event.EventData.Data; "
+                "$b = ($d | Where-Object { $_.Name -eq 'MCABank' }).'#text'; $s = ($d | Where-Object { $_.Name -eq 'MciStat' }).'#text'; "
+                "[bool]($b -eq '5' -and $s -and ((([Convert]::ToUInt64($s.Substring(2),16)) -shr 16) -band 0x3F) -eq 0) })")
+    _CPU_FAULT = "(" + _CPU_MCE + " -and -not " + _CPU_WDT + ")"
     _TDR_FILTER = ("($_.Id -eq 4101 -and $_.ProviderName -eq 'Display') -or "
                    "($_.ProviderName -match 'amdkmdag|amduw' -and $_.Level -in 1,2) -or "
-                   "($_.ProviderName -match 'WHEA' -and $_.Level -in 1,2 -and -not " + _CPU_MCE + ")")
+                   "($_.ProviderName -match 'WHEA' -and $_.Level -in 1,2 -and -not " + _CPU_FAULT + ")")
 
     def _win_events(self, since_seconds, where):
         ps_cmd = (
@@ -936,6 +954,7 @@ class RDNA4AutoTuner:
             "Where-Object { ($_.Id -eq 41 -and $_.ProviderName -match 'Kernel-Power') -or ($_.Id -eq 1001 -and $_.ProviderName -match 'BugCheck') "
             "-or ($_.Id -eq 6008) -or ($_.ProviderName -match 'WHEA' -and $_.Level -in 1,2) -or ($_.Id -eq 4101 -and $_.ProviderName -eq 'Display') } | "
             "Select-Object -First 8 | ForEach-Object { if ($_.Id -eq 41) { 'KP41 ' + ('{0:X}' -f [int64]$_.Properties[0].Value) } "
+            "elseif ($_.ProviderName -match 'WHEA' -and " + self._CPU_WDT + ") { 'WHEA-WDT ' + $_.Id } "
             "elseif ($_.ProviderName -match 'WHEA' -and " + self._CPU_MCE + ") { 'WHEA-CPU ' + $_.Id } "
             "else { $_.ProviderName + ' ' + $_.Id } }"
         )
@@ -955,6 +974,9 @@ class RDNA4AutoTuner:
                 else:
                     gpu = " – GPU driver timeout" if code.upper() in ("116", "117", "141") else ""
                     out.append(f"Kernel-Power 41 after a blue screen (stop code 0x{code}{gpu})")
+            elif l.startswith("WHEA-WDT "):
+                out.insert(0, f"CPU core watchdog timeout (WHEA {l[9:]}, MCA bank 5) – a core waited too long on a device, "
+                              "typically the graphics card hanging = system hang")
             elif l.startswith("WHEA-CPU "):
                 out.insert(0, f"CPU machine-check error (WHEA {l[9:]}, processor core) – the CPU crashed, not the graphics card")
             elif "WHEA" in l:
@@ -981,37 +1003,43 @@ class RDNA4AutoTuner:
                 self.log(f" [i] Windows event log: {key} -> counted as driver reset / hardware error.")
         return n > 0
 
-    def cpu_mce_count(self, days=30):
-        """Fatal CPU machine-check errors (WHEA 18, processor core) in the last `days` days, newest timestamp."""
+    def cpu_mce_counts(self, days=30):
+        """Fatal WHEA machine checks in the last `days` days: (CPU faults, core watchdog timeouts, newest fault timestamp)."""
         ps_cmd = (
             "$e = @(Get-WinEvent -FilterHashtable @{LogName='System'; ProviderName='Microsoft-Windows-WHEA-Logger'; "
             f"StartTime=(Get-Date).AddDays(-{int(days)})}} -ErrorAction SilentlyContinue | "
-            "Where-Object { $_.Level -in 1,2 -and " + self._CPU_MCE + " }); $e.Count; "
-            "$e | Select-Object -First 1 | ForEach-Object { $_.TimeCreated.ToString('yyyy-MM-dd HH:mm') }"
+            "Where-Object { $_.Level -in 1,2 -and " + self._CPU_MCE + " }); "
+            "$f = @($e | Where-Object { -not " + self._CPU_WDT + " }); $f.Count; $e.Count - $f.Count; "
+            "$f | Select-Object -First 1 | ForEach-Object { $_.TimeCreated.ToString('yyyy-MM-dd HH:mm') }"
         )
         res = subprocess.run(["powershell", "-NoProfile", "-Command", ps_cmd], capture_output=True, text=True, timeout=20,
                              creationflags=CREATE_NO_WINDOW)
         lines = [l.strip() for l in (res.stdout or "").splitlines() if l.strip()]
-        return (int(lines[0]) if lines and lines[0].isdigit() else 0), (lines[1] if len(lines) > 1 else "")
+        num = [int(l) for l in lines[:2] if l.isdigit()]
+        return (num[0] if num else 0), (num[1] if len(num) > 1 else 0), (lines[2] if len(lines) > 2 else "")
 
     def preflight_event_log(self):
-        """Before tuning: real driver resets in the last 30 min (card already unstable?), CPU machine-check crashes in the
-        last 30 days (system unstable on its own) and harmless noise that is ignored."""
+        """Before tuning: real driver resets in the last 30 min (card already unstable?), CPU faults / core watchdog
+        timeouts in the last 30 days and harmless noise that is ignored."""
         try:
             n, what = self._win_events(1800, self._TDR_FILTER)
             noise, nw = self._win_events(1800, "($_.ProviderName -match 'Display|WHEA|amdkmdag|amduw') -and -not ("
-                                         + self._TDR_FILTER + ") -and -not ($_.Level -in 1,2 -and " + self._CPU_MCE + ")")
-            cpu, cpu_last = self.cpu_mce_count(30)
+                                         + self._TDR_FILTER + ") -and -not ($_.Level -in 1,2 -and " + self._CPU_FAULT + ")")
+            cpu, wdt, cpu_last = self.cpu_mce_counts(30)
         except Exception:
             return
         if n:
             self.log(f"[!] Windows logged {n} real driver reset(s) / hardware error(s) in the last 30 min BEFORE tuning "
                      f"({'; '.join(what)}). If they happened at factory settings, run More options -> Stability check -> Factory.")
         if cpu:
-            self.log(f"[!] Windows logged {cpu} fatal CPU machine-check error(s) (WHEA 18, processor core) in the last 30 days "
+            self.log(f"[!] Windows logged {cpu} fatal CPU fault(s) (WHEA machine check, processor core) in the last 30 days "
                      f"(latest {cpu_last}). The CPU / system crashes on its own, so a restart during tuning may not be the "
                      "graphics card. Check the BIOS (PBO / Curve Optimizer, memory overclock DOCP / EXPO), CPU temperatures, "
                      "and test the CPU alone (OCCT, y-cruncher) before trusting the GPU results.")
+        if wdt:
+            self.log(f"[i] {wdt} restart(s) with a CPU core watchdog timeout (WHEA 18, MCA bank 5) in the last 30 days – a "
+                     "core waited on a device that stopped answering, typically the graphics card hanging (on an RX 7800 XT: "
+                     "while the memory clock was changed under an undervolt). Not a CPU defect by itself.")
         if noise:
             self.log(f"[i] {noise} harmless Windows events in the last 30 min (corrected hardware errors / display messages, "
                      f"e.g. {'; '.join(nw[:2])}) – ignored, they are not driver resets.")
@@ -1845,11 +1873,26 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
         return off
 
     def smart_apply(self, uv, vram, cap):
-        r = self.call_bridge(["--set-uv", uv], quiet=True)
-        ok = "error" not in r
+        # v4 (owner's RX 7800 XT, 3 restarts 2026-12-05): every restart in the VRAM search came WHILE a new memory clock
+        # was applied with the core at -102 mV (CPU core watchdog timeout = the GPU hung the bus); the same run without
+        # VRAM overclock finished clean. The GDDR6 retrains on every memory clock change, so the switch now happens only
+        # when the memory clock / timing really changes, at the STOCK core voltage, with the card allowed to settle.
+        ok = True
         if vram is not None:
-            rv = self.call_bridge(["--set-vram", vram, self.ft], quiet=True)
-            ok = ok and "error" not in rv          # a rejected VRAM clock must never be "tested" (it would not be set)
+            cur = self.call_bridge(["--get-applied"], quiet=True)
+            try:
+                same = ("error" not in cur and abs(int(cur["vram_mhz"]) - int(vram)) <= 5
+                        and int(cur["fast_timing"]) == int(self.ft))
+            except (KeyError, TypeError, ValueError):
+                same = False
+            if not same:
+                self.call_bridge(["--set-uv", 0], quiet=True)
+                time.sleep(VRAM_SWITCH_SETTLE_S)
+                rv = self.call_bridge(["--set-vram", vram, self.ft], quiet=True)
+                ok = "error" not in rv              # a rejected VRAM clock must never be "tested" (it would not be set)
+                time.sleep(VRAM_SWITCH_SETTLE_S)
+        r = self.call_bridge(["--set-uv", uv], quiet=True)
+        ok = ok and "error" not in r
         if cap is not None:
             self.call_bridge(["--set-clock", cap], quiet=True)
         self.emit_telemetry(uv_mv=uv, vram_mhz=vram or self.state.get("base_vram_mhz"))
