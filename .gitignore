@@ -36,3 +36,6 @@ _internal/
 version_info.txt
 sign_config.bat
 *.pfx
+
+# AMD ADLX SDK, cloned locally for Build_Windows.bat (third-party, never committed)
+/ADLX/
