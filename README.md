@@ -1,8 +1,8 @@
-# RDNA 4 Sweet-Spot Tuner
+# RX 7000 Sweet-Spot Tuner
 
 **SpawnItems** · [spawnitems-group.gitlab.io](https://spawnitems-group.gitlab.io) · MIT License
 
-Automatic undervolt, VRAM clock and power-limit tuning built primarily for **AMD Radeon RX 9070 XT** (also supports **RX 9070** and **RX 9060 XT** on Windows) – Windows desktop app (Dark Mode default + Light Mode toggle) and Linux command line (**Linux: experimental**, not yet confirmed on real hardware – logs welcome). **Experimental:** RDNA 2/3 (RX 6000 / RX 7000, no user report yet) – Windows: *More options → Older cards: RX 6000 / 7000*, Linux: `--experimental-legacy`. Voltage is absolute on these cards (stock + offset); the VRAM search stays inside the driver's limits.
+Automatic undervolt, VRAM clock and power-limit tuning for **AMD Radeon RX 7000 (RDNA 3)** on Windows – tested on an **RX 7800 XT**. Forked from the RDNA 4 Sweet-Spot Tuner (RX 9070 XT); RDNA 4 and RDNA 2 support was removed. On RDNA 3 the voltage setting is an absolute maximum (stock + offset) that shifts the whole voltage curve, idle clocks included, so the tuner also checks a light desktop load. The optional logon auto-apply waits 60 s, applies step by step, reads every value back, runs a 30 s desktop check, and switches itself off after two failed logons. The Linux command line is unchanged from upstream and not tested on RDNA 3.
 
 **No dependencies.** Everything the tuner needs ships in the download or comes with Windows / Linux and the AMD driver. No games, no extra tools, no installers. ROCm + PyTorch are an *optional* extra test.
 
@@ -86,7 +86,7 @@ Author's RX 9070 XT (v3.5.12, Standard, AI soak on): **Max FPS** picked +200 MHz
 
 ## Quick start (Windows)
 1. Download the release ZIP from **Releases** and extract the whole folder (keep `_internal`, `rdna4_stress.exe` and `rdna4_adlx_bridge.exe` next to the tuner). Compare the checksums with `SHA256SUMS.txt` in the release; every release links a VirusTotal scan.
-2. Run `RX9070XT_SweetSpot_Tuner.exe` **as administrator**.
+2. Run `RX7000_SweetSpot_Tuner.exe` **as administrator**.
 3. Choose **Goal** and **Stability**, click **Start tuning**. Stable takes about 20 minutes, Standard about 12, Aggressive about 9. The progress bar is time-planned and runs smoothly to 100 %.
 
 ## Quick start (Linux) – experimental
@@ -100,7 +100,7 @@ sudo python3 autotuner_linux.py --preset stable --goal balanced
 Needs `amdgpu.ppfeaturemask=0xffffffff`. Options: `--list-gpus`, `--gpu <card|bus:N|slot>`, `--preset stable|standard|aggressive`, `--goal performance|balanced|efficiency`, `--power auto|off|manual --power-limit N`, `--no-clock-cap`, `--classic`, `--yes`, `--no-persist`, `--experimental-legacy`, `--reset` (back to factory + remove the boot service).
 
 ## Building from source
-* **Windows:** `Build_Windows.bat` (Visual Studio Build Tools for the two small C++ helpers, Python + PyInstaller for the app). Without MSVC the prebuilt helpers are kept. Since v3.5.9 the app is built as a folder (`RX9070XT_SweetSpot_Tuner.exe` + `_internal`), never UPX-packed, with version information – self-extracting one-file exes are a common false-positive trigger for antivirus heuristics. Optional code signing: a local `sign_config.bat` (not in git) that sets `SIGN_CMD`.
+* **Windows:** `Build_Windows.bat` (Visual Studio Build Tools for the two small C++ helpers, Python + PyInstaller for the app). Without MSVC the prebuilt helpers are kept. Since v3.5.9 the app is built as a folder (`RX7000_SweetSpot_Tuner.exe` + `_internal`), never UPX-packed, with version information – self-extracting one-file exes are a common false-positive trigger for antivirus heuristics. Optional code signing: a local `sign_config.bat` (not in git) that sets `SIGN_CMD`.
 * **Antivirus warning?** Some scanners (e.g. Malwarebytes "Malware.AI") flag new, unsigned tools that need admin rights and change GPU settings. The source is public, the release has SHA-256 checksums and a VirusTotal link, and you can run the app straight from source: `python app_ui.py` as administrator (or `Start_Tuner.bat` in the source folder).
 * **Linux:** `build_linux.sh`.
 * **Shaders** (only when you change `shaders/*.comp`): `python shaders/compile_shaders.py` (needs `glslangValidator`) regenerates `rdna4_stress_spirv.h`.

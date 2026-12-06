@@ -1,4 +1,4 @@
-"""Smart search engine of the RDNA 4 Sweet-Spot Tuner – shared by Windows (autotuner.py) and Linux (autotuner_linux.py).
+"""Smart search engine of the RX 7000 Sweet-Spot Tuner – shared by Windows (autotuner.py) and Linux (autotuner_linux.py).
 
 Idea in one sentence: instead of waiting for a crash, the native test tool `rdna4_stress` counts WRONG RESULTS
 (mirror-verified compute, hardware ray tracing and VRAM patterns). The first wrong bit marks the edge, so the search is
@@ -33,7 +33,7 @@ REQUIRED_PLATFORM_METHODS = (
     "smart_reset",          # smart_reset() -> factory values, then the platform re-applies its power limit if any
     "smart_status",         # smart_status() -> {"power_w", "gpu_mhz", "hotspot_c"} (missing keys allowed)
     "smart_driver_reset_since",  # smart_driver_reset_since(epoch_seconds) -> bool (TDR / amdgpu GPU reset seen)
-    "smart_clock_cap_info",  # -> {"supported": bool, "mode": "offset"|"absolute", "min", "max", "default"} or {}
+    "smart_clock_cap_info",  # -> {"supported": bool, "mode": "absolute", "min", "max", "default"} or {}  (max clock in MHz; absolute only)
     "smart_set_power",      # smart_set_power(pct) -> bool; the platform remembers it and re-applies it after resets
     "smart_measure",        # smart_measure(seconds) -> {"ok", "gflops", "power_w", "clock_mhz"} under a realistic 3D-like cross load
     "smart_ai_soak",        # smart_ai_soak(seconds) -> ("pass"|"fail"|"skip"|"thermal", text)
@@ -45,13 +45,13 @@ REQUIRED_PLATFORM_METHODS = (
 PRESETS = {
     "rock_solid": {"label": "Stable", "screen_s": 12, "confirm_s": 240, "confirm_runs": 2, "uv_guard": 20,
                    "vram_guard": 50, "vram_fill": 90, "vram_soak_min": 3, "preheat_s": 120, "clock_cap": -100, "cold_boost_s": 20, "ai_s": 120,
-                   "rounds": 8, "backoff_mv": 6, "refine_step": 2},
+                   "rounds": 8, "backoff_mv": 6, "refine_step": 2, "desktop_s": 120},
     "balanced": {"label": "Standard", "screen_s": 9, "confirm_s": 120, "confirm_runs": 1, "uv_guard": 12,
                  "vram_guard": 25, "vram_fill": 85, "vram_soak_min": 2, "preheat_s": 90, "clock_cap": -50, "cold_boost_s": 15, "ai_s": 60,
-                 "rounds": 8, "backoff_mv": 5, "refine_step": 2},
+                 "rounds": 8, "backoff_mv": 5, "refine_step": 2, "desktop_s": 60},
     "aggressive": {"label": "Aggressive", "screen_s": 7, "confirm_s": 60, "confirm_runs": 1, "uv_guard": 5,
                    "vram_guard": 10, "vram_fill": 80, "vram_soak_min": 1, "preheat_s": 60, "clock_cap": 0, "cold_boost_s": 10, "ai_s": 0,
-                   "rounds": 6, "backoff_mv": 4, "refine_step": 2},
+                   "rounds": 6, "backoff_mv": 4, "refine_step": 2, "desktop_s": 30},
 }
 MAX_HOTSPOT_C = 94.0
 # v3.5.8 "hot testing" (owner 23:22: components must be hot for the whole test, zero VRAM errors for users). Real log
@@ -75,6 +75,7 @@ STALL_FACTOR = 3.0           # a test running longer than 3x its length + 20 s =
 # load jumps) or the system. Before, every such restart became a permanent "voltage search stops at X+10 mV" in
 # card_profile.json, and a few random restarts ratcheted the result towards 0 mV.
 HANG_UV_MIN_MV = -45         # restarts at -44 mV or milder (e.g. the -20 / -40 mV staircase steps) are not stored as a voltage edge
+GRID_MARGIN_MV = 20         # mV added to the (negative) voltage edge, i.e. moved towards 0 mV, while the power-limit / max-clock grid is measured
 
 
 def stage_estimates(cfg, vram_oc, power_mode):
@@ -86,7 +87,7 @@ def stage_estimates(cfg, vram_oc, power_mode):
             "vram": (c["preheat_s"] * 0.6 + 13 * (VRAM_STEP_S + o) + 2 * (20 + o) + c["vram_soak_min"] * 64) if vram_oc else 0,
             "power": (20 + 10 * (2 * 6 + 3)) if power_mode == "auto" else 0,    # v3.5.12 goal optimizer: ~8 grid + 2 refine points
             "refine": 5 * (c["screen_s"] + o) + 3 * c["screen_s"] + o + (25 if c["ai_s"] else 0),
-            "harden": c["preheat_s"] * 0.3 + c["confirm_runs"] * (c["confirm_s"] + 5) + 15 + c["cold_boost_s"] + o + (c["ai_s"] + 10 + 40 if c["ai_s"] else 0)}   # + AI probe (15-60 s)
+            "harden": c["preheat_s"] * 0.3 + c["confirm_runs"] * (c["confirm_s"] + 5) + 15 + c["cold_boost_s"] + c["desktop_s"] + o + (c["ai_s"] + 10 + 40 if c["ai_s"] else 0)}   # + AI probe (15-60 s)
 
 
 def estimate_seconds(safety_mode, vram_oc=True, power_mode="off"):
@@ -148,6 +149,7 @@ def manual_vram_test(work_dir, minutes, log, reset_since=None, stop=None, fill=8
     return ok
 
 
+# The reserves below (AI edge, no-AI extras) were calibrated on RDNA 4 (RX 9070 XT); provisional on RDNA 3 (RX 7000).
 # Reserve after a MEASURED AI edge (ROCm probe found the first error and the first clean value): small, because the
 # edge is known. Without the AI probe the native tests miss the HIP-only weak spot (2026-11-22 diagnosis: native clean
 # to -125 mV, PyTorch 768 matmul wrong down to ~-85 mV on an RX 9070 XT) -> a larger extra reserve when the native
@@ -160,22 +162,18 @@ NO_AI_EXTRA_MV = {"rock_solid": 35, "balanced": 25, "aggressive": 10}
 # FP16 matrix edge -110 mV + 12 + 12 = -86 mV failed Stellar Blade twice (-87 in v3.5.14); his older -62 mV run was
 # game-stable. Without an AI judge the game edge can sit >24 mV above the pack edge -> doubled (provisional, collect logs).
 NO_AI_PACK_EXTRA_MV = {"rock_solid": 36, "balanced": 24, "aggressive": 12}   # owner 21:44: +25 Standard until the graphics test (rdna4_stress gfx) is validated – Reddit game crashes on v3.4.8
-# v3.5.19 game reserve (Reddit GreenManStrolling, RX 9060 XT, goal Balanced: the tuner gave -50 mV in v3.5.14 AND v3.5.17,
-# Unreal Engine 5 games crashed at -50 and -40 mV, stable at -30 mV): the native tests (and the AI judge) measure compute
-# / AI edges – on the smaller Navi 44 die UE5 (shader-compile bursts + sudden full load) needed 20 mV more than Standard
-# gave. Applied on top of every other reserve, after the AI edge probe. Stable already keeps +20 mV more than Standard
-# (+8 preset reserve, +12 without AI judge) -> only a small extra there. No such report for the RX 9070 (XT) so far.
-# Provisional: collect logs; lower again when the graphics test catches the UE5 edge on its own.
-# v3.5.23 (same user, v3.5.22 run: edge -57 -> result -1 mV): his own tests confirm it – Infinity Nikki (UE5) crashes in
-# menus / on Alt-Tab at -50 mV even with -400 MHz max clock (so not the top boost clock), -20 mV unstable, -10 mV ok. The
-# stacked reserve was right for this card; the FP16 edge (-57 / -74 / -86 in three runs) does not predict this light-load
-# / transition failure. Kept as is.
-NAVI44_GAME_RESERVE_MV = {"rock_solid": 5, "balanced": 20, "aggressive": 10}
+# RDNA 3 game reserve. On RDNA 3 the voltage setting is a maximum voltage that shifts the WHOLE voltage/frequency curve
+# (AMD DH3-020: 1150 -> 1125 mV = -25 mV on the entire curve), so idle, desktop, video and capped / variable game loads lose
+# voltage too. Full-load tests (TechPowerUp RX 7800 XT review: 850-970 mV minimums in short benchmarks, TechPowerUp adds 50 mV
+# itself) do not see that: overclock.net 7800 XT owners report 1080 mV daily-stable, 1025 / 1050 mV crashing Halo and Remnant 2
+# while passing Time Spy; r/AMDHelp: Warframe capped at 144 fps needed 1125 mV, driver timeouts in menus / Alt-Tab.
+# Applied on top of every other reserve, after the AI edge probe. Provisional: recalibrate from owner logs.
+RDNA3_GAME_RESERVE_MV = {"rock_solid": 10, "balanced": 15, "aggressive": 5}
 
 
-def game_reserve_mv(mode, gpu_name):
-    """Extra core-voltage reserve for games (UE5) in mV for a preset and GPU name (only the RX 9060 XT / Navi 44 so far)."""
-    return NAVI44_GAME_RESERVE_MV.get(mode, 20) if "9060" in str(gpu_name or "") else 0
+def game_reserve_mv(mode, gpu_name=None):
+    """Extra core-voltage reserve in mV for light / variable game loads, per preset (gpu_name is accepted and ignored)."""
+    return RDNA3_GAME_RESERVE_MV.get(mode, 15)
 
 
 class SmartEngine:
@@ -216,6 +214,9 @@ class SmartEngine:
         self.goal = goal_cfg or {"label": "Balanced", "pl_mode": "down", "pl_max_pct": 0, "pl_floor_pct": -10, "pl_max_loss": 0.01}
         self.power = int(manual_power) if power_mode == "manual" else 0
         self.pl_result = None
+        self._pl_now = self.power    # power limit (%) currently applied by the engine (for the restart marker)
+        self.pl_ceiling = 999        # highest power limit (%) the grid may use (lowered by hang_guard after a restart)
+        self.clk_ceiling = 9999      # highest max-clock offset (MHz) the grid may use (lowered by hang_guard)
 
     # ------------------------------------------------------------------------------------------ progress
     # The bar must run smoothly and end exactly at the end. The engine therefore keeps a time plan: every stage has
@@ -263,6 +264,16 @@ class SmartEngine:
     def log(self, msg):
         self.p.log(msg)
 
+    def _probe_marker(self, test):
+        return {"uv": int(self.uv or 0), "vram": int(self.vram or 0) if self.vram_oc else 0,
+                "pl": int(self._pl_now or 0), "clk": int(self.cap_mhz or 0), "stage": getattr(self, "stage", None) or "",
+                "auto": self.power_mode == "auto",
+                "test": test, "t": time.strftime("%Y-%m-%d %H:%M"), "ts": int(time.time())}
+
+    def _needs_marker(self):
+        return bool((self.vram_oc and self.vram and self.vram > self.base_vram) or (self.uv or 0) < 0
+                    or int(self._pl_now or 0) > 0 or int(self.cap_mhz or 0) > 0)
+
     def apply(self, uv=None, vram=None):
         if uv is not None:
             self.uv = int(uv)
@@ -270,10 +281,8 @@ class SmartEngine:
             self.vram = int(vram)
         # v3.5.20: the crash in AriGrandeisQT's log came AFTER a test had ended (its marker already removed) – mark the
         # values from the moment they are applied, run() replaces / removes the marker, search() removes a leftover one.
-        if (self.vram_oc and self.vram and self.vram > self.base_vram) or (self.uv or 0) < 0:
-            self.save_profile(probe={"uv": int(self.uv or 0), "vram": int(self.vram or 0) if self.vram_oc else 0,
-                                     "test": "applied (between tests)", "t": time.strftime("%Y-%m-%d %H:%M"),
-                                     "ts": int(time.time())})
+        if self._needs_marker():
+            self.save_profile(probe=self._probe_marker("applied (between tests)"))
         return self.p.smart_apply(self.uv, self.vram if self.vram_oc else None, self.cap)
 
     def run(self, test, seconds, extra=None, label=None, hot=True):
@@ -281,11 +290,11 @@ class SmartEngine:
         the edge): some cards do not report wrong results past their memory / voltage edge – the driver dies and Windows
         cannot recover (black screen, reboot). Then the next run hung at exactly the same step again. A marker with the
         values under test is written to the card profile before every test and removed after it; a marker left over at
-        the next start = that test killed the system (see hang_guard())."""
-        mark = (self.vram_oc and self.vram and self.vram > self.base_vram) or (self.uv or 0) < 0
+        the next start = that test killed the system (see hang_guard()). The marker also carries the power limit, max clock
+        and stage, so a restart at a raised power limit / clock is not blamed on the voltage or the memory."""
+        mark = self._needs_marker()
         if mark:
-            self.save_profile(probe={"uv": int(self.uv or 0), "vram": int(self.vram or 0) if self.vram_oc else 0,
-                                     "test": test, "t": time.strftime("%Y-%m-%d %H:%M"), "ts": int(time.time())})
+            self.save_profile(probe=self._probe_marker(test))
         try:
             return self._run(test, seconds, extra, label, hot)
         finally:
@@ -300,6 +309,8 @@ class SmartEngine:
         hang = dict(prof.get("hang") or {})
         if pr:
             v, u = int(pr.get("vram") or 0), int(pr.get("uv") or 0)
+            auto = bool(pr.get("auto"))  # old markers without the key count as not auto
+            pl, clk, stg = (int(pr.get("pl") or 0), int(pr.get("clk") or 0), str(pr.get("stage") or "")) if auto else (0, 0, "")
             self.log(f"[!] The last tuning run ended in the middle of a test ({pr.get('test')} at {u} mV | {v or 'factory'} MHz, "
                      f"{pr.get('t')}) – the PC restarted, hung or went black.")
             why = ""
@@ -312,7 +323,15 @@ class SmartEngine:
             if why:
                 self.log(f"    -> Windows event log: {why}")
             restarts = int(prof.get("restarts") or 0) + 1
-            if v and v > self.base_vram:
+            why_l = why.lower()
+            if (pl > 0 or clk > 0) and "hardware error" not in why_l and (stg == "power" or "sudden power-off" in why_l):
+                if pl > 0:
+                    hang["pl"] = min(int(hang.get("pl") or 999), pl)
+                if clk > 0:
+                    hang["clk"] = min(int(hang.get("clk") or 9999), clk)
+                self.log(f"    -> restart at +{pl} % power limit / +{clk} MHz max clock: stored as a power-limit / clock ceiling "
+                         "(load-jump power peaks or PSU protection), not as a voltage or memory limit.")
+            elif v and v > self.base_vram:
                 hang["vram"] = min(int(hang.get("vram") or 99999), v)
                 self.log("    -> this memory clock is now treated as unsafe on this card.")
             elif u <= HANG_UV_MIN_MV:
@@ -347,6 +366,12 @@ class SmartEngine:
                 self.uv_floor = floor
                 self.log(f"    -> voltage search stops at {self.uv_floor} mV ({hang['uv']} mV hung this system before; "
                          "delete card_profile.json to forget it).")
+        if hang.get("pl"):
+            self.pl_ceiling = int(hang["pl"]) - 5
+            self.log(f"    -> power-limit search stays at or below {self.pl_ceiling:+d} % (delete card_profile.json to forget it).")
+        if hang.get("clk"):
+            self.clk_ceiling = int(hang["clk"]) - 100
+            self.log(f"    -> max-clock search stays at or below {self.clk_ceiling:+d} MHz (delete card_profile.json to forget it).")
 
     def _run(self, test, seconds, extra=None, label=None, hot=True):
         """Run rdna4_stress and watch the GPU meanwhile. Returns a dict with 'verdict':
@@ -624,11 +649,8 @@ class SmartEngine:
                 self.log(f"Boost limit = stock: tuned clock {clk} MHz vs stock {stock} MHz – OK (cap {self.cap_mhz:+d} MHz).")
                 return
             want = int(self.cap_mhz or 0) - int(round(over / 10.0) * 10)
-            if info.get("mode") == "offset":
-                val = max(int(info.get("min", want)), want)
-            else:
-                val = int(info.get("default", 0)) + want
-                val = max(int(info.get("min", val)), min(int(info.get("max", val)), val))
+            val = int(info.get("default", 0)) + want
+            val = max(int(info.get("min", val)), min(int(info.get("max", val)), val))
             self.cap, self.cap_mhz = val, want
             self.log(f"Boost limit = stock: tuned clock {clk} MHz is {over} MHz above stock -> max-frequency offset {want:+d} MHz.")
         self.apply(uv, vram)
@@ -642,11 +664,8 @@ class SmartEngine:
         if not info.get("supported"):
             self.log("Boost-clock cap: not available on this GPU/driver – skipped.")
             return
-        if info.get("mode") == "offset":
-            val = max(int(info.get("min", want)), want)
-        else:
-            val = int(info.get("default", 0)) + want
-            val = max(int(info.get("min", val)), min(int(info.get("max", val)), val))
+        val = int(info.get("default", 0)) + want
+        val = max(int(info.get("min", val)), min(int(info.get("max", val)), val))
         self.cap, self.cap_mhz = val, want
         self.apply()
         self.log(f"Boost-clock cap: {want:+d} MHz on the highest boost bin – light-load spikes (menus, cutscenes) are "
@@ -1314,7 +1333,7 @@ class SmartEngine:
                      f"{' | cap %+d MHz' % self.cap_mhz if self.cap is not None else ''} -> "
                      f"{cfg['confirm_runs']}x {cfg['confirm_s']} s full suite, cold boost"
                      f"{', AI soak' if cfg['ai_s'] else ''}...")
-            verdict, why, mem = "pass", "", False
+            verdict, why, mem, light = "pass", "", False, False
             pr = self.preheat(f"hardening round {rnd}")      # every judge of the round runs on the hot card (v3.5.8)
             if pr["verdict"] not in ("pass", "aborted"):
                 verdict, why = pr["verdict"], "preheat: " + self.short(pr)
@@ -1351,6 +1370,12 @@ class SmartEngine:
                 if r["verdict"] != "pass":
                     verdict, why = r["verdict"], self.short(r)
             if verdict == "pass":
+                r = self.run("desktop", cfg["desktop_s"], hot=False)
+                self.log(f"    -> desktop / idle: {self.short(r)}")
+                if r["verdict"] != "pass":
+                    verdict, why = r["verdict"], self.short(r)
+                    light = True      # light-load failure = the voltage curve (core voltage), never VRAM / power limit / clock
+            if verdict == "pass":
                 self.log(f"[OK] Hardening round {rnd} passed – zero errors under every load pattern.")
                 return uv, vram
             if verdict == "thermal":
@@ -1376,8 +1401,22 @@ class SmartEngine:
             c = self.cfg
             # v3.5.9: a repeated round also preheats again and runs the AI probe/soak – count it, otherwise the
             # remaining time hits 0 and the app showed "wrapping up" for 20+ minutes (Reddit, jamexman)
-            self.est["harden"] += (c["confirm_runs"] * (c["confirm_s"] + 5) + c["cold_boost_s"] + 45 + c["preheat_s"] * 0.6
+            self.est["harden"] += (c["confirm_runs"] * (c["confirm_s"] + 5) + c["cold_boost_s"] + c["desktop_s"] + 45 + c["preheat_s"] * 0.6
                                    + ((c["ai_s"] + 60) if c["ai_s"] else 0))
+            if verdict == "crash" and not light and self.power_mode == "auto" and (int(self.power or 0) > 0 or int(self.cap_mhz or 0) > 0):
+                if int(self.power or 0) > 0:
+                    new = max(0, int(self.power) - 5)
+                    if self.p.smart_set_power(new):
+                        self.power = self._pl_now = new
+                        if self.pl_result:
+                            self.pl_result["pct"] = new
+                if int(self.cap_mhz or 0) > 0:
+                    off = max(0, int(self.cap_mhz) - 100)
+                    self.cap, self.cap_mhz = self.clock_value(off), off
+                    if self.pl_result:
+                        self.pl_result["clock_off"] = off
+                self.log(f" -> crash at a raised power limit / clock: back to {int(self.power or 0):+d} % | {int(self.cap_mhz or 0):+d} MHz (voltage unchanged this round)")
+                continue
             if mem and self.vram_oc and vram > self.base_vram:
                 vram = max(self.base_vram, vram - 15)
                 self.log(f" -> memory errors: VRAM back to {vram} MHz")
@@ -1473,10 +1512,8 @@ class SmartEngine:
         return g
 
     def clock_value(self, off):
-        """Driver value for a max-frequency offset in MHz (offset mode on RDNA 4, absolute max clock on RDNA 2/3)."""
+        """Driver value for a max-frequency offset in MHz (absolute max clock: stock default + offset, clamped to the driver range)."""
         info = self._clk_info
-        if info.get("mode") == "offset":
-            return max(int(info.get("min", off)), min(int(info.get("max", off)), off))
         val = int(info.get("default", 0)) + off
         return max(int(info.get("min", val)), min(int(info.get("max", val)), val))
 
@@ -1498,6 +1535,7 @@ class SmartEngine:
         quieter point (less power) – or, for Balanced, the faster one. All final values are re-checked afterwards: voltage
         edge at the final clock / power limit (step 4, may only move up) and the hardening incl. cold boost."""
         g = self.goal_plan()
+        pl_grid = [p for p in g["pl_grid"] if int(p) <= self.pl_ceiling] or [0]
         if self.power_mode != "auto":
             self.log("Power limit: " + ("driver default (off)." if self.power_mode == "off" else f"{self.power:+d} % (manual)."))
             return
@@ -1510,10 +1548,10 @@ class SmartEngine:
         offs = [base_off]
         if self._clk_info.get("supported"):
             allow_up = base_off == 0 and not getattr(self, "boost_limit_stock", False)
-            hi = int(self._clk_info.get("max", 0)) if self._clk_info.get("mode") == "offset" else 300
+            hi = max(0, min(300, int(self._clk_info.get("max", 0)) - int(self._clk_info.get("default", 0))))
             for o in g["clock_grid"]:
                 o = int(o)
-                if o > 0 and (not allow_up or o > hi):
+                if o > 0 and (not allow_up or o > hi or o > self.clk_ceiling):
                     continue
                 o = min(o, base_off) if o <= 0 else o
                 if o not in offs:
@@ -1522,12 +1560,13 @@ class SmartEngine:
         names = {"perf": "maximum speed", "edp": "best speed² per watt (energy-delay product)", "eff": "best speed per watt"}
         self.log(f"Goal optimizer ({g['label']}): {names.get(obj, obj)}"
                  + (f", at most {max_loss * 100:.0f} % slower" if max_loss else "")
-                 + f" – power limit {', '.join('%+d %%' % p for p in g['pl_grid'])} x max clock "
+                 + f" – power limit {', '.join('%+d %%' % p for p in pl_grid)} x max clock "
                  + ", ".join("%+d MHz" % o for o in offs) + "...")
 
         def setp(pct, off):
             if not self.p.smart_set_power(pct):
                 return None
+            self._pl_now = pct
             if self._clk_info.get("supported") and (off != base_off or self.cap is not None):
                 self.cap, self.cap_mhz = self.clock_value(off), off
             self.apply()
@@ -1587,6 +1626,7 @@ class SmartEngine:
                      + (" (card too hot even with the fans at full speed)" if getattr(self, "_goal_hot_retry", False) else "")
                      + " – staying at 0 % / factory clock limit.")
             self.p.smart_set_power(0)
+            self._pl_now = 0
             self.apply()
             return
         self.log(f"    -> reference 0 % | {base_off:+d} MHz: {ref['gflops']:.1f} GFLOPS | {ref['clock_mhz']} MHz at {ref['power_w']:.0f} W")
@@ -1598,7 +1638,7 @@ class SmartEngine:
 
         for off in offs:
             best_here = None
-            for pct in g["pl_grid"]:
+            for pct in pl_grid:
                 if self.stopped():
                     break
                 if (pct, off) in pts:
@@ -1648,7 +1688,7 @@ class SmartEngine:
         # so bisect the offset towards it (2 extra points); Max FPS tries one more +100 MHz step while it still pays.
         if self._clk_info.get("supported") and not self.stopped():
             pct0, off0 = pick
-            hi = int(self._clk_info.get("max", 0)) if self._clk_info.get("mode") == "offset" else 300
+            hi = max(0, min(300, int(self._clk_info.get("max", 0)) - int(self._clk_info.get("default", 0))))
             if obj in ("eff", "edp"):
                 better = [k for k, m in pts.items() if k[1] < off0 and k not in feas and score(m) > score(pts[pick])]
                 if better:
@@ -1678,7 +1718,7 @@ class SmartEngine:
                                 pick = (pct0, mid)
                         else:
                             hi_off = mid
-            elif obj == "perf" and off0 > 0 and off0 == max(k[1] for k in pts) and off0 + 100 <= min(hi, 300):
+            elif obj == "perf" and off0 > 0 and off0 == max(k[1] for k in pts) and off0 + 100 <= min(hi, self.clk_ceiling):
                 prev = [m["gflops"] for k, m in pts.items() if k[1] < off0]
                 if prev and pts[pick]["gflops"] >= max(prev) * 1.01:
                     nxt = off0 + 100
@@ -1695,7 +1735,8 @@ class SmartEngine:
                             self.apply()
         pct, off = pick
         best_m = pts[pick]
-        self.p.smart_set_power(pct)
+        if self.p.smart_set_power(pct):
+            self._pl_now = pct
         if self._clk_info.get("supported") and (off != base_off or self.cap is not None):
             self.cap, self.cap_mhz = self.clock_value(off), off
         self.apply()
@@ -1737,11 +1778,12 @@ class SmartEngine:
         if pick is None:
             self.log("[!] Goal optimizer: the driver accepts no lower power limit – staying at 0 %. Improve airflow / fan curve.")
             self.p.smart_set_power(0)
+            self._pl_now = 0
             self.apply()
             return
         self.p.smart_set_power(pick)
         self.apply()
-        self.power = pick
+        self.power = self._pl_now = pick
         self.pl_result = {"pct": pick, "pwr0": 0, "pwr": int(pick_m["power_w"]) if pick_m else 0, "loss": 0.0,
                           "clock_off": base_off, "objective": g.get("objective"), "points": 0, "thermal": True}
         self.log(f"[OK] {g['label']}: power limit {pick:+d} % – chosen because the card is too hot at 0 %"
@@ -1816,7 +1858,7 @@ class SmartEngine:
                 self.core_soak_min = max(getattr(self, "core_soak_min", -999), hold)
             self.vram = vram
         # 4. power limit (goal-aware) at the current values (+10 mV core headroom)
-        self.apply(max(min(0, b + 10), self.core_floor(vram) or -999), vram)
+        self.apply(max(min(0, b + GRID_MARGIN_MV), self.core_floor(vram) or -999), vram)
         self.enter("power")
         self.log("Step 3/4: power limit + max clock for the goal...")
         self.search_power()
@@ -1877,12 +1919,12 @@ class SmartEngine:
             self.log(f"Combined memory + graphics load needed at least {floor_core} mV -> final voltage {final_uv} -> {floor_core} mV.")
             final_uv = floor_core
         final_uv = self.ai_edge_probe(final_uv)
-        game_add = game_reserve_mv(self.mode, self.gpu_name) if final_uv < 0 else 0
+        game_add = game_reserve_mv(self.mode) if final_uv < 0 else 0
         if game_add:
             before = final_uv
             final_uv = min(0, final_uv + game_add)
-            self.log(f"Game reserve (RX 9060 XT, {cfg['label']}): {before} mV + {game_add} mV = {final_uv} mV – on a user's "
-                     "RX 9060 XT Unreal Engine 5 games needed 20 mV more than the tested edge + Standard reserve.")
+            self.log(f"Game reserve (RX 7000: the voltage setting shifts the whole curve – light loads / menus): "
+                     f"{before} mV + {game_add} mV = {final_uv} mV.")
         self.limit_boost_to_stock(final_uv, vram)
         # v3.5.11 (owner logs 11:12 Standard vs 12:45 Maximum): Standard ended at -67 mV although its hot VRAM soak only
         # ran with the core at -65 mV; Maximum then showed that this card fails the same combined load at -67 mV. Any final

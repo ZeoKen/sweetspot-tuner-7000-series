@@ -8,7 +8,7 @@
 // The Vulkan headers are vendored in third_party/vulkan (Apache-2.0 OR MIT), the shaders are pre-compiled into
 // rdna4_stress_spirv.h (see shaders/compile_shaders.py). Builds with MSVC, MinGW, GCC and Clang.
 //
-// Usage:  rdna4_stress --test <info|selfcheck|screen|suite|alu|boost|transient|resonance|stutter|rt|vram|mat|matjump>
+// Usage:  rdna4_stress --test <info|selfcheck|screen|suite|alu|boost|transient|desktop|resonance|stutter|rt|vram|mat|matjump>
 //                      [--seconds N] [--load PCT] [--fill PCT] [--fill-gb GB] [--focus HZ] [--seed N]
 //                      [--no-rt] [--no-mat] [--mat-f16] [--keep-going] [--rt-tris N] [--quiet]
 // (also --test matfull: sustained FP16 matrix full load; --test gemm / gemmfull: real FP16 GEMM from VRAM on the matrix
@@ -17,7 +17,9 @@
 //  with 2 ms gaps, full->partial at high clock (diagnosis 2026-11-22: THIS is where AI work failed first);
 //  --test gfx / gfxburst: graphics pipeline (rasterizer, ROPs/blending, textures, depth) – frame rendered twice and
 //  compared bit by bit; gfxburst = game-like light frames at high clock, then sudden 'explosion' frames; --no-gfx;
-//  --test aicycle: the AI soak's cycle order – full load, load jumps, THEN partial load while the clock is still high)
+//  --test aicycle: the AI soak's cycle order – full load, load jumps, THEN partial load while the clock is still high;
+//  --test desktop: idle (GPU drops to its idle DPM state) -> light 60 fps frames -> occasional short spike; an undervolt
+//  on RDNA 3 shifts the whole voltage/frequency curve, so this is where idle/desktop/video instability shows up)
 // mat / matjump: FP16 matrix chains like AI workloads (tanh(A@B)), on the matrix cores (WMMA, VK_KHR_cooperative_matrix)
 // when the driver offers them, else packed FP16 FMA. "mat" = partial load with 2 ms gaps, "matjump" = full-load bursts
 // after pauses of 4..600 ms. These are the load patterns where too-low voltage shows up first in AI / video work.
@@ -48,7 +50,7 @@
 #include <thread>
 #include <vector>
 
-static const char* TOOL_VERSION = "1.8.3";
+static const char* TOOL_VERSION = "1.9.0";
 
 // ------------------------------------------------------------------------------------------------ small helpers
 using Clock = std::chrono::steady_clock;
@@ -1358,6 +1360,28 @@ static void t_transient(double seconds) {
         }
     }
 }
+// desktop / light load: real idle gaps (GPU falls back to its idle DPM state), light 60 fps frames, occasional spikes
+static void t_desktop(double seconds) {
+    double t_end = now_s() + seconds;
+    uint32_t gl = std::max(1u, C.cus / 16);
+    int k = 0;
+    while (!should_stop(t_end)) {
+        wait_until(std::min(t_end, now_s() + 0.3 + 2.2 * rnd01()));                         // idle
+        double l_end = std::min(t_end, now_s() + 0.4 + 1.1 * rnd01());                      // light phase
+        while (now_s() < l_end && !should_stop(t_end)) {
+            if (X.ready) X.run(X.quads_for(0.2), 2, "desktop frame");
+            else A.run(gl, A.iters_for(gl, 1), "desktop frame");
+            wait_until(now_s() + 0.0167);
+        }
+        if (k++ % 4 == 3) {                                                                 // short spike
+            double s_end = std::min(t_end, now_s() + 0.15 + 0.25 * rnd01());
+            while (now_s() < s_end && !should_stop(t_end)) {
+                if (X.ready) X.run(X.quads_for(8), 16, "desktop spike");
+                else A.run(A.full_groups, A.iters_for(A.full_groups, 8), "desktop spike");
+            }
+        }
+    }
+}
 static void t_stutter(double seconds) {
     uint32_t it_s = A.iters_for(1, 0.3), gf = A.full_groups;
     double t_end = now_s() + seconds;
@@ -1523,7 +1547,7 @@ int main(int argc, char** argv) {
     auto part = [&](const char* name, double secs, auto fn) {
         uint64_t e0 = total_errors();
         std::string n = name;
-        bool heavy = n == "gfx" || n == "alu" || n == "vram" || n == "matfull" || n == "gemmfull" || n == "trans";
+        bool heavy = n == "gfx" || n == "alu" || n == "vram" || n == "matfull" || n == "gemmfull" || n == "trans" || n == "desktop";
         if (!O.hot || heavy) {
             uint64_t h0 = g_heat_err;
             fn(secs);
@@ -1551,6 +1575,7 @@ int main(int argc, char** argv) {
     if (t == "alu") part("alu", s, [](double x) { t_steady(x, O.load); });
     else if (t == "boost") part("boost", s, t_boost);
     else if (t == "transient") part("transient", s, t_transient);
+    else if (t == "desktop") part("desktop", s, t_desktop);
     else if (t == "stutter") part("stutter", s, t_stutter);
     else if (t == "resonance") part("resonance", s, t_resonance);
     else if (t == "rt") { if (!R.ready) { g_res.ok = false; g_res.note = "ray tracing not supported by this GPU/driver"; finish(3); } part("rt", s, t_rt); }
@@ -1595,7 +1620,7 @@ int main(int argc, char** argv) {
         int k = 0;
         while (now_s() < t_end && (O.keep_going || total_errors() == 0)) {
             double left = std::min(slice, t_end - now_s());
-            switch (k++ % 24) {   // aicycle gets 3 of 15 slices (it found nothing alone at idle clocks)
+            switch (k++ % 25) {   // aicycle gets 3 of 15 slices (it found nothing alone at idle clocks)
                 case 0: part("boost", left, t_boost); break;
                 case 1: part("transient", left, t_transient); break;
                 case 2: part("resonance", left, t_resonance); break;
@@ -1614,6 +1639,7 @@ int main(int argc, char** argv) {
                 case 18: case 19: case 20: part("gemmsmall", left, t_gemm_small); break;
                 case 21: case 22: if (X.ready) part("gfxburst", left, t_gfx_burst); else part("boost", left, t_boost); break;
                 case 23: if (X.ready) part("gfx", left, t_gfx); else part("transient", left, t_transient); break;
+                case 24: part("desktop", left, t_desktop); break;
             }
         }
     } else fail_init("unknown --test " + t);

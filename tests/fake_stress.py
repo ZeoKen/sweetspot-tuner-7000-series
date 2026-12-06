@@ -4,7 +4,7 @@ import json, os, sys, random, time, tempfile
 st = json.load(open(os.path.join(tempfile.gettempdir(), "sweetspot_sim_hw.json")))
 a = sys.argv; t = a[a.index("--test")+1]; sec = float(a[a.index("--seconds")+1])
 uv, vram, pl = st["uv"], st["vram"], st["pl"]
-edge = -78 + (4 if pl < 0 else 0) + (st["cap"] or 0) * -0.08   # cap -100 -> edge 8 mV shallower (-70 mV)
+edge = -95 + (4 if pl < 0 else 0) + st.get("cap_off", 0) * -0.08   # cap +100 -> edge 8 mV shallower
 vedge = 2720
 p_fail = 0.0
 if uv < edge: p_fail = min(1.0, 0.25 + (edge - uv) * 0.2)
@@ -13,6 +13,14 @@ if t in ("vram","suite","selfcheck") and vram and vram > vedge: p_fail = max(p_f
 # SIM_VRAM_CORE_EDGE (v3.5.11): the long hot VRAM soak fails with the core below this voltage – even at the factory clock
 core_edge = os.environ.get("SIM_VRAM_CORE_EDGE")
 if core_edge and t == "vram" and sec >= 60 and uv < int(core_edge): p_fail = 1.0
+hc = os.environ.get("SIM_HARDEN_CRASH_PL")
+if hc is not None and t == "suite" and pl >= int(hc): sys.exit(4)   # no JSON: simulated crash of the hardening suite
+if t == "desktop":
+    de = os.environ.get("SIM_DESKTOP_EDGE")
+    dfail = bool(de) and uv < int(de)
+    print(json.dumps({"ok": not dfail, "errors": 3 if dfail else 0, "rt": "ok", "test": "desktop", "parts": {"desktop": 3 if dfail else 0},
+                      "vram_gbps": 0, "vram_gb": 0, "info": {"gpu":"SIM","cus":64,"vram_total_gb":16,"vram_budget_gb":15,"vram_used_gb":1,"ray_query":True}}))
+    sys.exit(2 if dfail else 0)
 time.sleep(0.02)
 fail = random.random() < p_fail
 mat = "disabled" if "--no-mat" in a else ("fp16" if "--mat-f16" in a else "wmma")

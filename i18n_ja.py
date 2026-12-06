@@ -1,4 +1,4 @@
-"""UI translation (ja) of the RDNA 4 Sweet-Spot Tuner – generated from the English source texts in app_ui.py."""
+"""RX 7000 Sweet-Spot Tuner – translations (fallback: English)."""
 T = {
     'Max FPS: highest speed. Raises the power limit and – only with "Maximum" – the max clock (+100 / +200 / +300 MHz). Uses more power and gets warmer. Good for benchmarks and competitive games.': 'Max FPS：最高速度。電力制限を上げ、「最大」のときだけ最大クロックも上げます（+100 / +200 / +300 MHz）。消費電力と温度は上がります。ベンチマークや対戦ゲーム向け。',
     'Balanced (recommended): measures power limit × clock and picks the best speed per watt (energy-delay optimum) while staying at most 3 % slower than possible.': 'バランス（推奨）：電力制限 × クロックを測定し、ワットあたりの速度が最も良い点（エネルギー・遅延の最適点）を選びます。可能な速度より最大 3 % 遅いだけです。',
@@ -39,7 +39,6 @@ T = {
     'Voltage offset in mV, e.g. −60 (negative = undervolt).': '電圧オフセット（mV）、例：−60（負の値 = アンダーボルト）。',
     'Memory clock in MHz, e.g. 2700. Empty = factory clock.': 'メモリクロック（MHz）、例：2700。空欄 = 工場出荷時のクロック。',
     'Power limit in %, e.g. −10 or +5.': '電力制限（%）、例：−10 または +5。',
-    'Allows tuning of RX 6000 / RX 7000 cards (RDNA 2 / 3). Works, but not fully tested on these cards.': 'RX 6000 / RX 7000 カード（RDNA 2 / 3）の調整を許可します。動作しますが、これらのカードでは十分にテストされていません。',
     'Closes this window. Your choices are kept.': 'このウィンドウを閉じます。選択内容は保持されます。',
     'Shows / hides the technical log of the current run (every test, value and measurement).': '現在の実行の技術ログ（すべてのテスト、値、測定）を表示 / 非表示にします。',
     'Opens the download page of the newest version on GitLab.': 'GitLab で最新版のダウンロードページを開きます。',
@@ -112,8 +111,6 @@ T = {
     'Uses your Adrenalin fan curve during and after tuning.': '調整中と調整後に Adrenalin のファンカーブを使います。',
     'Apply when Windows starts': 'Windows 起動時に適用',
     'Settings come back after every restart. After a crash it starts at factory.': '再起動のたびに設定が戻ります。クラッシュ後は工場出荷時の値で起動します。',
-    'Experimental': '実験的',
-    'Older cards: RX 6000 / 7000': '旧世代カード：RX 6000 / 7000',
     'Not fully tested on these cards.': 'これらのカードでは十分にテストされていません。',
     'Stability check': '安定性チェック',
     'Start check': 'チェック開始',
@@ -123,7 +120,6 @@ T = {
     "Checks that your settings are also safe for AI apps like ComfyUI and Stable Diffusion – games alone don't show these errors.\n\nNeeds a one-time download of AMD's AI library (75 MB) into the tuner folder. Nothing is installed in Windows.": '設定が ComfyUI や Stable Diffusion などの AI アプリでも安全かを確認します – ゲームだけではこのエラーは分かりません。\n\nAMD の AI ライブラリ（75 MB）をチューナーのフォルダーに 1 回だけダウンロードする必要があります。Windows には何もインストールされません。',
     'Ready. Every tuning run and stability check also tests the AI math.': '準備完了。すべての調整とすべての安定性チェックで AI 計算もテストします。',
     'Your ROCm PyTorch is used for the AI test. You can also set up the built-in AI test (75 MB) – it is used if PyTorch is not available.': 'AI テストにはあなたの ROCm PyTorch を使います。内蔵 AI テスト（75 MB）を設定することもできます – PyTorch が使えないときに使われます。',
-    'The AI test is available for RX 9000 and RX 7000 cards. Your card is tested with the built-in tests plus a safety margin.': 'AI テストは RX 9000 と RX 7000 カードで利用できます。あなたのカードは内蔵テストと安全マージンでテストされます。',
     'Check': 'チェック',
     'Your card makes errors even at factory settings. That is not caused by tuning: close other tuning tools, reset Adrenalin to default and check the driver. If it stays, it is a case for warranty.': '工場出荷時の設定でもカードがエラーを出します。原因は調整ではありません：他の調整ツールを閉じ、Adrenalin を初期化し、ドライバーを確認してください。それでも続く場合は保証の対象です。',
     'Your tuned values are no longer stable (driver update, warmer room?). Run the tuner again – "Safest" gives the biggest safety margin.': '調整済みの値が安定しなくなりました（ドライバー更新、室温の上昇？）。チューナーをもう一度実行してください – 「最も安全」が最大のマージンです。',
@@ -187,8 +183,6 @@ T = {
     'Your card runs exactly as it came from the factory. Nothing is applied at Windows start.': 'カードは工場出荷時とまったく同じ状態で動作します。Windows 起動時には何も適用されません。',
     'Log file': 'ログファイル',
     'No tuner_debug.log yet. Start a tuning run first.': 'tuner_debug.log はまだありません。まず調整を実行してください。',
-    'for AMD Radeon RX 9070 XT · RX 9070 · RX 9060 XT': 'AMD Radeon RX 9070 XT · RX 9070 · RX 9060 XT 用',
-    'RDNA 4  ·  Experimental: RDNA 2/3 (RX 6000 / 7000 via Advanced settings)': 'RDNA 4  ·  実験的：RDNA 2/3（RX 6000 / 7000、詳細設定から）',
     'Voltage (mV)': '電圧（mV）',
     'Memory (MHz)': 'メモリ（MHz）',
     'Power limit (%)': '電力制限（%）',
@@ -279,7 +273,6 @@ T = {
     'Chosen automatically from your answer to question 1.': '質問 1 の回答から自動で選択されます。',
     'Still running: ': 'まだ実行中：',
     'no answer': '応答なし',
-    'Ready · {gpu} (test engine missing – slower classic test)': '準備完了 · {gpu}（テストエンジンがありません – 遅い従来テスト）',
     'Ready · {gpu}': '準備完了 · {gpu}',
     'AI test': 'AI テスト',
     # v3.5.16
@@ -295,12 +288,6 @@ T = {
 # v3.5.25
 T.update({
     'Switch between Dark mode (default, matching spawnitems-group.gitlab.io) and Light mode.': 'ダークモード（既定）とライトモードを切り替えます。',
-    'Built for AMD Radeon RX 9070 XT  (also RX 9070 · RX 9060 XT)': 'AMD Radeon RX 9070 XT 向け設計（RX 9070 · RX 9060 XT 対応）',
-    'Experimental: RDNA 2/3 (RX 6000 / 7000 via More options) · Linux CLI': '実験的機能: RDNA 2/3（詳細設定から RX 6000/7000）・Linux CLI',
-    'Built for RX 9070 XT': 'RX 9070 XT 向け設計',
-    'Experimental: RDNA 2/3 & Linux': '実験的: RDNA 2/3 & Linux',
-    'Experimental (built primarily for RX 9070 XT).': '実験的（主に RX 9070 XT 向けに設計）。',
-    'Experimental: allows tuning of older RX 6000 / RX 7000 cards (RDNA 2 / 3). Built & verified primarily for RX 9070 XT (and RDNA 4).': '実験的：RX 6000 / RX 7000（RDNA 2 / 3）のチューニングを許可します。主に RX 9070 XT（および RDNA 4）向けに設計・検証されています。',
 })
 
 # v3.5.26 (iGPU auto-skip + multi-GPU selector)

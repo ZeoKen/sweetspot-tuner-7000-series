@@ -39,7 +39,7 @@ KNOWN = {
 }
 NEVER = {"system", "idle", "dwm", "explorer", "csrss", "winlogon", "services", "lsass", "svchost", "smss", "wininit",
          "fontdrvhost", "sihost", "taskhostw", "ctfmon", "searchhost", "startmenuexperiencehost", "textinputhost",
-         "shellexperiencehost", "applicationframehost", "runtimebroker", "rx9070xt_sweetspot_tuner", "python", "pythonw",
+         "shellexperiencehost", "applicationframehost", "runtimebroker", "rx7000_sweetspot_tuner", "python", "pythonw",
          "rdna4_stress", "rdna4_adlx_bridge", "xorg", "xwayland", "gnome-shell", "kwin_wayland", "kwin_x11", "plasmashell",
          "systemd", "sddm", "gdm", "radeonsoftware", "amdrsserv", "amdow", "atieclxx", "atiesrxx"}
 

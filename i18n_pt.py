@@ -1,4 +1,4 @@
-"""UI translation (pt) of the RDNA 4 Sweet-Spot Tuner – generated from the English source texts in app_ui.py."""
+"""RX 7000 Sweet-Spot Tuner – translations (fallback: English)."""
 T = {
     'Max FPS: highest speed. Raises the power limit and – only with "Maximum" – the max clock (+100 / +200 / +300 MHz). Uses more power and gets warmer. Good for benchmarks and competitive games.': 'Max FPS: velocidade máxima. Aumenta o limite de potência e – só com “Máximo” – o clock máximo (+100 / +200 / +300 MHz). Consome mais energia e esquenta mais. Bom para benchmarks e jogos competitivos.',
     'Balanced (recommended): measures power limit × clock and picks the best speed per watt (energy-delay optimum) while staying at most 3 % slower than possible.': 'Equilibrado (recomendado): mede limite de potência × clock e escolhe a melhor velocidade por watt (ótimo energia-atraso), no máximo 3 % mais lento que o possível.',
@@ -39,7 +39,6 @@ T = {
     'Voltage offset in mV, e.g. −60 (negative = undervolt).': 'Deslocamento de tensão em mV, por ex. −60 (negativo = undervolt).',
     'Memory clock in MHz, e.g. 2700. Empty = factory clock.': 'Clock de memória em MHz, por ex. 2700. Vazio = clock de fábrica.',
     'Power limit in %, e.g. −10 or +5.': 'Limite de potência em %, por ex. −10 ou +5.',
-    'Allows tuning of RX 6000 / RX 7000 cards (RDNA 2 / 3). Works, but not fully tested on these cards.': 'Permite ajustar placas RX 6000 / RX 7000 (RDNA 2 / 3). Funciona, mas não foi totalmente testado nessas placas.',
     'Closes this window. Your choices are kept.': 'Fecha esta janela. Suas escolhas são mantidas.',
     'Shows / hides the technical log of the current run (every test, value and measurement).': 'Mostra / oculta o log técnico da execução atual (cada teste, valor e medição).',
     'Opens the download page of the newest version on GitLab.': 'Abre a página de download da versão mais nova no GitLab.',
@@ -112,8 +111,6 @@ T = {
     'Uses your Adrenalin fan curve during and after tuning.': 'Usa sua curva de ventoinha do Adrenalin durante e após o ajuste.',
     'Apply when Windows starts': 'Aplicar ao iniciar o Windows',
     'Settings come back after every restart. After a crash it starts at factory.': 'As configurações voltam após cada reinício. Depois de um travamento, inicia com os valores de fábrica.',
-    'Experimental': 'Experimental',
-    'Older cards: RX 6000 / 7000': 'Placas antigas: RX 6000 / 7000',
     'Not fully tested on these cards.': 'Não totalmente testado nessas placas.',
     'Stability check': 'Verificação de estabilidade',
     'Start check': 'Iniciar verificação',
@@ -123,7 +120,6 @@ T = {
     "Checks that your settings are also safe for AI apps like ComfyUI and Stable Diffusion – games alone don't show these errors.\n\nNeeds a one-time download of AMD's AI library (75 MB) into the tuner folder. Nothing is installed in Windows.": 'Verifica se suas configurações também são seguras para apps de IA como ComfyUI e Stable Diffusion – só jogos não mostram esses erros.\n\nPrecisa de um download único da biblioteca de IA da AMD (75 MB) para a pasta do tuner. Nada é instalado no Windows.',
     'Ready. Every tuning run and stability check also tests the AI math.': 'Pronto. Cada ajuste e cada verificação de estabilidade também testam o cálculo de IA.',
     'Your ROCm PyTorch is used for the AI test. You can also set up the built-in AI test (75 MB) – it is used if PyTorch is not available.': 'Seu PyTorch ROCm é usado para o teste de IA. Você também pode configurar o teste de IA integrado (75 MB) – ele é usado se o PyTorch não estiver disponível.',
-    'The AI test is available for RX 9000 and RX 7000 cards. Your card is tested with the built-in tests plus a safety margin.': 'O teste de IA está disponível para placas RX 9000 e RX 7000. Sua placa é testada com os testes integrados mais uma margem de segurança.',
     'Check': 'Verificação',
     'Your card makes errors even at factory settings. That is not caused by tuning: close other tuning tools, reset Adrenalin to default and check the driver. If it stays, it is a case for warranty.': 'Sua placa erra mesmo com as configurações de fábrica. Isso não é causado pelo ajuste: feche outras ferramentas de ajuste, redefina o Adrenalin e verifique o driver. Se continuar, é caso de garantia.',
     'Your tuned values are no longer stable (driver update, warmer room?). Run the tuner again – "Safest" gives the biggest safety margin.': 'Seus valores ajustados não estão mais estáveis (atualização de driver, ambiente mais quente?). Execute o tuner de novo – “Mais seguro” dá a maior margem.',
@@ -187,8 +183,6 @@ T = {
     'Your card runs exactly as it came from the factory. Nothing is applied at Windows start.': 'Sua placa funciona exatamente como saiu de fábrica. Nada é aplicado ao iniciar o Windows.',
     'Log file': 'Arquivo de log',
     'No tuner_debug.log yet. Start a tuning run first.': 'Ainda não há tuner_debug.log. Inicie um ajuste primeiro.',
-    'for AMD Radeon RX 9070 XT · RX 9070 · RX 9060 XT': 'para AMD Radeon RX 9070 XT · RX 9070 · RX 9060 XT',
-    'RDNA 4  ·  Experimental: RDNA 2/3 (RX 6000 / 7000 via Advanced settings)': 'RDNA 4  ·  Experimental: RDNA 2/3 (RX 6000 / 7000 nas configurações avançadas)',
     'Voltage (mV)': 'Tensão (mV)',
     'Memory (MHz)': 'Memória (MHz)',
     'Power limit (%)': 'Limite de potência (%)',
@@ -279,7 +273,6 @@ T = {
     'Chosen automatically from your answer to question 1.': 'Escolhido automaticamente pela sua resposta à pergunta 1.',
     'Still running: ': 'Ainda em execução: ',
     'no answer': 'sem resposta',
-    'Ready · {gpu} (test engine missing – slower classic test)': 'Pronto · {gpu} (motor de teste ausente – teste clássico mais lento)',
     'Ready · {gpu}': 'Pronto · {gpu}',
     'AI test': 'Teste de IA',
     # v3.5.16
@@ -295,12 +288,6 @@ T = {
 # v3.5.25
 T.update({
     'Switch between Dark mode (default, matching spawnitems-group.gitlab.io) and Light mode.': 'Alternar entre modo escuro (padrão) e modo claro.',
-    'Built for AMD Radeon RX 9070 XT  (also RX 9070 · RX 9060 XT)': 'Feito para AMD Radeon RX 9070 XT  (também RX 9070 · RX 9060 XT)',
-    'Experimental: RDNA 2/3 (RX 6000 / 7000 via More options) · Linux CLI': 'Experimental: RDNA 2/3 (RX 6000 / 7000 em Mais opções) · Linux CLI',
-    'Built for RX 9070 XT': 'Feito para RX 9070 XT',
-    'Experimental: RDNA 2/3 & Linux': 'Experimental: RDNA 2/3 e Linux',
-    'Experimental (built primarily for RX 9070 XT).': 'Experimental (feito principalmente para RX 9070 XT).',
-    'Experimental: allows tuning of older RX 6000 / RX 7000 cards (RDNA 2 / 3). Built & verified primarily for RX 9070 XT (and RDNA 4).': 'Experimental: permite ajustar placas RX 6000 / RX 7000 (RDNA 2 / 3). Feito e verificado principalmente para RX 9070 XT (e RDNA 4).',
 })
 
 # v3.5.26 (iGPU auto-skip + multi-GPU selector)

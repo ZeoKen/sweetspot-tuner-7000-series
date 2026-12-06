@@ -1,4 +1,4 @@
-"""RDNA 4 Sweet-Spot Tuner – desktop UI (tkinter only, no extra dependencies)."""
+"""RX 7000 Sweet-Spot Tuner – desktop UI (tkinter only, no extra dependencies)."""
 import ctypes
 import json
 import time
@@ -12,7 +12,7 @@ import urllib.parse
 import webbrowser
 from tkinter import messagebox
 
-from autotuner import (BRIDGE_EXE, LOG_FILE, WORK_DIR, RDNA4AutoTuner,
+from autotuner import (APP_NAME, AUTOSTART_TASKS, BRIDGE_EXE, LOG_FILE, PLACEHOLDER_GPU, WORK_DIR, RDNA4AutoTuner,
                        detect_radeon_gpu_name, is_admin, list_radeon_gpus, pick_default_gpu)
 import ai_pack
 import i18n
@@ -22,7 +22,6 @@ import smart_engine
 
 CREATE_NO_WINDOW = 0x08000000
 
-APP_NAME = "RDNA 4 Sweet-Spot Tuner"
 APP_VERSION = "v3.5.26"
 APP_AUTHOR = "Patrik Mozejko (SpawnItems)"
 APP_COPYRIGHT = "© 2026 Patrik Mozejko · MIT License"
@@ -519,7 +518,6 @@ TIPS = {
     "own_uv": _("Voltage offset in mV, e.g. −60 (negative = undervolt)."),
     "own_vram": _("Memory clock in MHz, e.g. 2700. Empty = factory clock."),
     "own_pl": _("Power limit in %, e.g. −10 or +5."),
-    "exp": _("Experimental: allows tuning of older RX 6000 / RX 7000 cards (RDNA 2 / 3). Built & verified primarily for RX 9070 XT (and RDNA 4)."),
     "done": _("Closes this window. Your choices are kept."),
     "details": _("Shows / hides the technical log of the current run (every test, value and measurement)."),
     "updates": _("Opens the download page of the newest version on GitLab."),
@@ -584,12 +582,10 @@ def show_startup_banner(root, on_done):
     # Hero title & subtitle
     tk.Label(inner, text=APP_NAME, font=("Bahnschrift SemiBold Condensed", 24, "bold"),
              fg=TEXT, bg=SURFACE, anchor="w").pack(fill="x", padx=22, pady=(14, 0))
-    tk.Label(inner, text=_("Built for AMD Radeon RX 9070 XT  (also RX 9070 · RX 9060 XT)"),
+    tk.Label(inner, text=_("Built for AMD Radeon RX 7000 (RX 7800 XT tested)"),
              font=("Bahnschrift SemiBold Condensed", 11), fg=ACCENT_INK, bg=SURFACE, anchor="w").pack(fill="x", padx=22, pady=(2, 0))
 
     # Apple-style rounded progress bar
-    tk.Label(inner, text=_("Experimental: RDNA 2/3 (RX 6000 / 7000 via More options) · Linux CLI"),
-             font=("Segoe UI", 8), fg=MUTED, bg=SURFACE).pack(anchor="w", padx=22, pady=(6, 0))
     bar = AppleProgressBar(inner, height=7, bg=SURFACE)
     bar.pack(fill="x", padx=22, pady=(16, 0))
     splash.after(60, lambda: bar.set(1.0))
@@ -638,6 +634,7 @@ class SweetSpotApp:
         self.refresh_status()
         self.show_last_result()
         self.root.after(600, self.show_interrupted_run)
+        self.root.after(900, self.show_logon_status)
 
     def toggle_theme(self):
         if self.is_running or getattr(self, "ai_busy", False):
@@ -648,7 +645,7 @@ class SweetSpotApp:
         snap = {
             "vram": self.t_vram.get(), "fast": self.t_fast.get(), "vramonly": self.t_vramonly.get(),
             "vram_min": self.vram_min.get(), "nostock": self.t_nostock.get(), "cap": self.t_cap.get(),
-            "keepfan": self.t_keepfan.get(), "auto": self.t_auto.get(), "exp": self.t_exp.get(),
+            "keepfan": self.t_keepfan.get(), "auto": self.t_auto.get(),
             "check_mode": self.check_mode, "own_uv": self.own_uv.get(), "own_vram": self.own_vram.get(),
             "own_pl": self.own_pl.get(), "check_min": self.check_min.get(),
             "details_open": self.details_open,
@@ -684,7 +681,7 @@ class SweetSpotApp:
         for toggle, val in ((self.t_vram, snap["vram"]), (self.t_fast, snap["fast"]),
                             (self.t_vramonly, snap["vramonly"]), (self.t_nostock, snap["nostock"]),
                             (self.t_cap, snap["cap"]), (self.t_keepfan, snap["keepfan"]),
-                            (self.t_auto, snap["auto"]), (self.t_exp, snap["exp"])):
+                            (self.t_auto, snap["auto"])):
             toggle.value = bool(val)
             toggle._draw()
         self.on_vram_toggle(snap["vram"])
@@ -745,6 +742,39 @@ class SweetSpotApp:
         except Exception:
             pass
 
+    def show_logon_status(self):
+        """Logon apply safety net (v-RX7000): tell the user once per app start when auto-apply switched itself off
+        or the last logon apply failed. Reads sweetspot_values.json, written by the logon script."""
+        try:
+            with open(os.path.join(WORK_DIR, "sweetspot_values.json"), encoding="utf-8-sig") as f:
+                v = json.load(f)
+            if not isinstance(v, dict) or getattr(self, "_logon_status_shown", False):
+                return
+            disabled = v.get("disabled") is True
+            bad = int(v.get("bad_logons") or 0)
+        except Exception:
+            return
+        # tasks removed by "Reset to factory" / a new run leave stale flags behind: only report while the logon task exists
+        try:
+            q = subprocess.run(f'schtasks /Query /TN "{AUTOSTART_TASKS[0]}"', shell=True, capture_output=True,
+                               creationflags=CREATE_NO_WINDOW)
+            if q.returncode != 0:
+                return
+        except Exception:
+            return
+        try:
+            if disabled:
+                self._logon_status_shown = True
+                messagebox.showwarning(_("Auto-apply switched off"), _(
+                    "Applying your tuned values at Windows logon failed twice, so it was switched off and factory settings are active. "
+                    "Details: watchdog.log. Re-run the tuner to get new values."), parent=self.root)
+            elif bad > 0:
+                self._logon_status_shown = True
+                messagebox.showinfo(APP_NAME, _(
+                    "The last logon apply failed and safer values will be used next time (see watchdog.log)."), parent=self.root)
+        except Exception:
+            pass
+
     def _state_path(self):
         return os.path.join(WORK_DIR, "tuner_state.json")
 
@@ -801,12 +831,12 @@ class SweetSpotApp:
 
     # ------------------------------------------------------------------ layout
     def build(self):
-        # ---------- header: name + RX 9070 XT pill + theme & language + ONE plain status line
+        # ---------- header: name + RX 7000 pill + theme & language + ONE plain status line
         head = tk.Frame(self.root, bg=CANVAS)
         head.pack(fill="x", padx=22, pady=(16, 10))
         SpawnItemsLogo(head, size=26, bg=CANVAS).pack(side="left", padx=(0, 8))
         tk.Label(head, text=APP_NAME, font=("Bahnschrift SemiBold Condensed", 20, "bold"), fg=TEXT, bg=CANVAS).pack(side="left")
-        tk.Label(head, text=f" {APP_VERSION} · RX 9070 XT ", font=("Cascadia Mono", 8, "bold"),
+        tk.Label(head, text=f" {APP_VERSION} · RX 7000 ", font=("Cascadia Mono", 8, "bold"),
                  fg=ACCENT_INK, bg=ACCENT_SOFT, pady=2, padx=4).pack(side="left", padx=(8, 0), pady=(3, 0))
         sb = tk.Frame(head, bg=CANVAS)
         sb.pack(side="right")
@@ -926,8 +956,6 @@ class SweetSpotApp:
         tip(self.button(inner2, _("Edit fan curve …"), self.open_fan_editor), TIPS["fan_edit"]).pack(fill="x", padx=16, pady=(6, 2))
 
 
-        self._group(inner2, _("Experimental"))
-        self.t_exp = self.option(inner2, _("Older cards: RX 6000 / 7000"), _("Experimental (built primarily for RX 9070 XT)."), False, tipkey="exp")
         self.opt_gpu_frame = tk.Frame(inner2, bg=SURFACE)
         self._group(self.opt_gpu_frame, _("Graphics card"))
         self.opt_gpu_lbl = tk.Label(self.opt_gpu_frame, text="", font=F_SMALL, fg=MUTED, bg=SURFACE, anchor="w", justify="left", wraplength=350)
@@ -1077,7 +1105,7 @@ class SweetSpotApp:
         # ---------- footer
         _foot = tk.Frame(self.root, bg=CANVAS)
         _foot.pack(fill="x", padx=18, pady=(0, 8))
-        tk.Label(_foot, text="SpawnItems  ·  " + _("Built for RX 9070 XT") + "  ·  " + _("Experimental: RDNA 2/3 & Linux") + f"  ·  {APP_COPYRIGHT}",
+        tk.Label(_foot, text="SpawnItems  ·  " + _("Built for AMD Radeon RX 7000") + f"  ·  {APP_COPYRIGHT}",
                  font=("Segoe UI", 8), fg=FAINT, bg=CANVAS).pack(side="left")
         _rel = tk.Label(_foot, text=_("Check for updates ↗"), font=("Segoe UI", 8), fg=ACCENT_INK, bg=CANVAS, cursor="hand2")
         _rel.pack(side="right", padx=(10, 0))
@@ -1096,7 +1124,7 @@ class SweetSpotApp:
                                "ai_hardening": _("Safety test: everything again with reserve – hot, cold, game-like and AI loads."),
                                "completed": _("Done: values applied (and at every Windows start if switched on).")}[_key])
 
-        self.write_log("Built for AMD Radeon RX 9070 XT (also RX 9070 / RX 9060 XT) · Experimental: RDNA 2/3 (RX 6000/7000 via More options) & Linux CLI.")
+        self.write_log("Built for AMD Radeon RX 7000")
         self.select_goal(self.goal)
         self.select_preset(self.preset)
         self.select_power(self.power_mode)
@@ -1311,7 +1339,7 @@ class SweetSpotApp:
             "ready": _("Ready. Every tuning run and stability check also tests the AI math."),
             "torch": _("Your ROCm PyTorch is used for the AI test. If you also set up the built-in AI test (90 MB), every run "
                      "additionally checks FP8 and INT8."),
-            "unsupported": _("The AI test is available for RX 9000 and RX 7000 cards. Your card is tested with the built-in "
+            "unsupported": _("The AI test is available for RX 7000 cards. Your card is tested with the built-in "
                            "tests plus a safety margin."),
         }
         tk.Label(b, text=texts.get(self.ai_state, ""), font=F_BODY, fg=MUTED, bg=SURFACE, anchor="w", justify="left",
@@ -1376,7 +1404,7 @@ class SweetSpotApp:
             if bus is not None:
                 gpu_args += ["--pci-bus", str(bus)]
             gname = self._gpu_name()
-            if gname and gname != "AMD Radeon RDNA 4 GPU":
+            if gname and gname != PLACEHOLDER_GPU:
                 gpu_args += ["--gpu", gname]
             r = subprocess.run([exe, "--pack", ai_pack.pack_dir(WORK_DIR)] + list(extra) + gpu_args, capture_output=True, text=True,
                                timeout=timeout, creationflags=CREATE_NO_WINDOW)
@@ -1517,7 +1545,7 @@ class SweetSpotApp:
         def worker():
             try:     # v3.5.19: an exception in the check must never leave the UI locked with a "Stop" button
                 self.tuner = RDNA4AutoTuner(log_callback=self.append_log, telemetry_callback=self.on_telemetry,
-                                            experimental_rdna23=self.t_exp.get(), safety_mode=self.preset,
+                                            safety_mode=self.preset,
                                             fast_timing=self.t_fast.get(), keep_fan=self.t_keepfan.get(), autostart=self.t_auto.get(),
                                             gpu_id=self._gpu_id(), pci_bus=self._pci_bus())
                 self.tuner.run_check(mode, uv, vram, pl, minutes)
@@ -1753,7 +1781,7 @@ class SweetSpotApp:
         if not os.path.exists(BRIDGE_EXE):
             return (LED_BAD, _("Files are missing – please download the tuner again"))
         if not smart_engine.tool_path(WORK_DIR):
-            return (LED_WARN, _("Ready · {gpu} (test engine missing – slower classic test)").format(gpu=gpu_label))
+            return (LED_WARN, _("Test engine missing – run Build_Windows.bat"))
         return (LED_OK, _("Ready · {gpu}").format(gpu=gpu_label))
 
     def refresh_status(self):
@@ -2063,7 +2091,7 @@ class SweetSpotApp:
                 self._close_ai_popup()
         if running and getattr(self, "chk_open", False):
             self.toggle_check()
-        for t in (self.t_vram, self.t_keepfan, self.t_auto, self.t_cap, self.t_nostock, self.t_vramonly, self.t_exp):
+        for t in (self.t_vram, self.t_keepfan, self.t_auto, self.t_cap, self.t_nostock, self.t_vramonly):
             t.set_enabled(not running)
         self.t_fast.set_enabled(not running and self.t_vram.get())
 
@@ -2092,7 +2120,7 @@ class SweetSpotApp:
             ok = False
             try:     # v3.5.19: an exception in the tuner must never leave the UI locked with a "Stop" button
                 self.tuner = RDNA4AutoTuner(log_callback=self.append_log, telemetry_callback=self.on_telemetry,
-                                            experimental_rdna23=self.t_exp.get(), gpu_id=self._gpu_id(), pci_bus=self._pci_bus(), **opts)
+                                            gpu_id=self._gpu_id(), pci_bus=self._pci_bus(), **opts)
                 ok = self.tuner.run()
             except Exception as e:
                 self.append_log(f"[ERROR] Tuning aborted: {e}")
@@ -2299,7 +2327,7 @@ class SweetSpotApp:
             if uid is not None:
                 cmd += ["--gpu", str(uid)]
             subprocess.run(cmd + ["--reset"], capture_output=True, timeout=8, creationflags=CREATE_NO_WINDOW)
-            for task in ("RDNA4_SweetSpot_AutoApply", "RX9070XT_SweetSpot_AutoApply"):
+            for task in AUTOSTART_TASKS:
                 subprocess.run(f'schtasks /Delete /TN "{task}" /F', shell=True, capture_output=True, creationflags=CREATE_NO_WINDOW)
             self.set_phase(None)
             try:                                   # v3.5.11: the stored result card is no longer active

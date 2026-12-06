@@ -68,28 +68,28 @@ rem  - never UPX-packed, version information (company, product, version) inside 
 "%PY%" -m pip show pyinstaller >nul 2>&1 || "%PY%" -m pip install --quiet "pyinstaller>=6.10,<7"
 "%PY%" -m pip show pyinstaller | findstr /b "Version:"
 "%PY%" make_version_info.py
-"%PY%" -m PyInstaller --noconfirm --clean --onedir --noupx --windowed --uac-admin --version-file version_info.txt --hidden-import ai_python_finder --hidden-import ai_pack --exclude-module PIL --exclude-module numpy --exclude-module setuptools --exclude-module pkg_resources --name RX9070XT_SweetSpot_Tuner app_ui.py
+"%PY%" -m PyInstaller --noconfirm --clean --onedir --noupx --windowed --uac-admin --version-file version_info.txt --hidden-import ai_python_finder --hidden-import ai_pack --exclude-module PIL --exclude-module numpy --exclude-module setuptools --exclude-module pkg_resources --name RX7000_SweetSpot_Tuner app_ui.py
 if errorlevel 1 (
   echo EXE BUILD FAILED.
   goto done
 )
 if exist _internal rmdir /s /q _internal
-robocopy dist\RX9070XT_SweetSpot_Tuner\_internal _internal /E /NFL /NDL /NJH /NJS /NP >nul
-copy /y dist\RX9070XT_SweetSpot_Tuner\RX9070XT_SweetSpot_Tuner.exe . >nul
-echo Built RX9070XT_SweetSpot_Tuner.exe + _internal\
+robocopy dist\RX7000_SweetSpot_Tuner\_internal _internal /E /NFL /NDL /NJH /NJS /NP >nul
+copy /y dist\RX7000_SweetSpot_Tuner\RX7000_SweetSpot_Tuner.exe . >nul
+echo Built RX7000_SweetSpot_Tuner.exe + _internal\
 rmdir /s /q build 2>nul
 rmdir /s /q dist 2>nul
 del /q *.spec *.obj rdna4_adlx_bridge_old.exe rdna4_stress_old.exe rdna4_aiprobe_old.exe version_info.txt 2>nul
 
 rem Optional code signing: create sign_config.bat (not in git) that sets SIGN_CMD, e.g. for a Certum certificate.
-rem The certificate names the person ("Open Source Developer, <name>"); /d adds "RDNA 4 Sweet-Spot Tuner (SpawnItems)"
+rem The certificate names the person ("Open Source Developer, <name>"); /d adds "RX 7000 Sweet-Spot Tuner (SpawnItems)"
 rem as the program name in the Windows admin prompt and /du the project URL.
 rem   set "SIGN_CMD=signtool sign /fd sha256 /tr http://time.certum.pl /td sha256 /sha1 THUMBPRINT_OF_YOUR_CERTIFICATE"
 if exist sign_config.bat call sign_config.bat
 if defined SIGN_CMD (
   echo === Signing ===
-  for %%f in (RX9070XT_SweetSpot_Tuner.exe rdna4_adlx_bridge.exe rdna4_stress.exe rdna4_aiprobe.exe) do (
-    %SIGN_CMD% /d "RDNA 4 Sweet-Spot Tuner (SpawnItems)" /du "https://gitlab.com/spawnitems-group/sweetspot-tuner" "%%f"
+  for %%f in (RX7000_SweetSpot_Tuner.exe rdna4_adlx_bridge.exe rdna4_stress.exe rdna4_aiprobe.exe) do (
+    %SIGN_CMD% /d "RX 7000 Sweet-Spot Tuner (SpawnItems)" /du "https://gitlab.com/spawnitems-group/sweetspot-tuner" "%%f"
     if errorlevel 1 echo SIGNING FAILED: %%f
   )
 ) else (

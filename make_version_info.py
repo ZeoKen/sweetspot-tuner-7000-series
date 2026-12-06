@@ -13,12 +13,12 @@ open(os.path.join(HERE, "version_info.txt"), "w", encoding="utf-8").write(f"""VS
   kids=[
     StringFileInfo([StringTable('040904B0', [
       StringStruct('CompanyName', 'SpawnItems'),
-      StringStruct('FileDescription', 'RDNA 4 Sweet-Spot Tuner - finds stable undervolt and memory settings for AMD RX 9000 cards'),
+      StringStruct('FileDescription', 'RX 7000 Sweet-Spot Tuner - finds stable undervolt and memory settings for AMD RX 7000 (RDNA 3) cards'),
       StringStruct('FileVersion', '{ver}'),
-      StringStruct('InternalName', 'RX9070XT_SweetSpot_Tuner'),
+      StringStruct('InternalName', 'RX7000_SweetSpot_Tuner'),
       StringStruct('LegalCopyright', 'Copyright (c) 2026 SpawnItems - MIT License'),
-      StringStruct('OriginalFilename', 'RX9070XT_SweetSpot_Tuner.exe'),
-      StringStruct('ProductName', 'RDNA 4 Sweet-Spot Tuner'),
+      StringStruct('OriginalFilename', 'RX7000_SweetSpot_Tuner.exe'),
+      StringStruct('ProductName', 'RX 7000 Sweet-Spot Tuner'),
       StringStruct('ProductVersion', '{ver}'),
       StringStruct('Comments', 'Open source: https://gitlab.com/spawnitems-group/sweetspot-tuner')])]),
     VarFileInfo([VarStruct('Translation', [1033, 1200])])

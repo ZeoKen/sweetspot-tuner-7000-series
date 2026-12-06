@@ -1,4 +1,4 @@
-"""UI translation (zh) of the RDNA 4 Sweet-Spot Tuner – generated from the English source texts in app_ui.py."""
+"""RX 7000 Sweet-Spot Tuner – translations (fallback: English)."""
 T = {
     'Max FPS: highest speed. Raises the power limit and – only with "Maximum" – the max clock (+100 / +200 / +300 MHz). Uses more power and gets warmer. Good for benchmarks and competitive games.': 'Max FPS：最高速度。提高功耗上限，并且仅在“最大”档时提高最高频率（+100 / +200 / +300 MHz）。耗电更多、温度更高。适合跑分和竞技游戏。',
     'Balanced (recommended): measures power limit × clock and picks the best speed per watt (energy-delay optimum) while staying at most 3 % slower than possible.': '均衡（推荐）：测量功耗上限 × 频率的组合，选出每瓦性能最佳的点（能耗-延迟最优），最多比可达速度慢 3 %。',
@@ -39,7 +39,6 @@ T = {
     'Voltage offset in mV, e.g. −60 (negative = undervolt).': '电压偏移（mV），例如 −60（负数 = 降压）。',
     'Memory clock in MHz, e.g. 2700. Empty = factory clock.': '显存频率（MHz），例如 2700。留空 = 出厂频率。',
     'Power limit in %, e.g. −10 or +5.': '功耗上限（%），例如 −10 或 +5。',
-    'Allows tuning of RX 6000 / RX 7000 cards (RDNA 2 / 3). Works, but not fully tested on these cards.': '允许调校 RX 6000 / RX 7000 显卡（RDNA 2 / 3）。可以使用，但在这些显卡上未经充分测试。',
     'Closes this window. Your choices are kept.': '关闭此窗口。你的选择会被保留。',
     'Shows / hides the technical log of the current run (every test, value and measurement).': '显示 / 隐藏当前运行的技术日志（每项测试、数值和测量）。',
     'Opens the download page of the newest version on GitLab.': '在 GitLab 上打开最新版本的下载页面。',
@@ -112,8 +111,6 @@ T = {
     'Uses your Adrenalin fan curve during and after tuning.': '在调校期间和之后使用你的 Adrenalin 风扇曲线。',
     'Apply when Windows starts': 'Windows 启动时应用',
     'Settings come back after every restart. After a crash it starts at factory.': '每次重启后设置都会恢复。崩溃后会以出厂设置启动。',
-    'Experimental': '实验性',
-    'Older cards: RX 6000 / 7000': '旧显卡：RX 6000 / 7000',
     'Not fully tested on these cards.': '在这些显卡上未经充分测试。',
     'Stability check': '稳定性检查',
     'Start check': '开始检查',
@@ -123,7 +120,6 @@ T = {
     "Checks that your settings are also safe for AI apps like ComfyUI and Stable Diffusion – games alone don't show these errors.\n\nNeeds a one-time download of AMD's AI library (75 MB) into the tuner folder. Nothing is installed in Windows.": '检查你的设置对 ComfyUI、Stable Diffusion 等 AI 应用是否同样安全——仅靠游戏无法发现这类错误。\n\n需要把 AMD 的 AI 库（75 MB）一次性下载到调校器文件夹。不会在 Windows 中安装任何东西。',
     'Ready. Every tuning run and stability check also tests the AI math.': '就绪。每次调校和稳定性检查都会同时测试 AI 运算。',
     'Your ROCm PyTorch is used for the AI test. You can also set up the built-in AI test (75 MB) – it is used if PyTorch is not available.': 'AI 测试将使用你的 ROCm PyTorch。你也可以设置内置 AI 测试（75 MB）——在没有 PyTorch 时使用。',
-    'The AI test is available for RX 9000 and RX 7000 cards. Your card is tested with the built-in tests plus a safety margin.': 'AI 测试适用于 RX 9000 和 RX 7000 显卡。你的显卡将使用内置测试加安全余量进行测试。',
     'Check': '检查',
     'Your card makes errors even at factory settings. That is not caused by tuning: close other tuning tools, reset Adrenalin to default and check the driver. If it stays, it is a case for warranty.': '你的显卡在出厂设置下就会出错。这不是调校造成的：关闭其他调校工具，将 Adrenalin 恢复默认并检查驱动。如果问题依旧，属于保修情况。',
     'Your tuned values are no longer stable (driver update, warmer room?). Run the tuner again – "Safest" gives the biggest safety margin.': '你的调校值已不再稳定（驱动更新、室温升高？）。请再运行一次调校器——“最安全”提供最大余量。',
@@ -187,8 +183,6 @@ T = {
     'Your card runs exactly as it came from the factory. Nothing is applied at Windows start.': '你的显卡运行状态与出厂时完全一致。Windows 启动时不会应用任何设置。',
     'Log file': '日志文件',
     'No tuner_debug.log yet. Start a tuning run first.': '还没有 tuner_debug.log。请先运行一次调校。',
-    'for AMD Radeon RX 9070 XT · RX 9070 · RX 9060 XT': '适用于 AMD Radeon RX 9070 XT · RX 9070 · RX 9060 XT',
-    'RDNA 4  ·  Experimental: RDNA 2/3 (RX 6000 / 7000 via Advanced settings)': 'RDNA 4  ·  实验性：RDNA 2/3（RX 6000 / 7000，在高级设置中开启）',
     'Voltage (mV)': '电压（mV）',
     'Memory (MHz)': '显存（MHz）',
     'Power limit (%)': '功耗上限（%）',
@@ -279,7 +273,6 @@ T = {
     'Chosen automatically from your answer to question 1.': '根据你对问题 1 的回答自动选择。',
     'Still running: ': '仍在运行：',
     'no answer': '无响应',
-    'Ready · {gpu} (test engine missing – slower classic test)': '就绪 · {gpu}（缺少测试引擎——使用较慢的经典测试）',
     'Ready · {gpu}': '就绪 · {gpu}',
     'AI test': 'AI 测试',
     # v3.5.16
@@ -295,12 +288,6 @@ T = {
 # v3.5.25
 T.update({
     'Switch between Dark mode (default, matching spawnitems-group.gitlab.io) and Light mode.': '在深色模式（默认）与浅色模式之间切换。',
-    'Built for AMD Radeon RX 9070 XT  (also RX 9070 · RX 9060 XT)': '专为 AMD Radeon RX 9070 XT 打造（亦支持 RX 9070 · RX 9060 XT）',
-    'Experimental: RDNA 2/3 (RX 6000 / 7000 via More options) · Linux CLI': '实验性：RDNA 2/3（RX 6000 / 7000，在更多选项中开启）· Linux CLI',
-    'Built for RX 9070 XT': '专为 RX 9070 XT 打造',
-    'Experimental: RDNA 2/3 & Linux': '实验性：RDNA 2/3 与 Linux',
-    'Experimental (built primarily for RX 9070 XT).': '实验性（主要针对 RX 9070 XT 打造）。',
-    'Experimental: allows tuning of older RX 6000 / RX 7000 cards (RDNA 2 / 3). Built & verified primarily for RX 9070 XT (and RDNA 4).': '实验性：允许调校 RX 6000 / RX 7000 显卡（RDNA 2 / 3）。主要为 RX 9070 XT（及 RDNA 4）打造并验证。',
 })
 
 # v3.5.26 (iGPU auto-skip + multi-GPU selector)

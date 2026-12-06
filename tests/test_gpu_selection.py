@@ -37,24 +37,24 @@ class TestGpuSelection(unittest.TestCase):
         self.assertTrue(autotuner._is_integrated_radeon("AMD Radeon(TM) Graphics", 512))
         self.assertTrue(autotuner._is_integrated_radeon("AMD Radeon Graphics", 2048))
         self.assertTrue(autotuner._is_integrated_radeon("AMD Radeon 780M Graphics", 512))
-        self.assertFalse(autotuner._is_integrated_radeon("AMD Radeon RX 9070 XT", 16304))
-        self.assertFalse(autotuner._is_integrated_radeon("AMD Radeon RX 9060 XT", 16384))
+        self.assertFalse(autotuner._is_integrated_radeon("AMD Radeon RX 7800 XT", 16304))
+        self.assertFalse(autotuner._is_integrated_radeon("AMD Radeon RX 7600 XT", 16384))
         self.assertFalse(autotuner._is_integrated_radeon("AMD Radeon RX 7900 XTX", 24576))
         self.assertFalse(autotuner._is_integrated_radeon("AMD Radeon PRO W7900", 49152))
 
     def test_pick_default_skips_igpu(self):
         gpus = [
             {"index": 0, "unique_id": 256, "pci_bus": 1, "name": "AMD Radeon(TM) Graphics", "type": "integrated", "vram_mb": 512},
-            {"index": 1, "unique_id": 12032, "pci_bus": 47, "name": "AMD Radeon RX 9070 XT", "type": "discrete", "vram_mb": 16304},
+            {"index": 1, "unique_id": 12032, "pci_bus": 47, "name": "AMD Radeon RX 7800 XT", "type": "discrete", "vram_mb": 16304},
         ]
         sel = autotuner.pick_default_gpu(gpus)
-        self.assertEqual(sel["name"], "AMD Radeon RX 9070 XT")
+        self.assertEqual(sel["name"], "AMD Radeon RX 7800 XT")
         self.assertEqual(sel["pci_bus"], 47)
 
     def test_pick_preferred_in_dual_gpu(self):
         gpus = [
-            {"index": 0, "unique_id": 3072, "pci_bus": 12, "name": "AMD Radeon RX 9070 XT", "type": "discrete", "vram_mb": 16304},
-            {"index": 1, "unique_id": 12032, "pci_bus": 47, "name": "AMD Radeon RX 9070 XT", "type": "discrete", "vram_mb": 16304},
+            {"index": 0, "unique_id": 3072, "pci_bus": 12, "name": "AMD Radeon RX 7800 XT", "type": "discrete", "vram_mb": 16304},
+            {"index": 1, "unique_id": 12032, "pci_bus": 47, "name": "AMD Radeon RX 7800 XT", "type": "discrete", "vram_mb": 16304},
         ]
         sel = autotuner.pick_default_gpu(gpus, preferred_uid=12032)
         self.assertEqual(sel["pci_bus"], 47)
@@ -76,15 +76,15 @@ class TestGpuSelection(unittest.TestCase):
 
     def test_smart_engine_profile_pci_bus_isolation(self):
         with tempfile.TemporaryDirectory() as td:
-            e1 = smart_engine.SmartEngine(_DummyPlatform(), td, "balanced", gpu_name="AMD Radeon RX 9070 XT", pci_bus=47)
+            e1 = smart_engine.SmartEngine(_DummyPlatform(), td, "balanced", gpu_name="AMD Radeon RX 7800 XT", pci_bus=47)
             e1.save_profile(uv_limit=-80)
             self.assertEqual(e1.load_profile().get("uv_limit"), -80)
             # Identical card name on a different PCI slot must NOT inherit bus 47's profile
-            e2 = smart_engine.SmartEngine(_DummyPlatform(), td, "balanced", gpu_name="AMD Radeon RX 9070 XT", pci_bus=12)
+            e2 = smart_engine.SmartEngine(_DummyPlatform(), td, "balanced", gpu_name="AMD Radeon RX 7800 XT", pci_bus=12)
             self.assertEqual(e2.load_profile(), {})
             # Legacy profile without pci_bus still loads cleanly
             with open(os.path.join(td, "card_profile.json"), "w", encoding="utf-8") as f:
-                json.dump({"gpu": "AMD Radeon RX 9070 XT", "uv_limit": -70}, f)
+                json.dump({"gpu": "AMD Radeon RX 7800 XT", "uv_limit": -70}, f)
             self.assertEqual(e2.load_profile().get("uv_limit"), -70)
 
     def test_ai_stress_torch_device_picker(self):
@@ -106,9 +106,9 @@ class TestGpuSelection(unittest.TestCase):
 
         ft = _FakeTorch([
             _Props("AMD Radeon(TM) Graphics", 1, 512 * 1024**2),
-            _Props("AMD Radeon RX 9070 XT", 47, 16 * 1024**3),
+            _Props("AMD Radeon RX 7800 XT", 47, 16 * 1024**3),
         ])
-        # Default must skip iGPU at index 0 and pick discrete RX 9070 XT at index 1
+        # Default must skip iGPU at index 0 and pick discrete RX 7800 XT at index 1
         idx, err = ai_stress._select_torch_device(ft, -1, "")
         self.assertIsNone(err)
         self.assertEqual(idx, 1)

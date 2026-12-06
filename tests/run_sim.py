@@ -14,7 +14,7 @@ else:
     with open(w, "w", encoding="utf-8") as _f:
         _f.write("#!/bin/sh\nexec python3 " + os.path.join(HERE, "fake_stress.py") + " \"$@\"\n")
     os.chmod(w, 0o755)
-st = {"uv":0,"vram":2500,"pl":0,"cap":None}
+st = {"uv":0,"vram":2425,"pl":0,"cap":None,"cap_off":0}
 def save(): json.dump(st, open(os.path.join(tempfile.gettempdir(), "sweetspot_sim_hw.json"),"w"))
 save()
 class P:
@@ -24,20 +24,28 @@ class P:
         vmax = int(os.environ.get("SIM_VMAX", "99999"))      # driver VRAM maximum (RX 6000/7000 are much lower)
         if vram and vram > vmax:
             return False
-        st.update(uv=uv, vram=vram, cap=cap); save(); return True
+        st.update(uv=uv, vram=vram, cap=cap, cap_off=((cap - 2565) if cap is not None else 0)); save(); return True
     def smart_reset(self): pass
-    def smart_status(self): return {"power_w": 230, "gpu_mhz": 3300, "hotspot_c": 70}
+    def smart_status(self): return {"power_w": 230, "gpu_mhz": 2430, "hotspot_c": 70}
     def smart_driver_reset_since(self, t): return False
-    def smart_clock_cap_info(self): return {"supported": True, "mode": "offset", "min": -500, "max": 500, "default": 0}
-    def smart_set_power(self, pct): st["pl"] = pct; save(); return pct >= -20
+    def smart_clock_cap_info(self): return {"supported": True, "mode": "absolute", "min": 500, "max": 5000, "default": 2565}
+    def smart_set_power(self, pct):
+        if not (-10 <= pct <= 15): return False
+        st["pl"] = pct; save(); return True
+    def smart_crash_info(self, ts):
+        return os.environ.get("SIM_CRASH_WHY", "Kernel-Power 41 without a blue screen = sudden power-off / hard reset")
     def smart_measure(self, s):
-        # v3.5.12: simple DVFS model – clock limited by the max-clock offset AND by the power limit (P ~ f^2.6),
-        # +-0.3 % / +-4 W reading noise. Factory: 3300 MHz, 300 W budget, card at 1.0 % above its PL knee.
-        pl, off = st["pl"], (st["cap"] or 0)
-        f_pl = 3300 * ((300 * (1 + pl / 100.0)) / 300) ** (1 / 2.6)
-        clk = min(3300 + 120 + off, f_pl * 1.04)
-        pw = 300 * (clk / 3300) ** 2.6 * (1 + random.uniform(-0.013, 0.013))
-        gf = 8400 * clk / 3300 * (1 + random.uniform(-0.003, 0.003))
+        # DVFS model of an RX 7800 XT: clock limited by the max-clock cap AND by the power limit (P ~ f^2.6),
+        # +-0.3 % / +-1.3 % reading noise. Factory: 2430 MHz, 263 W budget, card slightly above its PL knee.
+        pl, off = st["pl"], st.get("cap_off", 0)
+        restart_pl = os.environ.get("SIM_RESTART_PL")
+        flag = os.path.join(tempfile.gettempdir(), "sweetspot_sim_restarted")
+        if restart_pl is not None and pl >= int(restart_pl) and not os.path.exists(flag):
+            open(flag, "w").write("1"); sys.stdout.flush(); os._exit(3)   # leaves the probe marker = simulated reboot
+        f_pl = 2430 * ((263 * (1 + pl / 100.0)) / 263) ** (1 / 2.6)
+        clk = min(2430 + 120 + off, f_pl * 1.04)
+        pw = 263 * (clk / 2430) ** 2.6 * (1 + random.uniform(-0.013, 0.013))
+        gf = 7400 * clk / 2430 * (1 + random.uniform(-0.003, 0.003))
         # SIM_HOT_PL (v3.5.19): the card reaches the hotspot limit at power limits above this value (Reddit staticm00nlight)
         hot_pl = os.environ.get("SIM_HOT_PL")
         if hot_pl is not None and pl > int(hot_pl):
@@ -50,8 +58,8 @@ class P:
     def smart_fan_boost(self, on): return True
     def smart_progress(self, rem, stage): print(f"   [progress] stage={stage} remaining={rem:.0f}s")
 random.seed(int(sys.argv[2]) if len(sys.argv) > 2 else 1)
-e = se.SmartEngine(P(), d, sys.argv[1], vram_oc=True, base_vram=2500, vram_max_offset=300, uv_floor=-135, gpu_name=os.environ.get("SIM_GPU", "SIM"), power_mode="auto", goal_cfg=({"label":"Performance","pl_mode":"up","pl_max_pct":10,"pl_floor_pct":0,"pl_max_loss":0.0,"objective":"perf",
-                      "pl_grid":[0,5,10],"clock_grid":[0,100,200]}
+e = se.SmartEngine(P(), d, sys.argv[1], vram_oc=True, base_vram=2425, vram_max_offset=250, uv_floor=-130, gpu_name=os.environ.get("SIM_GPU", "AMD Radeon RX 7800 XT"), power_mode="auto", goal_cfg=({"label":"Performance","pl_mode":"up","pl_max_pct":15,"pl_floor_pct":0,"pl_max_loss":0.0,"objective":"perf",
+                      "pl_grid":[0,5,10,15],"clock_grid":[0,100,200]}
                      if os.environ.get("SIM_GOAL") == "performance" else
                      {"label":"Balanced","pl_mode":"down","pl_max_pct":0,"pl_floor_pct":-10,"pl_max_loss":0.03,"objective":"edp",
                       "pl_grid":[0,-5,-10,-15],"clock_grid":[0,-100]}
@@ -61,4 +69,6 @@ e = se.SmartEngine(P(), d, sys.argv[1], vram_oc=True, base_vram=2500, vram_max_o
 e.tool = w
 for k in e.cfg: 
     if k.endswith("_s") and k != "ai_s": e.cfg[k] = 1
-print("RESULT", e.search())
+res = e.search()
+print("RESULT", res)
+print("RESULT_JSON", json.dumps(e.result or {}, default=str))

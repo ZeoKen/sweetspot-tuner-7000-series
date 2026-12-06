@@ -1,4 +1,4 @@
-"""UI translation (hi) of the RDNA 4 Sweet-Spot Tuner – generated from the English source texts in app_ui.py."""
+"""RX 7000 Sweet-Spot Tuner – translations (fallback: English)."""
 T = {
     'Max FPS: highest speed. Raises the power limit and – only with "Maximum" – the max clock (+100 / +200 / +300 MHz). Uses more power and gets warmer. Good for benchmarks and competitive games.': 'Max FPS: सबसे तेज़ गति। पावर लिमिट बढ़ाता है और – केवल “अधिकतम” के साथ – अधिकतम क्लॉक भी (+100 / +200 / +300 MHz)। ज़्यादा बिजली लेता है और ज़्यादा गर्म होता है। बेंचमार्क और प्रतिस्पर्धी गेम के लिए अच्छा।',
     'Balanced (recommended): measures power limit × clock and picks the best speed per watt (energy-delay optimum) while staying at most 3 % slower than possible.': 'संतुलित (सुझावित): पावर लिमिट × क्लॉक मापकर प्रति वॉट सबसे अच्छी गति चुनता है (ऊर्जा-विलंब इष्टतम), संभव गति से अधिकतम 3 % धीमा।',
@@ -39,7 +39,6 @@ T = {
     'Voltage offset in mV, e.g. −60 (negative = undervolt).': 'वोल्टेज ऑफ़सेट mV में, जैसे −60 (ऋणात्मक = अंडरवोल्ट)।',
     'Memory clock in MHz, e.g. 2700. Empty = factory clock.': 'मेमोरी क्लॉक MHz में, जैसे 2700। खाली = फ़ैक्टरी क्लॉक।',
     'Power limit in %, e.g. −10 or +5.': 'पावर लिमिट % में, जैसे −10 या +5।',
-    'Allows tuning of RX 6000 / RX 7000 cards (RDNA 2 / 3). Works, but not fully tested on these cards.': 'RX 6000 / RX 7000 कार्ड (RDNA 2 / 3) की ट्यूनिंग की अनुमति देता है। काम करता है, पर इन कार्डों पर पूरी तरह परखा नहीं गया।',
     'Closes this window. Your choices are kept.': 'यह विंडो बंद करता है। आपके चुनाव बने रहते हैं।',
     'Shows / hides the technical log of the current run (every test, value and measurement).': 'वर्तमान रन का तकनीकी लॉग दिखाता / छिपाता है (हर टेस्ट, मान और माप)।',
     'Opens the download page of the newest version on GitLab.': 'GitLab पर नवीनतम संस्करण का डाउनलोड पेज खोलता है।',
@@ -112,8 +111,6 @@ T = {
     'Uses your Adrenalin fan curve during and after tuning.': 'ट्यूनिंग के दौरान और बाद में आपका Adrenalin फ़ैन कर्व इस्तेमाल करता है।',
     'Apply when Windows starts': 'Windows शुरू होने पर लागू करें',
     'Settings come back after every restart. After a crash it starts at factory.': 'हर रीस्टार्ट के बाद सेटिंग्स वापस आती हैं। क्रैश के बाद फ़ैक्टरी मानों से शुरू होता है।',
-    'Experimental': 'प्रायोगिक',
-    'Older cards: RX 6000 / 7000': 'पुराने कार्ड: RX 6000 / 7000',
     'Not fully tested on these cards.': 'इन कार्डों पर पूरी तरह परखा नहीं गया।',
     'Stability check': 'स्थिरता जाँच',
     'Start check': 'जाँच शुरू करें',
@@ -123,7 +120,6 @@ T = {
     "Checks that your settings are also safe for AI apps like ComfyUI and Stable Diffusion – games alone don't show these errors.\n\nNeeds a one-time download of AMD's AI library (75 MB) into the tuner folder. Nothing is installed in Windows.": 'जाँचता है कि आपकी सेटिंग्स ComfyUI और Stable Diffusion जैसे AI ऐप के लिए भी सुरक्षित हैं – केवल गेम ये त्रुटियाँ नहीं दिखाते।\n\nइसके लिए AMD की AI लाइब्रेरी (75 MB) को ट्यूनर फ़ोल्डर में एक बार डाउनलोड करना होगा। Windows में कुछ इंस्टॉल नहीं होता।',
     'Ready. Every tuning run and stability check also tests the AI math.': 'तैयार। हर ट्यूनिंग रन और हर स्थिरता जाँच AI गणना भी जाँचती है।',
     'Your ROCm PyTorch is used for the AI test. You can also set up the built-in AI test (75 MB) – it is used if PyTorch is not available.': 'AI टेस्ट के लिए आपका ROCm PyTorch इस्तेमाल होता है। आप बिल्ट-इन AI टेस्ट (75 MB) भी सेट कर सकते हैं – PyTorch उपलब्ध न होने पर वह इस्तेमाल होता है।',
-    'The AI test is available for RX 9000 and RX 7000 cards. Your card is tested with the built-in tests plus a safety margin.': 'AI टेस्ट RX 9000 और RX 7000 कार्ड के लिए उपलब्ध है। आपके कार्ड की जाँच बिल्ट-इन टेस्ट और सुरक्षा मार्जिन से होती है।',
     'Check': 'जाँच',
     'Your card makes errors even at factory settings. That is not caused by tuning: close other tuning tools, reset Adrenalin to default and check the driver. If it stays, it is a case for warranty.': 'आपका कार्ड फ़ैक्टरी सेटिंग्स पर भी गलतियाँ करता है। यह ट्यूनिंग की वजह से नहीं है: दूसरे ट्यूनिंग टूल बंद करें, Adrenalin को डिफ़ॉल्ट पर रीसेट करें और ड्राइवर जाँचें। अगर ऐसा ही रहे, तो यह वारंटी का मामला है।',
     'Your tuned values are no longer stable (driver update, warmer room?). Run the tuner again – "Safest" gives the biggest safety margin.': 'आपके ट्यून किए गए मान अब स्थिर नहीं हैं (ड्राइवर अपडेट, गर्म कमरा?)। ट्यूनर फिर से चलाएँ – “सबसे सुरक्षित” सबसे बड़ा मार्जिन देता है।',
@@ -187,8 +183,6 @@ T = {
     'Your card runs exactly as it came from the factory. Nothing is applied at Windows start.': 'आपका कार्ड बिल्कुल फ़ैक्टरी जैसा चलता है। Windows स्टार्ट पर कुछ लागू नहीं होता।',
     'Log file': 'लॉग फ़ाइल',
     'No tuner_debug.log yet. Start a tuning run first.': 'अभी कोई tuner_debug.log नहीं है। पहले एक ट्यूनिंग रन शुरू करें।',
-    'for AMD Radeon RX 9070 XT · RX 9070 · RX 9060 XT': 'AMD Radeon RX 9070 XT · RX 9070 · RX 9060 XT के लिए',
-    'RDNA 4  ·  Experimental: RDNA 2/3 (RX 6000 / 7000 via Advanced settings)': 'RDNA 4  ·  प्रायोगिक: RDNA 2/3 (RX 6000 / 7000, उन्नत सेटिंग्स से)',
     'Voltage (mV)': 'वोल्टेज (mV)',
     'Memory (MHz)': 'मेमोरी (MHz)',
     'Power limit (%)': 'पावर लिमिट (%)',
@@ -279,7 +273,6 @@ T = {
     'Chosen automatically from your answer to question 1.': 'प्रश्न 1 के आपके उत्तर से अपने आप चुना गया।',
     'Still running: ': 'अभी भी चल रहा है: ',
     'no answer': 'कोई उत्तर नहीं',
-    'Ready · {gpu} (test engine missing – slower classic test)': 'तैयार · {gpu} (टेस्ट इंजन गायब – धीमा क्लासिक टेस्ट)',
     'Ready · {gpu}': 'तैयार · {gpu}',
     'AI test': 'AI टेस्ट',
     # v3.5.16
@@ -295,12 +288,6 @@ T = {
 # v3.5.25
 T.update({
     'Switch between Dark mode (default, matching spawnitems-group.gitlab.io) and Light mode.': 'डार्क मोड (डिफ़ॉल्ट) और लाइट मोड के बीच स्विच करें।',
-    'Built for AMD Radeon RX 9070 XT  (also RX 9070 · RX 9060 XT)': 'AMD Radeon RX 9070 XT के लिए निर्मित (RX 9070 · RX 9060 XT भी)',
-    'Experimental: RDNA 2/3 (RX 6000 / 7000 via More options) · Linux CLI': 'प्रयोगात्मक: RDNA 2/3 (अधिक विकल्पों में RX 6000/7000) · Linux CLI',
-    'Built for RX 9070 XT': 'RX 9070 XT के लिए निर्मित',
-    'Experimental: RDNA 2/3 & Linux': 'प्रयोगात्मक: RDNA 2/3 और Linux',
-    'Experimental (built primarily for RX 9070 XT).': 'प्रयोगात्मक (मुख्य रूप से RX 9070 XT के लिए निर्मित)।',
-    'Experimental: allows tuning of older RX 6000 / RX 7000 cards (RDNA 2 / 3). Built & verified primarily for RX 9070 XT (and RDNA 4).': 'प्रयोगात्मक: RX 6000 / RX 7000 (RDNA 2 / 3) कार्ड ट्यून करने की अनुमति देता है। मुख्य रूप से RX 9070 XT के लिए निर्मित।',
 })
 
 # v3.5.26 (iGPU auto-skip + multi-GPU selector)

@@ -7,7 +7,7 @@ test needs (HIP runtime, hipBLASLt, the FP16 / FP8 / INT8 kernels for the user's
 ~1.3 GB); every file is CRC-checked by zipfile. Nothing is installed system-wide; "Remove" deletes the folder.
 rdna4_aiprobe(.exe) then runs the test natively. Standard library only.
 
-CLI (for testing):  python ai_pack.py --install [--gpu "AMD Radeon RX 9070 XT"] | --status | --remove
+CLI (for testing):  python ai_pack.py --install [--gpu "AMD Radeon RX 7800 XT"] | --status | --remove
 """
 import io
 import json
@@ -25,9 +25,8 @@ INDEX = "https://stable.repo.amd.com/rocm/whl-next/"          # AMD's official R
 PACK_FORMAT = 3                                               # 2: + origami.dll; 3 (v3.5.16): + FP8 / INT8 kernels
 USER_AGENT = "RDNA4-SweetSpot-Tuner (AI test pack)"
 
-# GPU name -> LLVM target. RDNA 4 is the tuned family; RDNA 3 works with the same pack format (experimental).
-_ARCH = [(r"RX\s*9070", "gfx1201"), (r"RX\s*9060", "gfx1200"),
-         (r"RX\s*7900|RX\s*7950", "gfx1100"), (r"RX\s*7800|RX\s*7700", "gfx1101"), (r"RX\s*7600|RX\s*7650", "gfx1102")]
+# GPU name -> LLVM target. RDNA 3 (RX 7000) is the only supported family.
+_ARCH = [(r"RX\s*7900\s*GRE", "gfx1100"), (r"RX\s*7900|RX\s*7950", "gfx1100"), (r"RX\s*7800|RX\s*7700", "gfx1101"), (r"RX\s*7600|RX\s*7650", "gfx1102")]
 
 
 def arch_for_gpu(name):
@@ -149,7 +148,7 @@ def _selection(arch, windows):
             return False
         f = n[len(libdir):]
         # FP16 in/out (HH), FP8 in / FP16 out (F8F8_HF8) and INT8 in / INT32 out (I8I8_II8) kernels + the index, transform
-        # and helper files; all other data types are skipped (v3.5.16: FP8/INT8 added, ComfyUI uses them on RDNA 4)
+        # and helper files; all other data types are skipped (v3.5.16: FP8/INT8 added, ComfyUI uses them on RDNA 3)
         return ("_Type_" not in f) or f.startswith(("TensileLibrary_HH_", "TensileLibrary_F8F8_HF8_", "TensileLibrary_I8I8_II8_"))
     return [("rocm-sdk-core", core_pick), ("rocm-sdk-libraries", libs_pick), (f"rocm-sdk-device-{arch}", dev_pick)]
 
@@ -203,7 +202,7 @@ def install(work_dir, gpu_name, progress=None, log=print, stop=None):
             json.dump({"format": PACK_FORMAT, "rocm": ROCM_VERSION, "arch": arch, "gpu": gpu_name, "source": INDEX,
                        "created": time.strftime("%Y-%m-%d %H:%M"), "mb": mb, "files": files}, f, indent=1)
         with open(os.path.join(tmp, "README.txt"), "w", encoding="utf-8") as f:
-            f.write("AI test pack of the RDNA 4 Sweet-Spot Tuner.\n"
+            f.write("AI test pack of the RX 7000 Sweet-Spot Tuner.\n"
                     f"Parts of AMD's official ROCm {ROCM_VERSION} wheels (HIP runtime, hipBLASLt and its FP16 kernels for {arch}),\n"
                     f"downloaded unchanged from {INDEX}. License texts of the components are in the share/doc folders.\n"
                     "Used only by rdna4_aiprobe for the AI test. Safe to delete (the tuner can download it again).\n")
@@ -242,7 +241,7 @@ if __name__ == "__main__":
     ap.add_argument("--install", action="store_true")
     ap.add_argument("--remove", action="store_true")
     ap.add_argument("--status", action="store_true")
-    ap.add_argument("--gpu", default="AMD Radeon RX 9070 XT")
+    ap.add_argument("--gpu", default="AMD Radeon RX 7800 XT")
     ap.add_argument("--dir", default=os.path.dirname(os.path.abspath(__file__)))
     a = ap.parse_args()
     if a.install:

@@ -20,12 +20,13 @@ void PrintUsage() {
     std::cout << "Usage:\n"
               << "  rdna4_adlx_bridge.exe --list-gpus\n"
               << "  rdna4_adlx_bridge.exe [--gpu <unique_id|bus:N|idx:N>] --status\n"
-              << "  rdna4_adlx_bridge.exe [--gpu <id>] --set-uv <offset_mv>\n"
+              << "  rdna4_adlx_bridge.exe [--gpu <id>] --set-uv <offset_mv>   (RDNA 3: offset from stock max voltage)\n"
               << "  rdna4_adlx_bridge.exe [--gpu <id>] --set-vram <freq_mhz> <fast_timing_0_or_1>\n"
               << "  rdna4_adlx_bridge.exe [--gpu <id>] --set-power <limit_percent>\n"
               << "  rdna4_adlx_bridge.exe [--gpu <id>] --get-fan\n"
               << "  rdna4_adlx_bridge.exe [--gpu <id>] --set-fan <zero_rpm_0_or_1> <temp:speed,temp:speed,...>\n"
               << "  rdna4_adlx_bridge.exe [--gpu <id>] --get-limits\n"
+              << "  rdna4_adlx_bridge.exe [--gpu <id>] --get-applied\n"
               << "  rdna4_adlx_bridge.exe [--gpu <id>] --monitor <seconds> [interval_ms]\n"
               << "  rdna4_adlx_bridge.exe [--gpu <id>] --get-clock\n"
               << "  rdna4_adlx_bridge.exe [--gpu <id>] --set-clock <max_frequency_value>\n"
@@ -43,7 +44,7 @@ static int PciBusFromUniqueId(adlx_int uid) {
 }
 
 std::string EscapeJson(const char* s) {
-    if (!s) return "AMD Radeon RDNA 4 GPU";
+    if (!s) return "AMD Radeon RDNA 3 GPU";
     std::string out;
     for (; *s; ++s) {
         if (*s == '"' || *s == '\\') out += '\\';
@@ -260,17 +261,19 @@ int main(int argc, char* argv[]) {
                         exitCode = 1;
                     }
                 }
-                else if (cmd == "--set-uv" && (cmdArgc == 2 || (cmdArgc == 3 && std::string(cmdArgv[2]) == "--legacy-abs"))) {
+                else if (cmd == "--set-uv" && cmdArgc == 2) {
                     int uvOffset = std::stoi(cmdArgv[1]);
-                    bool legacyAbs = (cmdArgc == 3 && std::string(cmdArgv[2]) == "--legacy-abs");
                     IADLXInterfacePtr manualGfxIfc;
                     if (ADLX_SUCCEEDED(tuningService->GetManualGFXTuning(gpu, &manualGfxIfc)) && manualGfxIfc != nullptr) {
                         IADLXManualGraphicsTuning2Ptr manualGfx(manualGfxIfc);
                         if (manualGfx != nullptr) {
                             ADLX_IntRange voltRange = {0, 0, 0};
                             manualGfx->GetGPUVoltageRange(&voltRange);
-                            if (legacyAbs && voltRange.minValue > 0) {
-                                // RDNA 2/3: absolute max voltage. Stock = driver default (ADLX 2_1) – the range maximum
+                            if (voltRange.minValue <= 0) {
+                                std::cout << "{\"error\": \"Not an RDNA 3 card (driver reports offset voltage)\"}" << std::endl;
+                                exitCode = 1;
+                            } else {
+                                // RDNA 3: absolute max voltage. Stock = driver default (ADLX 2_1) – the range maximum
                                 // is only a fallback (on some cards the default sits below the maximum).
                                 int stockMv = voltRange.maxValue;
                                 IADLXManualGraphicsTuning2_1Ptr gfx21v(manualGfxIfc);
@@ -283,22 +286,13 @@ int main(int argc, char* argv[]) {
                                 } else {
                                     res = manualGfx->SetGPUVoltage(targetMv);
                                     if (ADLX_SUCCEEDED(res)) {
-                                        std::cout << "{\"status\": \"ok\", \"applied_uv_mv\": " << uvOffset << ", \"applied_abs_mv\": " << targetMv << ", \"stock_mv\": " << stockMv << "}" << std::endl;
+                                        adlx_int rb = 0;
+                                        manualGfx->GetGPUVoltage(&rb);
+                                        std::cout << "{\"status\": \"ok\", \"applied_uv_mv\": " << uvOffset << ", \"applied_abs_mv\": " << targetMv << ", \"stock_mv\": " << stockMv << ", \"readback_mv\": " << rb << "}" << std::endl;
                                     } else {
                                         std::cout << "{\"error\": \"SetGPUVoltage rejected by driver\", \"code\": " << res << "}" << std::endl;
                                         exitCode = 1;
                                     }
-                                }
-                            } else if (voltRange.minValue != 0 && uvOffset < voltRange.minValue) {
-                                std::cout << "{\"error\": \"Voltage offset below driver minimum\", \"min_mv\": " << voltRange.minValue << "}" << std::endl;
-                                exitCode = 1;
-                            } else {
-                                res = manualGfx->SetGPUVoltage(uvOffset);
-                                if (ADLX_SUCCEEDED(res)) {
-                                    std::cout << "{\"status\": \"ok\", \"applied_uv_mv\": " << uvOffset << "}" << std::endl;
-                                } else {
-                                    std::cout << "{\"error\": \"SetGPUVoltage rejected by driver\", \"code\": " << res << "}" << std::endl;
-                                    exitCode = 1;
                                 }
                             }
                         } else {
@@ -325,13 +319,18 @@ int main(int argc, char* argv[]) {
                                 exitCode = 1;
                             } else {
                                 ADLX_MEMORYTIMING_DESCRIPTION desc = fastTiming ? MEMORYTIMING_FAST_TIMING : MEMORYTIMING_DEFAULT;
-                                manualVram->SetMemoryTimingDescription(desc);
-                                res = manualVram->SetMaxVRAMFrequency(vramFreq);
-                                if (ADLX_SUCCEEDED(res)) {
-                                    std::cout << "{\"status\": \"ok\", \"vram_mhz\": " << vramFreq << ", \"fast_timing\": " << fastTiming << "}" << std::endl;
-                                } else {
-                                    std::cout << "{\"error\": \"SetMaxVRAMFrequency rejected by driver\", \"code\": " << res << "}" << std::endl;
+                                res = manualVram->SetMemoryTimingDescription(desc);
+                                if (ADLX_FAILED(res)) {
+                                    std::cout << "{\"error\": \"SetMemoryTimingDescription rejected by driver\", \"code\": " << res << "}" << std::endl;
                                     exitCode = 1;
+                                } else {
+                                    res = manualVram->SetMaxVRAMFrequency(vramFreq);
+                                    if (ADLX_SUCCEEDED(res)) {
+                                        std::cout << "{\"status\": \"ok\", \"vram_mhz\": " << vramFreq << ", \"fast_timing\": " << fastTiming << "}" << std::endl;
+                                    } else {
+                                        std::cout << "{\"error\": \"SetMaxVRAMFrequency rejected by driver\", \"code\": " << res << "}" << std::endl;
+                                        exitCode = 1;
+                                    }
                                 }
                             }
                         } else {
@@ -446,8 +445,8 @@ int main(int argc, char* argv[]) {
                     }
                 }
                 else if (cmd == "--get-limits") {
-                    // Driver ranges + factory defaults, used by the tuner to (a) detect absolute-voltage cards (RDNA 2/3:
-                    // volt min > 0), (b) take the real stock VRAM clock (idle telemetry reads ~100 MHz) and (c) never
+                    // Driver ranges + factory defaults, used by the tuner to (a) detect absolute-voltage RDNA 3 cards
+                    // (volt min > 0), (b) take the real stock VRAM clock (idle telemetry reads ~100 MHz) and (c) never
                     // search above the driver's VRAM maximum.
                     std::cout << "{\"status\": \"ok\"";
                     IADLXInterfacePtr gIfc;
@@ -476,9 +475,42 @@ int main(int argc, char* argv[]) {
                     }
                     std::cout << "}" << std::endl;
                 }
+                else if (cmd == "--get-applied") {
+                    // One-process readback of everything the logon script applies, so it can verify the driver state.
+                    // A missing interface only omits its key.
+                    std::cout << "{\"status\": \"ok\"";
+                    IADLXInterfacePtr aGfxIfc;
+                    if (ADLX_SUCCEEDED(tuningService->GetManualGFXTuning(gpu, &aGfxIfc)) && aGfxIfc != nullptr) {
+                        IADLXManualGraphicsTuning2Ptr aGfx(aGfxIfc);
+                        if (aGfx != nullptr) {
+                            adlx_int av = 0, af = 0;
+                            if (ADLX_SUCCEEDED(aGfx->GetGPUVoltage(&av))) std::cout << ", \"volt_mv\": " << av;
+                            if (ADLX_SUCCEEDED(aGfx->GetGPUMaxFrequency(&af))) std::cout << ", \"max_freq\": " << af;
+                        }
+                    }
+                    IADLXInterfacePtr aVramIfc;
+                    if (ADLX_SUCCEEDED(tuningService->GetManualVRAMTuning(gpu, &aVramIfc)) && aVramIfc != nullptr) {
+                        IADLXManualVRAMTuning2Ptr aVram(aVramIfc);
+                        if (aVram != nullptr) {
+                            adlx_int am = 0;
+                            ADLX_MEMORYTIMING_DESCRIPTION ad = MEMORYTIMING_DEFAULT;
+                            if (ADLX_SUCCEEDED(aVram->GetMaxVRAMFrequency(&am))) std::cout << ", \"vram_mhz\": " << am;
+                            if (ADLX_SUCCEEDED(aVram->GetMemoryTimingDescription(&ad))) std::cout << ", \"fast_timing\": " << (ad == MEMORYTIMING_FAST_TIMING ? 1 : 0);
+                        }
+                    }
+                    IADLXInterfacePtr aPowIfc;
+                    if (ADLX_SUCCEEDED(tuningService->GetManualPowerTuning(gpu, &aPowIfc)) && aPowIfc != nullptr) {
+                        IADLXManualPowerTuningPtr aPow(aPowIfc);
+                        if (aPow != nullptr) {
+                            adlx_int ap = 0;
+                            if (ADLX_SUCCEEDED(aPow->GetPowerLimit(&ap))) std::cout << ", \"power_pct\": " << ap;
+                        }
+                    }
+                    std::cout << "}" << std::endl;
+                }
                 else if (cmd == "--get-clock" || (cmd == "--set-clock" && cmdArgc == 2)) {
-                    // Boost-clock cap (Adrenalin "Max Frequency"). RDNA 4 exposes it as an offset (range includes
-                    // negative values), older generations as an absolute MHz value – the range tells the tuner which.
+                    // Boost-clock cap (Adrenalin "Max Frequency"). RDNA 3 exposes it as an absolute MHz value; the
+                    // range lets the tuner verify that (a negative minimum would mean an offset-style RDNA 4 card).
                     IADLXInterfacePtr manualGfxIfc;
                     if (ADLX_SUCCEEDED(tuningService->GetManualGFXTuning(gpu, &manualGfxIfc)) && manualGfxIfc != nullptr) {
                         IADLXManualGraphicsTuning2Ptr manualGfx(manualGfxIfc);

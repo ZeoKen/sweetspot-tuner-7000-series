@@ -25,7 +25,8 @@ else:
 LOG_FILE = os.path.join(WORK_DIR, "tuner_debug.log")
 STATE_FILE = os.path.join(WORK_DIR, "tuner_state.json")
 BRIDGE_EXE = os.path.join(WORK_DIR, "rdna4_adlx_bridge.exe")
-XML_PROFILE_PATH = os.path.join(WORK_DIR, "RDNA4_SweetSpot_Adrenalin.xml")
+APP_NAME = "RX 7000 Sweet-Spot Tuner"
+PLACEHOLDER_GPU = "AMD Radeon RDNA 3 GPU"
 CHEATSHEET_PATH = os.path.join(WORK_DIR, "Adrenalin_Manuelle_Werte.txt")
 AI_STRESS_SCRIPT = os.path.join(WORK_DIR, "ai_stress.py")
 AI_STRESS_RESULT = os.path.join(WORK_DIR, "ai_stress_result.json")
@@ -58,25 +59,20 @@ def _ai_python_candidates():
 
 
 AI_PYTHON_CANDIDATES = _ai_python_candidates()
-AI_HARDEN_STEP_MV = 6          # so viel Spannung kommt je gescheitertem KI-Lauf zurück
-AI_HARDEN_MAX_ROUNDS = 12      # Phase 1 rarely fails before the preset floor, so Phase 3 needs room to walk back (14/10 mV steps)
-AI_FAIL_EXTRA_MV = 6           # extra reserve when the hardening needed back-offs: the value sits close to the edge
-AUTOSTART_TASKS = ["RDNA4_SweetSpot_AutoApply", "RX9070XT_SweetSpot_AutoApply"]
+AUTOSTART_TASKS = ["RX7000_SweetSpot_AutoApply", "RDNA4_SweetSpot_AutoApply", "RX9070XT_SweetSpot_AutoApply"]
 
 MAX_HOTSPOT_TEMP_C = 94.0
 VRAM_MAX_OFFSET_MHZ = 350
-AUTO_PL_MAX_LOSS = 0.02        # Default efficiency loss budget (2 %)
-AUTO_PL_FLOOR_PCT = -20        # Capped at -20 % so heavy 3D loads (e.g. Steel Nomad) stay within ~2 %
 
 GOAL_PROFILES = {
     "gamer": {
         "label": "Performance",
         "pl_mode": "up",
-        "pl_max_pct": 10,
+        "pl_max_pct": 15,
         "pl_floor_pct": 0,
         "pl_max_loss": 0.0,
         # v3.5.12 goal optimizer (smart_engine.search_power): metric + measured grid power limit x max-clock offset
-        "objective": "perf", "pl_grid": [0, 5, 10], "clock_grid": [0, 100, 200],
+        "objective": "perf", "pl_grid": [0, 5, 10, 15], "clock_grid": [0, 100, 200],
     },
     "balanced": {
         "label": "Balanced",
@@ -97,44 +93,21 @@ GOAL_PROFILES = {
 }
 
 SAFETY_PROFILES = {
+    # max_uv_floor_mv: RDNA 3 (RX 7800 XT reports: daily-stable about -50...-100 mV; provisional, recalibrate from logs)
     "rock_solid": {
         "label": "Stable",
-        "uv_guard_mv": 24,
-        "vram_guard_mhz": 25,
-        "min_slope_per_25mhz": 3.2,
-        "max_warm_spread_gbps": 3.2,
-        "max_uv_floor_mv": -115,
-        "classic_uv_floor_mv": -55,          # v3.5.14: limit of the classic fallback (no error counting)
-        "vram_max_offset_mhz": 250,
-        "ai_soak_sec": 300,
-        "burnin_sec": 45,
-        "ai_margin_mv": 4
+        "max_uv_floor_mv": -100,
+        "vram_max_offset_mhz": 250
     },
     "balanced": {
         "label": "Standard",
-        "uv_guard_mv": 14,
-        "vram_guard_mhz": 15,
-        "min_slope_per_25mhz": 2.8,
-        "max_warm_spread_gbps": 3.8,
-        "max_uv_floor_mv": -125,
-        "classic_uv_floor_mv": -65,          # v3.5.14: limit of the classic fallback (no error counting)
-        "vram_max_offset_mhz": 300,
-        "ai_soak_sec": 180,
-        "burnin_sec": 30,
-        "ai_margin_mv": 3
+        "max_uv_floor_mv": -130,
+        "vram_max_offset_mhz": 300
     },
     "aggressive": {
         "label": "Aggressive",
-        "uv_guard_mv": 6,
-        "vram_guard_mhz": 10,
-        "min_slope_per_25mhz": 2.0,
-        "max_warm_spread_gbps": 6.5,
-        "max_uv_floor_mv": -135,
-        "classic_uv_floor_mv": -75,          # v3.5.14: limit of the classic fallback (no error counting)
-        "vram_max_offset_mhz": VRAM_MAX_OFFSET_MHZ,
-        "ai_soak_sec": 90,
-        "burnin_sec": 20,
-        "ai_margin_mv": 0
+        "max_uv_floor_mv": -160,
+        "vram_max_offset_mhz": VRAM_MAX_OFFSET_MHZ
     }
 }
 
@@ -247,7 +220,16 @@ def detect_radeon_gpu_name(gpu_id=None):
     g = pick_default_gpu(list_radeon_gpus(), preferred_uid=gpu_id)
     if g and g.get("name"):
         return g["name"]
-    return "AMD Radeon RDNA 4 GPU"
+    return PLACEHOLDER_GPU
+
+
+RDNA3_NAME_RE = re.compile(r'RX\s*7\d{3}', re.I)
+
+
+def is_rdna3(gpu_name, limits):
+    """This build supports AMD Radeon RX 7000 only: the name matches RX 7xxx AND the driver reports an absolute
+    (positive) voltage range - RDNA 4 reports an offset range (volt_min <= 0)."""
+    return bool(RDNA3_NAME_RE.search(str(gpu_name or ""))) and int((limits or {}).get("volt_min") or 0) > 0
 
 
 class PIXELFORMATDESCRIPTOR(ctypes.Structure):
@@ -422,14 +404,281 @@ void main() {
 """
 
 
+_LOGON_SCRIPT = r"""# RX 7000 Sweet-Spot Tuner - staged logon apply (generated, safe to read)
+# Stages: wait, reset, power_uv, vram, clock, fan, verify, desktop. The canary file holds the stage in progress;
+# if the PC hangs or goes black, the next logon degrades the values; two failed logons switch auto-apply off.
+param([string]$Dir = '__DIR__', [string]$Bridge = '', [string]$Stress = '', [string]$TaskName = '__TASK__', [switch]$Fast,
+       [ValidateSet('auto','crash','clean')][string]$ShutdownProbe = 'auto')
+if (-not $Bridge) { $Bridge = Join-Path $Dir 'rdna4_adlx_bridge.exe' }
+$valsFile = Join-Path $Dir 'sweetspot_values.json'
+$canary = Join-Path $Dir 'boot_canary.lock'
+$log = Join-Path $Dir 'watchdog.log'
+$appTitle = 'RX 7000 Sweet-Spot Tuner'
+function Note($m) { Add-Content -Path $log -Value ("[" + (Get-Date -Format s) + "] " + $m) }
+function Nap([int]$s) { if (-not $Fast -and $s -gt 0) { Start-Sleep -Seconds $s } }
+function Box([string]$text) {
+    if ($Fast) { return }
+    try {
+        Add-Type -AssemblyName System.Windows.Forms
+        [System.Windows.Forms.MessageBox]::Show($text, $appTitle) | Out-Null
+    } catch {}
+}
+$gpuArgs = @()
+$v = $null
+try {
+    $v = Get-Content $valsFile -Raw | ConvertFrom-Json
+    if ($null -ne $v.gpu_id -and "$($v.gpu_id)" -ne "") { $gpuArgs = @('--gpu', "$($v.gpu_id)") }
+} catch {}
+if ($null -eq $v) { Note 'sweetspot_values.json missing or unreadable - nothing applied'; exit 1 }
+if ($null -eq $v.PSObject.Properties['bad_logons']) { $v | Add-Member -NotePropertyName bad_logons -NotePropertyValue 0 }
+if ($null -eq $v.PSObject.Properties['disabled']) { $v | Add-Member -NotePropertyName disabled -NotePropertyValue $false }
+if (-not $Stress) {
+    $se = if ($v.stress_exe) { "$($v.stress_exe)" } else { 'rdna4_stress.exe' }
+    $Stress = Join-Path $Dir $se
+}
+function SetProp([string]$n, $val) { $v | Add-Member -NotePropertyName $n -NotePropertyValue $val -Force }
+function Call([string[]]$a) {
+    try {
+        $o = & $Bridge @gpuArgs @a 2>$null | Out-String
+        $j = $o | ConvertFrom-Json
+        if ($null -eq $j) { return [pscustomobject]@{ error = 'no JSON' } }
+        return $j
+    } catch {
+        return [pscustomobject]@{ error = 'no JSON' }
+    }
+}
+function Save { $v | ConvertTo-Json | Set-Content -Path $valsFile -Encoding UTF8 }
+function Stage([string]$s) { Set-Content -Path $canary -Value $s; Note "stage $s" }
+function Degrade([string]$st) {
+    if (($st -in 'vram', 'clock', 'fan', 'verify', 'desktop') -and ($v.vram_oc -or $null -ne $v.clock_cap)) {
+        $v.vram_oc = $false; $v.fast_timing = 0; $v.clock_cap = $null
+        Note "previous logon failed at stage $st -> VRAM overclock and clock cap are no longer applied at logon"
+    } else {
+        $v.uv_mv = [math]::Min(0, [int]$v.uv_mv + 10)
+        Note "previous logon failed at stage $st -> +10 mV"
+    }
+}
+function SwitchOff {
+    $v.disabled = $true
+    schtasks /Change /TN $TaskName /DISABLE 2>&1 | Out-Null
+    Call @('--reset') | Out-Null
+    Save
+    Remove-Item $canary -Force -ErrorAction SilentlyContinue
+    Note "auto-apply switched off after $($v.bad_logons) failed logons"
+    Box "Auto-apply was switched off after $($v.bad_logons) failed logons. Factory settings are active. Re-run the tuner (preset Stable) to get new values."
+    exit 1
+}
+# a failed logon: factory values, count it, optionally degrade the values, switch off at the second failure
+function FailNow([string]$why, [string]$degradeStage = '') {
+    Note $why
+    Call @('--reset') | Out-Null
+    $v.bad_logons = [int]$v.bad_logons + 1
+    if ($degradeStage) { Degrade $degradeStage }
+    if ($v.bad_logons -ge 2) { SwitchOff }
+    Save
+    Remove-Item $canary -Force -ErrorAction SilentlyContinue
+    exit 1
+}
+# was the last shutdown unexpected (Kernel-Power 41 / EventLog 6008 after the canary was written)?
+function UncleanShutdownSince([datetime]$t) {
+    if ($ShutdownProbe -eq 'crash') { return $true }
+    if ($ShutdownProbe -eq 'clean') { return $false }
+    try {
+        $e = @(Get-WinEvent -FilterHashtable @{LogName='System'; StartTime=$t} -ErrorAction SilentlyContinue |
+               Where-Object { ($_.Id -eq 41 -and $_.ProviderName -match 'Kernel-Power') -or ($_.Id -eq 6008 -and $_.ProviderName -eq 'EventLog') })
+        return ($e.Count -gt 0)
+    } catch { return $true }
+}
+
+# 1. disabled after repeated failures
+if ($v.disabled) {
+    Note 'auto-apply disabled after repeated failed logons - re-run the tuner to re-enable'
+    exit 0
+}
+
+# 2. canary left by the previous logon = it did not finish
+if (Test-Path $canary) {
+    $st = "$(Get-Content $canary -Raw)".Trim()
+    $cwhen = (Get-Item $canary).LastWriteTime
+    if ($st -eq 'wait' -or -not (UncleanShutdownSince $cwhen)) {
+        Note "leftover canary (stage $st) without an unexpected shutdown - ignored, not counted"
+        Remove-Item $canary -Force -ErrorAction SilentlyContinue
+    } else {
+        $v.bad_logons = [int]$v.bad_logons + 1
+        Degrade $st
+        SetProp 'events_checked' (Get-Date).ToString('o')
+        if ($v.bad_logons -ge 2) { SwitchOff }
+        Call @('--reset') | Out-Null
+        Save
+        Remove-Item $canary -Force -ErrorAction SilentlyContinue
+        exit 1
+    }
+}
+
+# 3. self-heal from the event log
+$healed = $false
+try {
+    $since = if ($v.events_checked) { [datetime]::Parse($v.events_checked) } else { [datetime]::Parse($v.last_apply) }
+    SetProp 'events_checked' (Get-Date).ToString('o')
+    $ev = @(Get-WinEvent -FilterHashtable @{LogName='System'; StartTime=$since} -ErrorAction SilentlyContinue |
+            Where-Object { ($_.Id -eq 4101 -and $_.ProviderName -eq 'Display') -or
+                           ($_.ProviderName -match 'amdkmdag|amduw' -and $_.Level -in 1,2) -or
+                           ($_.Id -eq 41 -and $_.ProviderName -match 'Kernel-Power') -or
+                           ($_.ProviderName -match 'WHEA' -and $_.Level -in 1,2) })
+    if ($ev.Count -gt 0 -and ($v.uv_mv -lt 0 -or ($v.vram_oc -and $v.vram_mhz -gt $v.base_vram_mhz))) {
+        $old = "$($v.uv_mv) mV / $($v.vram_mhz) MHz"
+        $v.uv_mv = [math]::Min(0, $v.uv_mv + $v.heal_mv)
+        if ($v.vram_oc -and $v.vram_mhz -gt $v.base_vram_mhz) { $v.vram_mhz = [math]::Max($v.base_vram_mhz, $v.vram_mhz - $v.heal_vram_mhz) }
+        $v.heals = $v.heals + 1
+        $healed = $true
+        Note ("Driver reset / power event seen in the event log (" + $ev.Count + "x since last apply) -> safer values: " + $old + " -> $($v.uv_mv) mV / $($v.vram_mhz) MHz")
+    }
+} catch { Note ("Event log check failed: " + $_) }
+
+# 4. wait for the driver
+Nap __EXTRA__
+Stage 'wait'
+$ready = $false
+$tries = if ($Fast) { 1 } else { 24 }
+for ($i = 0; $i -lt $tries; $i++) {
+    $s = Call @('--status')
+    if ($null -eq $s.PSObject.Properties['error']) { $ready = $true; break }
+    Nap 5
+}
+if (-not $ready) {
+    Note 'driver not ready after 120 s - skipped'
+    Remove-Item $canary -Force -ErrorAction SilentlyContinue
+    exit 0
+}
+Nap 20
+
+# 5. reset + driver change check
+Stage 'reset'
+Call @('--reset') | Out-Null
+Nap 2
+# a new AMD driver can change how far a card undervolts -> safer values once and a message to re-tune
+$drvCtl = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | Where-Object { $_.Name -like '*Radeon*' })
+$drvNow = ($drvCtl | Where-Object { $v.gpu_name -and $_.Name -eq $v.gpu_name } | Select-Object -First 1).DriverVersion
+if (-not $drvNow) { $drvNow = ($drvCtl | Where-Object { $_.Name -match 'RX\s*\d' } | Select-Object -First 1).DriverVersion }
+if (-not $drvNow) { $drvNow = ($drvCtl | Select-Object -First 1).DriverVersion }
+$drvChanged = $false
+if ($v.driver -and $drvNow -and ($drvNow -ne $v.driver)) {
+    $old = "$($v.uv_mv) mV / $($v.vram_mhz) MHz"
+    $v.uv_mv = [math]::Min(0, $v.uv_mv + 15)
+    if ($v.vram_oc -and $v.vram_mhz -gt $v.base_vram_mhz) { $v.vram_mhz = [math]::Max($v.base_vram_mhz, $v.vram_mhz - 25) }
+    Note ("AMD driver changed (" + $v.driver + " -> " + $drvNow + ") -> safer values: " + $old + " -> $($v.uv_mv) mV / $($v.vram_mhz) MHz")
+    $v.driver = $drvNow
+    $drvChanged = $true
+}
+
+# 6. power limit + voltage
+Stage 'power_uv'
+if ($v.power_pct -ne 0) { Call @('--set-power', $v.power_pct) | Out-Null }
+$r = Call @('--set-uv', $v.uv_mv)
+if ($r.error) { FailNow "set-uv rejected: $($r.error)" }
+$absMv = $r.readback_mv
+Nap 3
+
+# 7. VRAM
+Stage 'vram'
+if ($v.vram_oc) {
+    $r = Call @('--set-vram', $v.vram_mhz, $v.fast_timing)
+    if ($r.error) { FailNow "set-vram rejected: $($r.error)" 'vram' }
+}
+Nap 5
+
+# 8. clock cap
+Stage 'clock'
+if ($null -ne $v.clock_cap) { Call @('--set-clock', $v.clock_cap) | Out-Null }
+Nap 2
+
+# 9. fan
+Stage 'fan'
+if ($null -ne $v.fan) { Call @('--set-fan', $v.fan[0], $v.fan[1]) | Out-Null }
+
+# 10. read back and compare
+Stage 'verify'
+function Check($ap) {
+    $bad = @()
+    if ($null -ne $ap.volt_mv -and $null -ne $absMv -and [int]$ap.volt_mv -ne [int]$absMv) { $bad += 'uv' }
+    if ($v.vram_oc) {
+        if ($null -ne $ap.vram_mhz -and [math]::Abs([int]$ap.vram_mhz - [int]$v.vram_mhz) -gt 10) { $bad += 'vram' }
+        elseif ($null -ne $ap.fast_timing -and [int]$ap.fast_timing -ne [int]$v.fast_timing) { $bad += 'vram' }
+    }
+    if ($null -ne $ap.power_pct -and [int]$ap.power_pct -ne [int]$v.power_pct) { $bad += 'power' }
+    if ($null -ne $v.clock_cap -and $null -ne $ap.max_freq -and [math]::Abs([int]$ap.max_freq - [int]$v.clock_cap) -gt 10) { $bad += 'clock' }
+    return $bad
+}
+$applied = Call @('--get-applied')
+if ($null -eq $applied.PSObject.Properties['error']) {
+    $bad = @(Check $applied)
+    if ($bad.Count -gt 0) {
+        foreach ($b in $bad) {
+            Note "readback mismatch ($b): applied = $($applied | ConvertTo-Json -Compress) - re-issuing once"
+            switch ($b) {
+                'uv'    { Call @('--set-uv', $v.uv_mv) | Out-Null }
+                'vram'  { Call @('--set-vram', $v.vram_mhz, $v.fast_timing) | Out-Null }
+                'power' { Call @('--set-power', $v.power_pct) | Out-Null }
+                'clock' { Call @('--set-clock', $v.clock_cap) | Out-Null }
+            }
+        }
+        Nap 2
+        $applied = Call @('--get-applied')
+        if ($null -eq $applied.PSObject.Properties['error']) {
+            foreach ($b in @(Check $applied)) { Note "readback still differs after re-issue ($b)" }
+        }
+    }
+}
+
+# 11. light-load check
+Stage 'desktop'
+if (Test-Path $Stress) {
+    $sa = @('--test', 'desktop', '--seconds', '30', '--quiet')
+    if ($null -ne $v.pci_bus -and "$($v.pci_bus)" -ne '') { $sa += @('--pci-bus', "$($v.pci_bus)") }
+    & $Stress @sa 2>$null | Out-Null
+    $code = $LASTEXITCODE
+    if ($code -eq 3) {
+        Note 'desktop check could not run (exit 3) - skipped'
+    } elseif ($code -ne 0) {
+        FailNow "desktop light-load check failed (exit $code) -> factory values" 'desktop'
+    }
+} else {
+    Note 'desktop check skipped (rdna4_stress.exe missing)'
+}
+
+# 12. idle window with the canary still in place, then done
+Nap 60
+$v.bad_logons = 0
+$v.last_apply = (Get-Date).ToString('o')
+Save
+Remove-Item $canary -Force -ErrorAction SilentlyContinue
+Note 'logon apply verified'
+if ($drvChanged) {
+    Box "A new AMD graphics driver was installed.`n`nA new driver can change how far your card undervolts, so the Sweet-Spot Tuner applied safer values: $($v.uv_mv) mV / $($v.vram_mhz) MHz.`nRe-run the tuner for verified values with this driver."
+}
+if ($healed) {
+    Box "Windows reported a graphics driver reset or power event since the last start.`n`nThe Sweet-Spot Tuner applied safer values: $($v.uv_mv) mV / $($v.vram_mhz) MHz.`nRe-run the tuner (preset Stable) for new verified values."
+}
+exit 0
+"""
+
+
+def render_logon_script(work_dir, task_name, extra_wait_s=0):
+    """Full PowerShell text of the logon-apply script. extra_wait_s: extra sleep before the driver wait
+    (used when the task could not be registered with /DELAY)."""
+    return (_LOGON_SCRIPT.replace("__DIR__", str(work_dir).replace("'", "''"))
+            .replace("__TASK__", str(task_name).replace("'", "''"))
+            .replace("__EXTRA__", str(int(extra_wait_s))))
+
+
 class RDNA4AutoTuner:
     def __init__(self, log_callback=None, telemetry_callback=None, safety_mode="balanced",
                  fast_timing=False, power_limit=0, log_fan=False, autostart=True, keep_fan=True,
-                 vram_oc=True, power_mode=None, goal_mode="balanced", experimental_rdna23=False,
-                 use_clock_cap=False, smart_mode=True, boost_limit_stock=False, vram_only_min=0,
+                 vram_oc=True, power_mode=None, goal_mode="balanced",
+                 use_clock_cap=False, boost_limit_stock=False, vram_only_min=0,
                  gpu_id=None, pci_bus=None):
         # vram_oc: search a higher GDDR6 clock (default). Off = only the voltage is tuned, VRAM stays at factory clock.
-        # power_mode: "off" (driver default), "manual" (power_limit %), "auto" (efficiency search, see auto_power_limit).
+        # power_mode: "off" (driver default), "manual" (power_limit %), "auto" (goal search in smart_engine).
         self.gpu_id = gpu_id
         try:
             self.pci_bus = int(pci_bus) if pci_bus is not None and int(pci_bus) >= 0 else None
@@ -437,7 +686,6 @@ class RDNA4AutoTuner:
             self.pci_bus = None
         self.vram_oc = bool(vram_oc)
         self.use_clock_cap = bool(use_clock_cap)   # boost-clock cap (Stable/Standard), see smart_engine.PRESETS
-        self.smart_mode = bool(smart_mode)         # use rdna4_stress + smart_engine when available
         self.clock_cap = None                      # value for "--set-clock" (None = driver default)
         self.cap_mhz = 0
         self._smart_rem = None
@@ -465,8 +713,6 @@ class RDNA4AutoTuner:
         self._run_start_t = time.time()
         self._progress_val = 0.0
         self.stop_event = threading.Event()
-        self.experimental_rdna23 = bool(experimental_rdna23)
-        self.is_legacy_rdna = False
         self.drv_limits = {}
         self.last_report_title = ""
         self.last_report_md = ""
@@ -474,10 +720,9 @@ class RDNA4AutoTuner:
         self._est_total_sec = self._estimate_total_seconds()
         self.push_progress(0.02, phase="baseline")
         self.logged_renderer = False
-        self.last_valid_clk = 2950
+        self.last_valid_clk = 2400
         self.last_valid_pwr = 215
         self.last_vram_jitter = 0.0
-        self.vram_bw_map = {}
         self._run_start_t = None
         self._est_total_sec = 240.0
         self._progress_val = 0.0
@@ -487,7 +732,7 @@ class RDNA4AutoTuner:
 
     def load_state(self):
         return {
-            "gpu_name": "AMD Radeon RDNA 4 GPU",
+            "gpu_name": PLACEHOLDER_GPU,
             "safety_mode": self.safety_mode,
             "phase": "baseline",
             "baseline_clock_mhz": 0,
@@ -517,24 +762,11 @@ class RDNA4AutoTuner:
             pass
 
     def _estimate_total_seconds(self):
-        if getattr(self, "smart_mode", False) and smart_engine.tool_path(WORK_DIR):
-            # baseline (~25 s) + smart engine plan + final measurement/export (~20 s)
-            return 45.0 + smart_engine.estimate_seconds(self.safety_mode, self.vram_oc, self.power_mode)
-        est = 45.0  # Baseline + Phase 0/3b
-        est += 55.0   # Phase 1 UV Funnel
-        if self.vram_oc:
-            est += 45.0
-        if self.power_mode == "auto":
-            est += 55.0
-        soak = int(self.profile_cfg.get("ai_soak_sec", 180))
-        burn = int(self.profile_cfg.get("burnin_sec", 30))
-        # Realistisch 2 Runden (Fehlschlag + finaler Pass) + 30s RT pro Runde
-        est += 2.0 * (burn + 30.0 + soak)
-        return max(90.0, est)
+        # baseline (~25 s) + smart engine plan + final measurement/export (~20 s)
+        return 45.0 + smart_engine.estimate_seconds(self.safety_mode, self.vram_oc, self.power_mode)
 
     def push_progress(self, target_frac=None, phase=None):
-        if getattr(self, "smart_mode", False) and smart_engine.tool_path(WORK_DIR):
-            target_frac = None      # smart engine: progress is purely time-planned (smooth, no jumps)
+        target_frac = None      # smart engine: progress is purely time-planned (smooth, no jumps)
         if self._run_start_t is None:
             self._run_start_t = time.time()
             self._est_total_sec = self._estimate_total_seconds()
@@ -750,8 +982,6 @@ class RDNA4AutoTuner:
 
     def _call_bridge(self, args, quiet=False):
         args = [str(a) for a in args]
-        if self.is_legacy_rdna and len(args) >= 2 and args[0] == "--set-uv" and "--legacy-abs" not in args:
-            args = args + ["--legacy-abs"]
         if self.gpu_id is not None and args and args[0] not in ("--gpu", "--list-gpus"):
             args = ["--gpu", str(self.gpu_id)] + args
         if not os.path.exists(BRIDGE_EXE):
@@ -1251,7 +1481,7 @@ class RDNA4AutoTuner:
 
     def _active_gpu_name(self):
         n = self.state.get("gpu_name")
-        if n and n != "AMD Radeon RDNA 4 GPU":
+        if n and n != PLACEHOLDER_GPU:
             return n
         return _gpu_name_cached(self.gpu_id)
 
@@ -1303,7 +1533,7 @@ class RDNA4AutoTuner:
             if self.pci_bus is not None:
                 gpu_args += ["--pci-bus", str(self.pci_bus)]
             gname = self._active_gpu_name()
-            if gname and gname != "AMD Radeon RDNA 4 GPU":
+            if gname and gname != PLACEHOLDER_GPU:
                 gpu_args += ["--gpu", gname]
             cmd = ([what, "--pack", ai_pack.pack_dir(WORK_DIR), "--seconds", str(int(seconds)), "--out", AI_STRESS_RESULT] + gpu_args
                    if kind == "native" else
@@ -1423,261 +1653,12 @@ class RDNA4AutoTuner:
         if self.power_limit != 0:
             self.call_bridge(["--set-power", self.power_limit], quiet=True)
 
-    def auto_power_limit(self):
-        """Goal-aware Auto Power Limit measured under Combined Cross-Load (Core + VRAM) for realistic 3D load."""
-        gcfg = self.goal_cfg
-        pl_dir = gcfg["pl_mode"]
-        self.power_limit = 0
-        self.call_bridge(["--set-power", 0], quiet=True)
-        time.sleep(1.0)
-        self.run_gpu_validation_pass(8, mode="combined_burnin")
-
-        if pl_dir == "up":
-            self.log(f"Phase 2b: Auto power limit ({gcfg['label']}) - testing 0 % to +{gcfg['pl_max_pct']} % for max 3D performance...")
-        else:
-            keep_pct = 100 - gcfg["pl_max_loss"] * 100
-            self.log(f"Phase 2b: Auto power limit ({gcfg['label']}) - lowest limit down to {gcfg['pl_floor_pct']} % keeping >= {keep_pct:.0f} % cross-load speed...")
-
-        refs = []
-        for _ in range(2):
-            ok, clk, pwr, gf = self.run_gpu_validation_pass(6, mode="combined_burnin")
-            if ok and gf > 0:
-                refs.append((gf, pwr, clk))
-        if not refs:
-            self.log("[!] Reference measurement failed - power limit stays at 0 %.")
-            return 0
-        ref_gf = round(sum(r[0] for r in refs) / len(refs), 1)
-        ref_pwr = int(sum(r[1] for r in refs) / len(refs))
-        ref_clk = max(r[2] for r in refs)
-        self.log(f"    -> Reference at 0 %: {ref_gf} GFLOPS | {ref_clk} MHz at {ref_pwr} W")
-
-        def probe(pct):
-            res = self.call_bridge(["--set-power", pct], quiet=True)
-            if "error" in res:
-                return None, str(res.get("error"))
-            time.sleep(1.0)
-            self.thermal_tripped = False
-            ok, clk, pwr, gf = self.run_gpu_validation_pass(6, mode="combined_burnin")
-            if getattr(self, "thermal_tripped", False):
-                return False, "thermal"
-            if not ok or self.check_windows_tdr_or_whea_errors(12):
-                self.call_bridge(["--reset"])
-                time.sleep(1.0)
-                self.call_bridge(["--set-uv", self.state["best_stable_uv_mv"]])
-                if self.vram_oc:
-                    self.call_bridge(["--set-vram", self.state["best_stable_vram_mhz"], self.ft])
-                return False, "unstable"
-            delta = round((gf / ref_gf - 1) * 100, 1)
-            self.emit_telemetry(power_w=pwr, gflops=gf)
-            return True, (gf, pwr, clk, delta)
-
-        best, best_val = 0, (ref_gf, ref_pwr, ref_clk, 0.0)
-
-        if pl_dir == "up":
-            for pct in range(5, gcfg["pl_max_pct"] + 1, 5):
-                passed, val = probe(pct)
-                if passed is None:
-                    self.log(f"    -> {pct:+d} % outside driver range ({val[:80]}).")
-                    break
-                if not passed:
-                    self.log(f"    -> {pct:+d} % stopped ({val}) - keeping {best:+d} %.")
-                    break
-                gf, pwr, clk, delta = val
-                gained = (gf >= best_val[0] * 1.004) or (clk >= best_val[2] + 15)
-                self.log(f"    -> {pct:+d} %: {gf} GFLOPS | {clk} MHz at {pwr} W ({delta:+.1f} %) " + ("[GAIN]" if gained else "- no extra gain"))
-                if gained:
-                    best, best_val = pct, val
-                else:
-                    break
-        else:
-            need = ref_gf * (1.0 - gcfg["pl_max_loss"])
-            best_eff = round(ref_gf / max(1.0, ref_pwr), 2)
-            fail_at = None
-            for pct in range(-5, gcfg["pl_floor_pct"] - 1, -5):
-                if self.stop_event.is_set():
-                    break
-                passed, val = probe(pct)
-                if passed is None:
-                    self.log(f"    -> {pct:+d} % outside driver range ({val[:80]}).")
-                    fail_at = pct
-                    break
-                if not passed:
-                    fail_at = pct
-                    break
-                gf, pwr, clk, delta = val
-                eff = round(gf / max(1.0, pwr), 2)
-                ok_speed = gf >= need
-                ok_eff = eff >= best_eff * 0.995
-                if ok_speed and ok_eff:
-                    tag = f"[OK | {eff} GF/W]"
-                elif not ok_speed:
-                    tag = f"- too slow ({eff} GF/W)"
-                else:
-                    tag = f"- within speed budget, probing deeper ({eff} vs {best_eff} GF/W)"
-                self.log(f"    -> {pct:+d} %: {gf} GFLOPS at {pwr} W (compute {delta:+.1f} %) {tag}")
-                if not ok_speed:
-                    fail_at = pct
-                    break
-                if ok_eff or (pwr < best_val[1] - 6):
-                    best, best_val, best_eff = pct, val, max(best_eff, eff)
-            if fail_at is not None and not self.stop_event.is_set():
-                for pct in range(best - 1, fail_at, -1):
-                    if self.stop_event.is_set():
-                        break
-                    passed, val = probe(pct)
-                    if not passed:
-                        break
-                    gf, pwr, clk, delta = val
-                    eff = round(gf / max(1.0, pwr), 2)
-                    ok_speed = gf >= need
-                    ok_eff = eff >= best_eff * 0.995
-                    self.log(f"    -> {pct:+d} %: {gf} GFLOPS at {pwr} W (compute {delta:+.1f} %) "
-                             + (f"[OK | {eff} GF/W]" if (ok_speed and ok_eff) else "- stopped"))
-                    if not (ok_speed and ok_eff):
-                        break
-                    best, best_val, best_eff = pct, val, max(best_eff, eff)
-
-        self.power_limit = best
-        self.call_bridge(["--set-power", best], quiet=True)
-        gf, pwr, _clk, delta = best_val
-        if best < 0 and pwr > ref_pwr:
-            pwr = ref_pwr
-        self.pl_result = {"pct": best, "pwr0": ref_pwr, "pwr": pwr, "loss": delta, "goal": self.goal_mode}
-        if best == 0:
-            self.log(f"[OK] Auto power limit ({self.goal_mode}): staying at 0 % ({ref_pwr} W).")
-        else:
-            self.log(f"[OK] Auto power limit ({self.goal_mode}): {best:+d} % -> {ref_pwr} W -> {pwr} W "
-                     f"({round((pwr / max(1, ref_pwr) - 1) * 100):+d} % power) for {delta:+.1f} % compute.")
-        return best
-
-    def ai_hardening(self, uv, vram):
-        """Phase 3: Die im Schnelltest gefundenen Werte müssen einen langen KI-Lauf bestehen.
-
-        Scheitert der Lauf, kommt Spannung zurück (und ab dem zweiten Fehlschlag bzw. bei Speicherfehlern auch
-        VRAM-Takt), bis ein kompletter Lauf fehlerfrei ist. Danach wird die Profil-Reserve aufgeschlagen."""
-        soak = self.profile_cfg["ai_soak_sec"]
-        burn = self.profile_cfg["burnin_sec"]
-        margin = self.profile_cfg["ai_margin_mv"]
-        base_vram = self.state["base_vram_mhz"]
-        busy = self.gpu_busy_with_ai()
-        if busy:
-            self.log(f"[!] Port {busy} is in use (ComfyUI / Studio running). Close the AI Studio and re-run for a valid AI soak.")
-        ai_available = (self.ai_engine()[0] is not None and not busy)
-        if ai_available:
-            # Gegenprobe auf Werkseinstellungen: schlägt der Test schon dort an, taugt er hier nicht als Richter.
-            self.call_bridge(["--reset"])
-            time.sleep(1.5)
-            if self.power_limit != 0:
-                self.call_bridge(["--set-power", self.power_limit], quiet=True)
-            verdict, text = self.run_ai_stress(25)
-            self.log(f"Phase 3 pre-check (stock settings, 25 s AI load): {verdict.upper()} – {text}")
-            if verdict != "pass":
-                ai_available = False
-                self.log("[!] AI stress test is not usable on this system right now -> using the built-in soak instead.")
-        else:
-            self.log(f"AI stress test not available ({'GPU busy' if busy else self.ai_engine()[1]}) -> using the built-in soak for the same duration.")
-        self.state["ai_verified"] = False
-        self.state["hardening_failed"] = False
-        for rnd in range(1, AI_HARDEN_MAX_ROUNDS + 1):
-            rnd_frac = 0.68 + ((rnd - 1) / AI_HARDEN_MAX_ROUNDS) * 0.24
-            self.push_progress(rnd_frac, phase="ai_hardening")
-            self.state["current_uv_mv"], self.state["current_vram_mhz"] = uv, vram
-            self.save_state()
-            self.call_bridge(["--set-uv", uv])
-            self.call_bridge(["--set-vram", vram, self.ft])
-            time.sleep(1.0)
-            self.log(f"Phase 3 round {rnd}: {uv} mV | {vram} MHz -> {burn}s cross-load burn-in"
-                     + (f" + {soak}s AI soak (near-full VRAM, FP16 matrices, load steps, RAM<->VRAM)..." if ai_available
-                        else f" + {soak}s built-in soak (core+VRAM cross-load, load chopping, partial-load boost)..."))
-            t_round = time.time()
-            verdict, text = self.run_ai_stress(soak) if ai_available else self.run_builtin_soak(soak)
-            if verdict == "skip":
-                self.log(f"[!] AI soak skipped: {text}")
-                ai_available = False
-                verdict, text = self.run_builtin_soak(soak)
-            if verdict == "pass" and not self.stop_event.is_set():
-                ok_burn, _, _, _ = self.run_gpu_validation_pass(burn, mode="combined_burnin")
-                if not ok_burn:
-                    verdict, text = "fail", "Cross-load burn-in failed"
-                else:
-                    self.log("    -> Running mandatory 30s divergent-branch shader stress (RT-style)...")
-                    ok_rt, _, _, _ = self.run_gpu_validation_pass(30, mode="rt_stress")
-                    if not ok_rt:
-                        verdict, text = "fail", "Divergent-branch shader stress failed"
-                    else:
-                        self.log("    -> Running mandatory 20s Cutscene Transient check...")
-                        ok_cut, _, _, _ = self.run_gpu_validation_pass(20, mode="cutscene_spike")
-                        if not ok_cut:
-                            verdict, text = "fail", "Cutscene transient check failed"
-            tdr = self.check_windows_tdr_or_whea_errors(int(time.time() - t_round) + 10)
-            if self.stop_event.is_set() or verdict == "aborted":
-                break
-            if verdict == "thermal":
-                self.log(f"[!] {text}. Aborting hardening – improve cooling or fan curve, then re-run.")
-                break
-            if verdict == "pass" and not tdr:
-                self.state["ai_verified"] = bool(ai_available)
-                extra = AI_FAIL_EXTRA_MV if rnd > 1 else 0
-                final_uv = min(0, uv + margin + extra)
-
-                self.log(f"[OK] Round {rnd} passed ({text}). Adding +{margin} mV preset reserve"
-                         + (f" +{extra} mV because earlier rounds failed (close to the edge)" if extra else "")
-                         + f" -> {final_uv} mV | {vram} MHz")
-                if not locals().get("_did_probe", False) and rnd > 1 and uv <= -20 and rnd < AI_HARDEN_MAX_ROUNDS:
-                    best_uv = final_uv
-                    probed_uv = uv - 4
-                    _did_probe = True
-                    uv = probed_uv
-                    self.log(f" -> Verified {best_uv} mV (raw {uv + 4} mV) | {vram} MHz; probing cautiously to {uv} mV")
-                    continue
-                return final_uv, vram
-            reason = "driver reset / WHEA event in Windows log" if (tdr and verdict == "pass") else text
-            mem_fault = any(k in reason for k in ("Speicherfehler", "Übertragungsfehler"))
-            # Hard crash (AI process died / hung, or Windows logged a driver reset): GDDR6 is a likely co-culprit,
-            # so step VRAM back too – not only the core voltage.
-            hard_crash = bool(tdr) or any(k in reason for k in ("abgestürzt", "hängt", "Laufzeitfehler", "Exit-Code"))
-            self.log(f" [!] Round {rnd} FAILED: {reason}")
-            self.call_bridge(["--reset"])
-            time.sleep(4.0)
-            if self.power_limit != 0:
-                self.call_bridge(["--set-power", self.power_limit], quiet=True)
-            _early_fail = any(k in str(locals().get("reason", "")).lower() for k in ("zyklus 0", "cycle 0", "pass 1", "burn-in"))
-            if mem_fault:
-                vram = max(base_vram, vram - 20)
-                if "probed_uv" in locals() and probed_uv is not None:
-                    uv = best_uv
-                    probed_uv = None
-                else:
-                    uv = min(0, uv + 6)
-            elif "probed_uv" in locals() and probed_uv is not None:
-                uv = best_uv
-                probed_uv = None
-                self.log(f" -> Probe step failed; reverting to last verified good {uv} mV | {vram} MHz")
-                return uv, vram
-            else:
-                _step_back = 14 if (_early_fail or rnd <= 3) else 10
-                uv = min(0, uv + _step_back)
-                if getattr(self, "vram_oc", False) and (hard_crash or uv == 0):
-                    vram = max(base_vram, vram - 15)
-                    if hard_crash:
-                        self.log(" -> Hard crash / driver reset: also stepping GDDR6 back by 15 MHz")
-            self.log(f" -> Backing off to {uv} mV | {vram} MHz")
-            if uv == 0 and vram == base_vram:
-                break
-        if self.power_limit != 0:
-            self.power_limit = 0
-            self.call_bridge(["--set-power", 0], quiet=True)
-            self.log(" -> Resetting power limit to 0 % because UV backed off to factory voltage.")
-        self.log("[!] No AI-stable point found within the back-off budget -> keeping factory voltage, VRAM clock and power limit.")
-        self.state["hardening_failed"] = True
-        return 0, base_vram
-
     def fan_args(self):
         if not (self.keep_fan and self.fan_cfg):
             return None
         return [1 if self.fan_cfg.get("zero_rpm") else 0, ",".join(f"{int(t)}:{int(sp)}" for t, sp in self.fan_cfg["curve"])]
 
-    def export_adrenalin_profile_and_autostart(self, uv_mv, vram_mhz, summary_line):
+    def apply_and_install_autostart(self, uv_mv, vram_mhz, summary_line):
         fa = self.fan_args()
         if fa:
             fres = self.call_bridge(["--set-fan"] + fa, quiet=True)
@@ -1689,31 +1670,14 @@ class RDNA4AutoTuner:
             self.call_bridge(["--set-clock", self.clock_cap], quiet=True)
         self.reapply_power()
 
-        gpu_name = self.state.get("gpu_name", "AMD Radeon RDNA 4 GPU")
-        safe_tag = re.sub(r'[^A-Za-z0-9]', '', gpu_name) or "RDNA4"
+        gpu_name = self.state.get("gpu_name", PLACEHOLDER_GPU)
         mode_label = self.profile_cfg["label"]
-
-        xml_content = f"""<?xml version="1.0" encoding="UTF-8"?>
-<LON>
-    <Profile Name="SpawnItems_{safe_tag}_SweetSpot" Version="2">
-        <Device Name="{gpu_name}" ID="0">
-            <Feature Name="ManualGFXTuning">
-                <Property Name="MaxFrequencyOffset" Value="{self.cap_mhz}" />
-                <Property Name="VoltageOffset" Value="{uv_mv}" />
-            </Feature>
-            <Feature Name="ManualVRAMTuning">
-                <Property Name="MemoryTiming" Value="{self.ft}" Description="{'Fast Timing' if self.ft else 'Default'}" />
-                <Property Name="MaxVRAMFrequency" Value="{vram_mhz}" />
-            </Feature>
-            <Feature Name="ManualPowerTuning">
-                <Property Name="PowerLimit" Value="{self.power_limit}" />
-            </Feature>
-        </Device>
-    </Profile>
-</LON>
-"""
-        with open(XML_PROFILE_PATH, "w", encoding="utf-8") as f:
-            f.write(xml_content)
+        if self.clock_cap is not None:
+            ci = self.smart_clock_cap_info()
+            default = int(ci.get("default") or 0) if ci.get("supported") else 0
+            clock_line = f"{self.clock_cap} MHz (stock {default} MHz)" if default else f"{self.clock_cap} MHz"
+        else:
+            clock_line = "driver default"
 
         cheatsheet = f"""====================================================================
  YOUR OPTIMAL SWEET-SPOT VALUES FOR AMD ADRENALIN ({gpu_name})
@@ -1731,17 +1695,14 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
      - {self._volt_line(uv_mv)}
   2. VRAM Tuning              : Enabled
      - Memory Timing          : {"Fast Timing" if self.ft else "Default"}
-     - Max Frequency (MHz)    : {vram_mhz} MHz {("(pattern test + hot VRAM soak, 0 errors)" if getattr(self, "smart_used", False) else "(5MHz Funnel + Hot-Burn-In ECC Verified)") if self.vram_oc else "(factory - not tuned)"}
+     - Max Frequency (MHz)    : {vram_mhz} MHz {"(pattern test + hot VRAM soak, 0 errors)" if self.vram_oc else "(factory - not tuned)"}
   3. Power Tuning             : Enabled
      - Power Limit (%)        : {self.power_limit} %
-  4. Max Frequency Offset     : {f"{self.cap_mhz:+d} MHz" if self.clock_cap is not None else "0 (driver default)"}
+  4. Max Frequency (MHz)      : {clock_line}
 
-[INFO]: A negative voltage offset is an UNDERVOLT (less voltage for the
-        same clock), not an overclock. At the same power limit the card
-        turns the saved power into a slightly higher clock - temperature
-        and fan noise only drop with a lower power limit / max frequency
-        (goal "Quiet & cool"). If a game crashes: raise the voltage offset
-        by 10 mV (e.g. -50 -> -40 mV) and test again.
+[INFO]: Max Voltage is the RDNA 3 voltage ceiling; lowering it shifts the
+        whole voltage curve, idle clocks included. If a game, video or
+        the desktop crashes: raise Max Voltage by 10 mV.
 ====================================================================
 """
         with open(CHEATSHEET_PATH, "w", encoding="utf-8") as f:
@@ -1751,13 +1712,11 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
             self.install_logon_apply(uv_mv, vram_mhz, fa)
 
     def _volt_line(self, uv_mv):
-        """Adrenalin shows an offset on RX 9000, but an absolute max voltage on RX 6000/7000 (stock + offset)."""
-        if self.is_legacy_rdna:
-            stock = int((self.drv_limits or {}).get("volt_default") or (self.drv_limits or {}).get("volt_max") or 0)
-            if stock > 0:
-                return f"Max Voltage (mV)       : {stock + int(uv_mv)} mV (stock {stock} mV {int(uv_mv):+d} mV)"
-            return f"Max Voltage (mV)       : stock {int(uv_mv):+d} mV (absolute value - stock not readable)"
-        return f"Voltage Offset (mV)    : {uv_mv} mV"
+        """Adrenalin shows an absolute max voltage on RX 7000 (stock + offset)."""
+        stock = int((self.drv_limits or {}).get("volt_default") or (self.drv_limits or {}).get("volt_max") or 0)
+        if stock > 0:
+            return f"Max Voltage (mV)       : {stock + int(uv_mv)} mV (stock {stock} mV {int(uv_mv):+d} mV)"
+        return f"Max Voltage (mV)       : stock {int(uv_mv):+d} mV (absolute value - stock not readable)"
 
     def driver_version(self):
         """AMD driver version (Win32_VideoController.DriverVersion) – stored with the values; the logon script compares."""
@@ -1776,97 +1735,33 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
             return None
 
     def install_logon_apply(self, uv_mv, vram_mhz, fa):
-        """Logon task: applies the values silently, with two safety nets.
-        1. Boot canary: if the previous logon crashed within 15 s of applying, start with factory values.
-        2. Self-healing: if Windows logged a display-driver reset (event 4101 / amdkmdag) since the last apply,
-           the values are made safer (+10 mV, -15 MHz VRAM) before applying, the user gets a message, and the
-           change is written to watchdog.log. All values live in sweetspot_values.json (readable, editable)."""
+        """Logon task: applies the values silently, staged and verified (script: render_logon_script).
+        1. Delayed start, driver-ready wait, then reset -> power/voltage -> VRAM -> clock -> fan, read back and a 30 s
+           light-load desktop check. A canary file marks the stage in progress; after an unexpected shutdown the next logon
+           degrades the values, and two failed logons switch auto-apply off.
+        2. Self-healing: if Windows logged a display-driver reset / power event since the last check, the values are made
+           safer (+10 mV, -15 MHz VRAM) before applying, the user gets a message, and the change is written to
+           watchdog.log. All values live in sweetspot_values.json (readable, editable)."""
         values = {
             "uv_mv": int(uv_mv), "vram_mhz": int(vram_mhz), "vram_oc": bool(self.vram_oc), "fast_timing": int(self.ft),
             "base_vram_mhz": int(self.state.get("base_vram_mhz", 2500)), "power_pct": int(self.power_limit),
             "clock_cap": self.clock_cap, "fan": fa, "heal_mv": 10, "heal_vram_mhz": 15, "heals": 0,
-            "legacy_abs": bool(self.is_legacy_rdna),
             "gpu_id": self.gpu_id, "pci_bus": self.pci_bus, "gpu_name": self.state.get("gpu_name"),
             "driver": self.driver_version(),
+            "bad_logons": 0, "disabled": False, "stress_exe": "rdna4_stress.exe",
             "last_apply": datetime.now().astimezone().isoformat(timespec="seconds"),
         }
+        values["events_checked"] = values["last_apply"]
         vals_path = os.path.join(WORK_DIR, "sweetspot_values.json")
         with open(vals_path, "w", encoding="utf-8") as f:
             json.dump(values, f, indent=2)
+        try:                                       # a stale canary must not degrade the freshly tuned values
+            os.remove(os.path.join(WORK_DIR, "boot_canary.lock"))
+        except FileNotFoundError:
+            pass
         ps1 = os.path.join(WORK_DIR, "apply_sweetspot.ps1")
-        script = r"""# RDNA 4 Sweet-Spot Tuner – logon apply with crash canary + self-healing (generated, safe to read)
-$dir = '__DIR__'
-$bridge = Join-Path $dir 'rdna4_adlx_bridge.exe'
-$valsFile = Join-Path $dir 'sweetspot_values.json'
-$canary = Join-Path $dir 'boot_canary.lock'
-$log = Join-Path $dir 'watchdog.log'
-function Note($m) { Add-Content -Path $log -Value ("[" + (Get-Date -Format s) + "] " + $m) }
-$v = $null
-$gpuArgs = @()
-if (Test-Path $valsFile) {
-    try {
-        $v = Get-Content $valsFile -Raw | ConvertFrom-Json
-        if ($null -ne $v.gpu_id -and "$($v.gpu_id)" -ne "") { $gpuArgs = @('--gpu', "$($v.gpu_id)") }
-    } catch {}
-}
-if (Test-Path $canary) {
-    & $bridge @gpuArgs --reset | Out-Null
-    Remove-Item $canary -Force
-    Note 'Previous logon crashed right after applying -> factory values this time.'
-    exit 1
-}
-if ($null -eq $v) { $v = Get-Content $valsFile -Raw | ConvertFrom-Json }
-$healed = $false
-try {
-    $since = [datetime]::Parse($v.last_apply)
-    $ev = @(Get-WinEvent -FilterHashtable @{LogName='System'; StartTime=$since} -ErrorAction SilentlyContinue |
-            Where-Object { ($_.Id -eq 4101 -and $_.ProviderName -eq 'Display') -or ($_.ProviderName -match 'amdkmdag|amduw' -and $_.Level -in 1,2) })
-    if ($ev.Count -gt 0 -and ($v.uv_mv -lt 0 -or ($v.vram_oc -and $v.vram_mhz -gt $v.base_vram_mhz))) {
-        $old = "$($v.uv_mv) mV / $($v.vram_mhz) MHz"
-        $v.uv_mv = [math]::Min(0, $v.uv_mv + $v.heal_mv)
-        if ($v.vram_oc -and $v.vram_mhz -gt $v.base_vram_mhz) { $v.vram_mhz = [math]::Max($v.base_vram_mhz, $v.vram_mhz - $v.heal_vram_mhz) }
-        $v.heals = $v.heals + 1
-        $healed = $true
-        Note ("Driver reset seen in the event log (" + $ev.Count + "x since last apply) -> safer values: " + $old + " -> $($v.uv_mv) mV / $($v.vram_mhz) MHz")
-    }
-} catch { Note ("Event log check failed: " + $_) }
-New-Item -ItemType File -Path $canary -Force | Out-Null
-& $bridge @gpuArgs --reset | Out-Null
-# v3.5.7: a new AMD driver can change how far a card undervolts (Reddit reports with 26.11.2). New driver -> safer
-# values once (+15 mV, -25 MHz VRAM) and a message to re-tune.
-$drvCtl = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | Where-Object { $_.Name -like '*Radeon*' })
-$drvNow = ($drvCtl | Where-Object { $v.gpu_name -and $_.Name -eq $v.gpu_name } | Select-Object -First 1).DriverVersion
-if (-not $drvNow) { $drvNow = ($drvCtl | Where-Object { $_.Name -match 'RX\s*\d' } | Select-Object -First 1).DriverVersion }
-if (-not $drvNow) { $drvNow = ($drvCtl | Select-Object -First 1).DriverVersion }
-$drvChanged = $false
-if ($v.driver -and $drvNow -and ($drvNow -ne $v.driver)) {
-    $old = "$($v.uv_mv) mV / $($v.vram_mhz) MHz"
-    $v.uv_mv = [math]::Min(0, $v.uv_mv + 15)
-    if ($v.vram_oc -and $v.vram_mhz -gt $v.base_vram_mhz) { $v.vram_mhz = [math]::Max($v.base_vram_mhz, $v.vram_mhz - 25) }
-    Note ("AMD driver changed (" + $v.driver + " -> " + $drvNow + ") -> safer values: " + $old + " -> $($v.uv_mv) mV / $($v.vram_mhz) MHz")
-    $v.driver = $drvNow
-    $drvChanged = $true
-}
-if ($v.power_pct -ne 0) { & $bridge @gpuArgs --set-power $v.power_pct | Out-Null }
-if ($v.legacy_abs) { & $bridge @gpuArgs --set-uv $v.uv_mv --legacy-abs | Out-Null } else { & $bridge @gpuArgs --set-uv $v.uv_mv | Out-Null }
-if ($v.vram_oc) { & $bridge @gpuArgs --set-vram $v.vram_mhz $v.fast_timing | Out-Null }
-if ($null -ne $v.clock_cap) { & $bridge @gpuArgs --set-clock $v.clock_cap | Out-Null }
-if ($null -ne $v.fan) { & $bridge @gpuArgs --set-fan $v.fan[0] $v.fan[1] | Out-Null }
-$v.last_apply = (Get-Date).ToString('o')
-$v | ConvertTo-Json | Set-Content -Path $valsFile -Encoding UTF8
-if ($drvChanged) {
-    Add-Type -AssemblyName System.Windows.Forms
-    [System.Windows.Forms.MessageBox]::Show("A new AMD graphics driver was installed.`n`nA new driver can change how far your card undervolts, so the Sweet-Spot Tuner applied safer values: $($v.uv_mv) mV / $($v.vram_mhz) MHz.`nRe-run the tuner for verified values with this driver.", 'RDNA 4 Sweet-Spot Tuner') | Out-Null
-}
-if ($healed) {
-    Add-Type -AssemblyName System.Windows.Forms
-    [System.Windows.Forms.MessageBox]::Show("Windows reported a graphics driver reset since the last start.`n`nThe Sweet-Spot Tuner applied safer values: $($v.uv_mv) mV / $($v.vram_mhz) MHz.`nRe-run the tuner (preset Stable) for new verified values.", 'RDNA 4 Sweet-Spot Tuner') | Out-Null
-}
-Start-Sleep -Seconds 15
-Remove-Item $canary -Force -ErrorAction SilentlyContinue
-""".replace("__DIR__", WORK_DIR.replace("'", "''"))
         with open(ps1, "w", encoding="utf-8-sig") as f:
-            f.write(script)
+            f.write(render_logon_script(WORK_DIR, AUTOSTART_TASKS[0]))
         # keep the .bat as a manual helper (double-click = apply now)
         with open(os.path.join(WORK_DIR, "apply_sweetspot.bat"), "w", encoding="ascii") as bf:
             bf.write('@echo off\r\npowershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0apply_sweetspot.ps1"\r\n')
@@ -1878,10 +1773,16 @@ Remove-Item $canary -Force -ErrorAction SilentlyContinue
                 tr = "conhost.exe --headless " + tr
         except Exception:
             pass
-        task_cmd = f'schtasks /Create /F /TN "RDNA4_SweetSpot_AutoApply" /TR "{tr}" /SC ONLOGON /RL HIGHEST'
+        task_cmd = f'schtasks /Create /F /TN "{AUTOSTART_TASKS[0]}" /TR "{tr}" /SC ONLOGON /DELAY 0001:00 /RL HIGHEST'
         r = subprocess.run(task_cmd, shell=True, capture_output=True, text=True, creationflags=CREATE_NO_WINDOW)
+        if r.returncode != 0:
+            # /DELAY not accepted on this Windows build: register without it; the script then waits 40 s itself.
+            with open(ps1, "w", encoding="utf-8-sig") as f:
+                f.write(render_logon_script(WORK_DIR, AUTOSTART_TASKS[0], extra_wait_s=40))
+            task_cmd = f'schtasks /Create /F /TN "{AUTOSTART_TASKS[0]}" /TR "{tr}" /SC ONLOGON /RL HIGHEST'
+            r = subprocess.run(task_cmd, shell=True, capture_output=True, text=True, creationflags=CREATE_NO_WINDOW)
         if r.returncode == 0:
-            self.log("Logon task installed: applies silently, crash canary + self-healing after driver resets (watchdog.log).")
+            self.log("Logon task installed: applies about 1 minute after sign-in, staged and verified (watchdog.log).")
         else:
             self.log(f"[!] Logon task could not be created: {(r.stderr or r.stdout).strip()[:160]}")
 
@@ -1935,9 +1836,9 @@ Remove-Item $canary -Force -ErrorAction SilentlyContinue
 
     def smart_clock_cap_info(self):
         r = self.call_bridge(["--get-clock"], quiet=True)
-        if "error" in r or "min" not in r:
+        if "error" in r or "min" not in r or int(r["min"]) < 0:
             return {"supported": False}
-        return {"supported": True, "mode": "offset" if int(r["min"]) < 0 else "absolute",
+        return {"supported": True, "mode": "absolute",
                 "min": int(r["min"]), "max": int(r["max"]), "default": int(r.get("default", 0))}
 
     def smart_set_power(self, pct):
@@ -2101,11 +2002,9 @@ Remove-Item $canary -Force -ErrorAction SilentlyContinue
         if base < 1000:
             base = int((vals or {}).get("base_vram_mhz") or tele.get("vram_mhz") or 2500)
         self.state["base_vram_mhz"] = base
-        if bool(re.search(r'RX\s*[67]\d{3}', str(gpu_name), re.I)) or int(self.drv_limits.get("volt_min") or 0) > 0:
-            if not self.experimental_rdna23:
-                self.log("[!] RX 6000/7000 detected – enable 'Older cards: RX 6000 / 7000' under More options.")
-                return None
-            self.is_legacy_rdna = True
+        if not is_rdna3(gpu_name, self.drv_limits):
+            self.log(f"[ERROR] This build supports AMD Radeon RX 7000 (RDNA 3) only – detected: {gpu_name}.")
+            return None
         if vram is not None:
             vram = int(vram)
             vmax = int(self.drv_limits.get("vram_max") or 0)
@@ -2154,8 +2053,8 @@ Remove-Item $canary -Force -ErrorAction SilentlyContinue
         self.vram_oc = vram is not None
         self.power_limit = int(power or 0)
         self.clock_cap, self.cap_mhz = None, 0
-        self.export_adrenalin_profile_and_autostart(int(uv), int(vram or self.state.get("base_vram_mhz", 2500)),
-                                                    "own values – stability check passed")
+        self.apply_and_install_autostart(int(uv), int(vram or self.state.get("base_vram_mhz", 2425)),
+                                         "own values – stability check passed")
         self.log(f"[OK] Own values applied and kept at Windows start: {uv} mV | VRAM {vram or 'factory'} | power limit {self.power_limit:+d} %.")
         return True
 
@@ -2180,25 +2079,15 @@ Remove-Item $canary -Force -ErrorAction SilentlyContinue
         self.state.pop("fast_timing_disabled", None)
         admin_status = is_admin()
         gpu_wmi = detect_radeon_gpu_name(self.gpu_id)
-        uv_guard = self.profile_cfg["uv_guard_mv"]
-        vram_guard = self.profile_cfg["vram_guard_mhz"]
-        min_slope_25 = self.profile_cfg["min_slope_per_25mhz"]
-        max_warm_spread = self.profile_cfg["max_warm_spread_gbps"]
         uv_floor = self.profile_cfg["max_uv_floor_mv"]
 
         self.log("=" * 72)
-        smart_planned = bool(getattr(self, "smart_mode", False) and smart_engine.tool_path(WORK_DIR))
-        self.log(" AMD RDNA 4 SWEET-SPOT TUNER " + ("(SMART SEARCH: ERROR-COUNTING rdna4_stress ENGINE)" if smart_planned else "(CLASSIC 1mV/5MHz FUNNEL)"))
-        self.log(" Hardware      : Built for RX 9070 XT (also RX 9070 / 9060 XT) | Experimental: RDNA 2/3 (RX 6000/7000)")
+        self.log(f" {APP_NAME.upper()} (SMART SEARCH: ERROR-COUNTING rdna4_stress ENGINE)")
+        self.log(" Hardware      : Built for AMD Radeon RX 7000 (RDNA 3, RX 7800 XT tested)")
         self.log(f" Goal / Mode   : {self.goal_cfg['label']} | Stability: {self.profile_cfg['label']}")
-        if smart_planned:
-            sc = smart_engine.PRESETS.get(self.safety_mode, smart_engine.PRESETS["balanced"])
-            self.log(" Search        : UV 20 mV staircase -> 2 mV bisection | VRAM 25 -> 5 MHz | power limit by goal")
-            self.log(f" Reserve       : +{sc['uv_guard']} mV core | -{sc['vram_guard']} MHz VRAM | hardening {sc['confirm_runs']}x{sc['confirm_s']} s suite + cold boost (+ AI soak {sc['ai_s']} s if available)")
-        else:
-            self.log(" Funnel Steps  : UV (15 -> 5 -> 2 -> 1 mV) | VRAM (25 -> 10 -> 5 MHz)")
-            self.log(f" Safety Guards : +{uv_guard} mV Core | -{vram_guard} MHz VRAM | Max Spread: {max_warm_spread} GB/s")
-            self.log(f" AI Hardening  : {self.profile_cfg['burnin_sec']}s burn-in + {self.profile_cfg['ai_soak_sec']}s AI soak per round | +{AI_HARDEN_STEP_MV} mV back-off | +{self.profile_cfg['ai_margin_mv']} mV reserve")
+        sc = smart_engine.PRESETS.get(self.safety_mode, smart_engine.PRESETS["balanced"])
+        self.log(" Search        : UV 20 mV staircase -> 2 mV bisection | VRAM 25 -> 5 MHz | power limit by goal")
+        self.log(f" Reserve       : +{sc['uv_guard']} mV core | -{sc['vram_guard']} MHz VRAM | hardening {sc['confirm_runs']}x{sc['confirm_s']} s suite + cold boost (+ AI soak {sc['ai_s']} s if available)")
         self.log("=" * 72)
 
         if not admin_status:
@@ -2210,7 +2099,7 @@ Remove-Item $canary -Force -ErrorAction SilentlyContinue
             for task in AUTOSTART_TASKS:
                 subprocess.run(f'schtasks /Delete /TN "{task}" /F', shell=True, capture_output=True, creationflags=CREATE_NO_WINDOW)
             self.log("Removed previous auto-apply logon tasks (a crash-reboot during tuning now always boots with factory values).")
-            self.log("Phase 0: Detecting RDNA 4 hardware & measuring stock compute + VRAM bandwidth...")
+            self.log("Phase 0: Detecting RX 7000 hardware & measuring stock compute + VRAM bandwidth...")
             run_vram_preflight(log_fn=self.log)
             self.preflight_event_log()
             if self.keep_fan:
@@ -2268,16 +2157,12 @@ Remove-Item $canary -Force -ErrorAction SilentlyContinue
             self.emit_telemetry(gpu_name=gpu_name, phase="baseline", vram_mhz=detected_vram, uv_mv=0)
             bus_tag = f" (PCI bus {self.pci_bus})" if self.pci_bus is not None else ""
             self.log(f"Detected GPU: {gpu_name}{bus_tag} | Base VRAM: {detected_vram} MHz | Hotspot: {tele.get('hotspot_c', '?')}°C")
-            is_rdna23 = bool(re.search(r'RX\s*[67]\d{3}', str(gpu_name), re.I)) or int(self.drv_limits.get("volt_min") or 0) > 0
-            if is_rdna23 and self.drv_limits.get("volt_min") is not None:
+            if self.drv_limits.get("volt_min") is not None:
                 self.log(f"    -> driver voltage range {self.drv_limits.get('volt_min')}..{self.drv_limits.get('volt_max')} mV "
                          f"(stock {self.drv_limits.get('volt_default')} mV, absolute) | VRAM {self.drv_limits.get('vram_min')}..{self.drv_limits.get('vram_max')} MHz")
-            if is_rdna23:
-                if not self.experimental_rdna23:
-                    self.log("[!] Detected RX 6000/7000 GPU. Enable 'Older cards: RX 6000 / 7000' under More options (experimental).")
-                    return False
-                self.is_legacy_rdna = True
-                self.log("[Experimental RDNA 2/3 Mode] Using absolute mV voltage scaling & percentage VRAM ECC guards.")
+            if not is_rdna3(gpu_name, self.drv_limits):
+                self.log(f"[ERROR] This build supports AMD Radeon RX 7000 (RDNA 3) only – detected: {gpu_name}.")
+                return False
 
             ok_c, base_clk, base_pwr, base_gflops = self.run_gpu_validation_pass(6, mode="core_uv")
             if self.stop_event.is_set():
@@ -2289,9 +2174,6 @@ Remove-Item $canary -Force -ErrorAction SilentlyContinue
                 self.call_bridge(["--reset"], quiet=True)
                 self.log("[!] Tuning stopped by user. GPU reset to factory settings.")
                 return False
-            if self.is_legacy_rdna and base_bw_gbps > 50:
-                self.max_warm_spread_gbps = round(max(1.2, base_bw_gbps * 0.0065), 2)
-                self.log(f"[Experimental RDNA 2/3] Scaled VRAM ECC spread limit to {self.max_warm_spread_gbps} GB/s (0.65% of {base_bw_gbps:.1f} GB/s).")
             if not ok_c or not ok_bw:
                 self.log("[ERROR] Baseline GPU validation failed.")
                 self.open_log_on_failure()
@@ -2307,301 +2189,65 @@ Remove-Item $canary -Force -ErrorAction SilentlyContinue
             self.state["phase"] = "undervolt"
             self.push_progress(0.14, phase="undervolt")
 
-            prev_sustained_clk = base_clk
-            prev_gflops = base_gflops
-
             # ==================================================================
             # SMART ENGINE (rdna4_stress): error-counting search of voltage, VRAM, power limit + hardening.
-            # Falls back to the classic funnel below if the stress tool is missing or unusable.
             # ==================================================================
-            smart_used = False
-            if self.smart_mode and smart_engine.tool_path(WORK_DIR):
-                eng = smart_engine.SmartEngine(
-                    self, WORK_DIR, self.safety_mode, vram_oc=self.vram_oc, use_clock_cap=self.use_clock_cap,
-                    base_vram=self.state["base_vram_mhz"],
-                    vram_max_offset=self.vram_search_offset(),
-                    uv_floor=uv_floor, gpu_name=gpu_name, power_mode=self.power_mode, goal_cfg=self.goal_cfg,
-                    manual_power=self.power_limit, pci_bus=self.pci_bus)
-                eng.boost_limit_stock = bool(getattr(self, 'boost_limit_stock', False))
-                eng.vram_only_min = int(getattr(self, 'vram_only_min', 0) or 0)
-                res = eng.search()
-                if self.stop_event.is_set():
-                    self.call_bridge(["--reset"], quiet=True)
-                    self.log("[!] Tuning stopped by user. GPU reset to factory settings.")
-                    return False
-                reason = (eng.result or {}).get("reason")
-                if res:
-                    smart_used = True
-                    self.smart_used = True
-                    self.clock_cap, self.cap_mhz = res.get("cap"), int(res.get("cap_mhz") or 0)
-                    self.pl_result = eng.pl_result or self.pl_result
-                    self.state["ai_verified"] = bool(eng.cfg.get("ai_s"))
-                    self.state["smart_engine"] = True
-                    self.state["best_stable_uv_mv"] = self.state["current_uv_mv"] = res["uv"]
-                    self.state["best_stable_vram_mhz"] = self.state["current_vram_mhz"] = res["vram"]
-                    self.state["phase"] = "completed"
-                    self.save_state()
-                elif reason in ("not_stable", "factory_unstable", "too_hot"):
-                    self.call_bridge(["--reset"], quiet=True)
-                    self.state["phase"] = "failed"
-                    self.save_state()
-                    self.log("=" * 72)
-                    if reason == "factory_unstable":
-                        self.log(" RESULT: the GPU produces wrong results already at FACTORY settings – nothing was tuned.")
-                    elif reason == "too_hot":
-                        self.log(f" RESULT: TOO HOT TO VERIFY – the hotspot reached the tuner's limit ({smart_engine.MAX_HOTSPOT_C:.0f} °C) "
-                                 "even with the fans at full speed. Not an instability: improve airflow or choose Quiet & cool, then re-run.")
-                    else:
-                        self.log(" RESULT: NOT STABLE – no undervolt survived the hardening within the round budget.")
-                    self.log("   Factory voltage, VRAM clock and power limit are active; nothing is applied at logon.")
-                    self.log("   Tip: previous working values (if any) are archived in the 'history' folder (Adrenalin_Manuelle_Werte_*.txt) – re-apply via Stability check -> Own values.")
-                    self.log("=" * 72)
-                    archive_run_outputs(WORK_DIR, gpu_name, self.profile_cfg["label"] + "_NOT_STABLE")
-                    self.open_log_on_failure()
-                    return False
-                else:
-                    self.log("Classic search is used instead (stress tool unavailable).")
-                    self.call_bridge(["--reset"], quiet=True)
-                    time.sleep(0.8)
-                    self.reapply_power()
-            elif self.smart_mode:
-                self.log("[!] rdna4_stress not found next to the tuner – using the classic search (run Build_Windows.bat).")
-            if not smart_used:
-                # v3.5.14 (Reddit, staticm00nlight): the classic search only notices crashes, not wrong results – it ran down
-                # to the -115 mV floor and ended at -87 mV, which failed Stellar Blade. Without error counting it may never go deep.
-                c_floor = int(self.profile_cfg.get("classic_uv_floor_mv", -60))
-                if uv_floor < c_floor:
-                    uv_floor = c_floor
-                    self.log(f"[!] Classic search cannot count wrong results – voltage search limited to {uv_floor} mV "
-                             f"(+{uv_guard} mV reserve on top).")
-
-            # ==================================================================
-            # PHASE 1: PROGRESSIVE FUNNEL CORE UNDERVOLT (15mV -> 5mV -> 2mV -> 1mV)
-            # ==================================================================
-            fine_uv_steps = [2, 1]
-            fine_uv_idx = -1
-
-            uv_tick = 0
-            while self.state["phase"] == "undervolt":
-                if self.stop_event.is_set():
-                    break
-                if fine_uv_idx < 0:
-                    step_mv = 15 if self.state["best_stable_uv_mv"] > -60 else 5
-                else:
-                    step_mv = fine_uv_steps[fine_uv_idx]
-
-                next_uv = self.state["best_stable_uv_mv"] - step_mv
-                if next_uv < uv_floor:
-                    safe_uv = min(0, self.state["best_stable_uv_mv"] + uv_guard)
-                    self.log(f" -> Reached preset UV floor ({uv_floor} mV). Applying +{uv_guard} mV guard -> Locking {safe_uv} mV")
-                    self.state["best_stable_uv_mv"] = safe_uv
-                    self.state["current_uv_mv"] = safe_uv
-                    self.call_bridge(["--set-uv", safe_uv])
-                    self.state["phase"] = "vram"
-                    self.save_state()
-                    break
-
-                self.state["current_uv_mv"] = next_uv
-                self.save_state()
-
-                stage_name = f"Fine-{step_mv}mV" if fine_uv_idx >= 0 else f"Step-{step_mv}mV"
-                self.log(f"Testing Core Undervolt: {next_uv} mV [{stage_name}] (Full-Load + Chopper + 3.4GHz Sniper)...")
-                uv_tick += 1
-                self.push_progress(min(0.37, 0.14 + min(0.22, uv_tick * 0.018)), phase="undervolt")
-                apply_res = self.call_bridge(["--set-uv", next_uv])
-                if "error" in apply_res:
-                    self.log(f"[!] Driver limit reached at {next_uv} mV.")
-                    self.state["phase"] = "vram"
-                    break
-
-                pass_sec = 5 if fine_uv_idx >= 0 else 6
-                ok, step_clk, _, step_gflops = self.run_gpu_validation_pass(pass_sec, mode="core_uv")
-                tdr_error = self.check_windows_tdr_or_whea_errors(15)
-
-                # Real clock-stretching only occurs when GFLOPS drops by > 28 GFLOPS (>0.35%) AND sustained clock drops >= 20 MHz
-                clock_stretched = (
-                    next_uv <= -85
-                    and prev_sustained_clk > 3000
-                    and step_clk <= prev_sustained_clk - 20
-                    and step_gflops < prev_gflops - 28.0
-                )
-
-                if not ok or tdr_error or clock_stretched:
-                    if clock_stretched:
-                        self.log(f" [!] Clock-stretching detected at {next_uv} mV ({prev_sustained_clk} -> {step_clk} MHz | {prev_gflops} -> {step_gflops} GF).")
-                    else:
-                        self.log(f" [!] Instability boundary hit at {next_uv} mV.")
-                        self.call_bridge(["--reset"])
-                        time.sleep(0.5)
-                        self.reapply_power()
-
-                    fine_uv_idx += 1
-                    if fine_uv_idx < len(fine_uv_steps):
-                        next_fine = fine_uv_steps[fine_uv_idx]
-                        self.log(f" -> Narrowing UV Funnel to -{next_fine} mV precision from {self.state['best_stable_uv_mv']} mV...")
-                        self.call_bridge(["--set-uv", self.state["best_stable_uv_mv"]])
-                        continue
-                    else:
-                        safe_uv = min(0, self.state["best_stable_uv_mv"] + uv_guard)
-                        self.log(f" -> Exact 1mV silicon limit found at {self.state['best_stable_uv_mv']} mV!")
-                        self.log(f" -> Applying +{uv_guard} mV safety guard -> Locking {safe_uv} mV")
-                        self.state["best_stable_uv_mv"] = safe_uv
-                        self.state["current_uv_mv"] = safe_uv
-                        self.call_bridge(["--set-uv", safe_uv])
-                        self.state["phase"] = "vram"
-                        self.save_state()
-                        break
-
-                prev_sustained_clk = max(prev_sustained_clk, step_clk)
-                prev_gflops = max(prev_gflops, step_gflops)
-                self.state["best_stable_uv_mv"] = next_uv
-                self.log(f"[OK] {next_uv} mV [{stage_name}] verified stable ({step_clk} MHz | {step_gflops} GFLOPS)!")
-
-            # ==================================================================
-            # PHASE 2: PROGRESSIVE FUNNEL GDDR6 TUNING (50MHz -> 25MHz -> 10MHz -> 5MHz)
-            # ==================================================================
-            if self.state["phase"] == "vram":
-                self.push_progress(0.38, phase="vram")
-            if not self.vram_oc and self.state["phase"] == "vram":
-                self.log(f"Phase 2 skipped: VRAM overclock is off - memory stays at the factory clock ({self.state['base_vram_mhz']} MHz).")
-                self.emit_telemetry(phase="vram_skipped", vram_mhz=self.state["base_vram_mhz"])
+            if not smart_engine.tool_path(WORK_DIR):
+                self.log("[ERROR] rdna4_stress.exe is missing next to the tuner – run Build_Windows.bat.")
+                self.open_log_on_failure()
+                return False
+            eng = smart_engine.SmartEngine(
+                self, WORK_DIR, self.safety_mode, vram_oc=self.vram_oc, use_clock_cap=self.use_clock_cap,
+                base_vram=self.state["base_vram_mhz"],
+                vram_max_offset=self.vram_search_offset(),
+                uv_floor=uv_floor, gpu_name=gpu_name, power_mode=self.power_mode, goal_cfg=self.goal_cfg,
+                manual_power=self.power_limit, pci_bus=self.pci_bus)
+            eng.boost_limit_stock = bool(getattr(self, 'boost_limit_stock', False))
+            eng.vram_only_min = int(getattr(self, 'vram_only_min', 0) or 0)
+            res = eng.search()
+            if self.stop_event.is_set():
+                self.call_bridge(["--reset"], quiet=True)
+                self.log("[!] Tuning stopped by user. GPU reset to factory settings.")
+                return False
+            reason = (eng.result or {}).get("reason")
+            if res:
+                self.smart_used = True
+                self.clock_cap, self.cap_mhz = res.get("cap"), int(res.get("cap_mhz") or 0)
+                self.pl_result = eng.pl_result or self.pl_result
+                self.state["ai_verified"] = bool(eng.cfg.get("ai_s"))
+                self.state["smart_engine"] = True
+                self.state["best_stable_uv_mv"] = self.state["current_uv_mv"] = res["uv"]
+                self.state["best_stable_vram_mhz"] = self.state["current_vram_mhz"] = res["vram"]
                 self.state["phase"] = "completed"
-            if self.state["phase"] == "vram":
-                self.call_bridge(["--set-vram", self.state["base_vram_mhz"], self.ft])   # never force fast timing
-                time.sleep(1.5)
-                ok_ft, _, _, ft_bw = self.run_gpu_validation_pass(4, mode="vram_ecc")
-                if ok_ft and ft_bw > 0:
-                    self.state["peak_bw_gbps"] = min(ft_bw, round(base_bw_gbps + 1.5, 2))
-                else:
-                    self.state["peak_bw_gbps"] = base_bw_gbps
-
-            self.vram_bw_map[self.state["base_vram_mhz"]] = self.state["peak_bw_gbps"]
-            max_target_vram = self.state["base_vram_mhz"] + self.vram_search_offset()   # never above the driver maximum
-            fine_vram_steps = [10, 5]
-            fine_vram_idx = -1
-            consecutive_stalls = 0
-
-            while self.state["phase"] == "vram":
-                if self.stop_event.is_set():
-                    break
-                if fine_vram_idx < 0:
-                    step_mhz = 25 if self.state["best_stable_vram_mhz"] < (self.state["base_vram_mhz"] + 150) else 25
-                else:
-                    step_mhz = fine_vram_steps[fine_vram_idx]
-
-                next_vram = self.state["best_stable_vram_mhz"] + step_mhz
-                if next_vram > max_target_vram:
-                    safe_vram = max(self.state["base_vram_mhz"], self.state["best_stable_vram_mhz"] - vram_guard)
-                    self.state["best_stable_vram_mhz"] = safe_vram
-                    self.call_bridge(["--set-vram", safe_vram, self.ft])
-                    self.state["phase"] = "completed"
-                    self.save_state()
-                    break
-
-                self.state["current_vram_mhz"] = next_vram
                 self.save_state()
-
-                stage_label = f"Fine+{step_mhz}MHz" if fine_vram_idx >= 0 else f"Step+{step_mhz}MHz"
-                self.log(f"Testing GDDR6 Clock: {next_vram} MHz [{stage_label}] (Peak BW: {self.state['peak_bw_gbps']} GB/s)...")
-                apply_res = self.call_bridge(["--set-vram", next_vram, self.ft])
-                if "error" in apply_res:
-                    self.log(f"[!] Driver max VRAM limit reached before {next_vram} MHz.")
-                    safe_vram = max(self.state["base_vram_mhz"], self.state["best_stable_vram_mhz"] - vram_guard)
-                    self.state["best_stable_vram_mhz"] = safe_vram
-                    self.call_bridge(["--set-vram", safe_vram, self.ft])
-                    self.state["phase"] = "completed"
-                    self.save_state()
-                    break
-
-                time.sleep(0.6)
-                ok, _, _, step_bw_gbps = self.run_gpu_validation_pass(4, mode="vram_ecc")
-                tdr_error = self.check_windows_tdr_or_whea_errors(15)
-
-                peak_bw = self.state["peak_bw_gbps"]
-                gain_over_peak = round(step_bw_gbps - peak_bw, 2)
-                step_spread = self.last_vram_jitter
-
-                scale_factor = step_mhz / 25.0
-                in_high_ecc_zone = (next_vram >= self.state["base_vram_mhz"] + 220)
-                in_mid_zone = (next_vram >= self.state["base_vram_mhz"] + 100)
-                base_req = min_slope_25 if in_high_ecc_zone else (1.4 if in_mid_zone else 0.5)
-                active_min_slope = round(max(0.35, base_req * scale_factor), 2)
-
-                # Catch Spread Anomaly (like 2775 MHz jumping from 0.4 GB/s to 8.01 GB/s spread due to early ECC retry!)
-                spread_anomaly = (in_high_ecc_zone and step_spread > max_warm_spread)
-
-                if ok and not tdr_error and (gain_over_peak < active_min_slope or step_bw_gbps < peak_bw * 0.994 or spread_anomaly):
-                    self.log(f" [!] Step check (Delta: +{gain_over_peak} GB/s | Spread: {step_spread} GB/s). Re-verifying {next_vram} MHz...")
-                    time.sleep(0.5)
-                    ok2, _, _, re_bw = self.run_gpu_validation_pass(4, mode="vram_ecc")
-                    if ok2:
-                        step_bw_gbps = re_bw
-                        gain_over_peak = round(step_bw_gbps - peak_bw, 2)
-                        step_spread = self.last_vram_jitter
-                        spread_anomaly = (in_high_ecc_zone and step_spread > max_warm_spread)
-
-                ecc_drop = (next_vram >= self.state["base_vram_mhz"] + 100 and step_bw_gbps < peak_bw * 0.993)
-                slope_low = (gain_over_peak < active_min_slope)
-
-                if slope_low and not in_high_ecc_zone and fine_vram_idx < 0:
-                    consecutive_stalls += 1
-                elif not slope_low:
-                    consecutive_stalls = 0
-
-                trigger_boundary = (
-                    not ok
-                    or tdr_error
-                    or ecc_drop
-                    or spread_anomaly
-                    or ((in_high_ecc_zone or fine_vram_idx >= 0) and slope_low)
-                    or (consecutive_stalls >= 2)
-                )
-
-                if trigger_boundary:
-                    severe_ecc = (not ok) or tdr_error or (step_spread > max(10.0, max_warm_spread * 2.5))
-                    if not ok or tdr_error:
-                        reason = "Driver Reset / GDDR6 Link-Retraining Spike"
-                        self.call_bridge(["--reset"], quiet=True)
-                        time.sleep(1.5)
-                        self.call_bridge(["--set-uv", self.state["best_stable_uv_mv"]], quiet=True)
-                        self.reapply_power()
-                    elif spread_anomaly:
-                        reason = f"GDDR6 Trial Spread Anomaly ({step_spread} GB/s > {max_warm_spread} GB/s limit)"
-                    elif ecc_drop:
-                        reason = f"GDDR6 ECC Bandwidth Drop ({step_bw_gbps} vs Peak {peak_bw} GB/s)"
-                    else:
-                        reason = f"GDDR6 ECC Inflection Knee (+{gain_over_peak} GB/s < +{active_min_slope} GB/s for +{step_mhz}MHz)"
-
-                    self.log(f" [ECC BOUNDARY] {reason} at {next_vram} MHz.")
-
-                    fine_vram_idx += 1
-                    if fine_vram_idx < len(fine_vram_steps) and not severe_ecc:
-                        next_fine_mhz = fine_vram_steps[fine_vram_idx]
-                        self.log(f" -> Narrowing GDDR6 Funnel to +{next_fine_mhz} MHz precision from {self.state['best_stable_vram_mhz']} MHz ({self.state['peak_bw_gbps']} GB/s)...")
-                        self.call_bridge(["--set-vram", self.state["best_stable_vram_mhz"], self.ft])
-                        time.sleep(0.4)
-                        continue
-                    else:
-                        if severe_ecc:
-                            self.log(f" -> Severe VRAM instability/ECC spike detected - locking last clean clock {self.state['best_stable_vram_mhz']} MHz without pushing further.")
-                        else:
-                            self.log(f" -> Exact 5MHz ECC-Free Peak locked at {self.state['best_stable_vram_mhz']} MHz ({self.state['peak_bw_gbps']} GB/s).")
-                        safe_vram = max(self.state["base_vram_mhz"], self.state["best_stable_vram_mhz"] - vram_guard)
-                        self.log(f" -> Applying -{vram_guard} MHz safety guard -> Locking {safe_vram} MHz!")
-                        self.state["best_stable_vram_mhz"] = safe_vram
-                        self.call_bridge(["--set-vram", safe_vram, self.ft])
-                        self.state["phase"] = "completed"
-                        self.save_state()
-                        break
-
-                self.vram_bw_map[next_vram] = step_bw_gbps
-                if step_bw_gbps > self.state["peak_bw_gbps"]:
-                    self.state["peak_bw_gbps"] = step_bw_gbps
-                self.state["best_stable_vram_mhz"] = next_vram
-                self.log(f"[OK] VRAM {next_vram} MHz [{stage_label}] scaled linearly (+{gain_over_peak} GB/s -> {step_bw_gbps} GB/s, Spread: {step_spread} GB/s)!")
+            elif reason in ("not_stable", "factory_unstable", "too_hot"):
+                self.call_bridge(["--reset"], quiet=True)
+                self.state["phase"] = "failed"
+                self.save_state()
+                self.log("=" * 72)
+                if reason == "factory_unstable":
+                    self.log(" RESULT: the GPU produces wrong results already at FACTORY settings – nothing was tuned.")
+                elif reason == "too_hot":
+                    self.log(f" RESULT: TOO HOT TO VERIFY – the hotspot reached the tuner's limit ({smart_engine.MAX_HOTSPOT_C:.0f} °C) "
+                             "even with the fans at full speed. Not an instability: improve airflow or choose Quiet & cool, then re-run.")
+                else:
+                    self.log(" RESULT: NOT STABLE – no undervolt survived the hardening within the round budget.")
+                self.log("   Factory voltage, VRAM clock and power limit are active; nothing is applied at logon.")
+                self.log("   Tip: previous working values (if any) are archived in the 'history' folder (Adrenalin_Manuelle_Werte_*.txt) – re-apply via Stability check -> Own values.")
+                self.log("=" * 72)
+                archive_run_outputs(WORK_DIR, gpu_name, self.profile_cfg["label"] + "_NOT_STABLE")
+                self.open_log_on_failure()
+                return False
+            else:
+                self.call_bridge(["--reset"], quiet=True)
+                self.state["phase"] = "failed"
+                self.save_state()
+                self.log(f"[ERROR] The test engine could not run (reason: {reason}).")
+                self.open_log_on_failure()
+                return False
 
             # ==================================================================
-            # PHASE 3: 10s COMBINED BURN-IN + HOT-VRAM THERMAL ECC AUTO-BACKOFF
+            # FINAL MEASUREMENT + EXPORT (power limit and hardening were done by the smart engine)
             # ==================================================================
             if self.stop_event.is_set():
                 self.call_bridge(["--reset"], quiet=True)
@@ -2610,35 +2256,8 @@ Remove-Item $canary -Force -ErrorAction SilentlyContinue
             if self.state["phase"] == "completed":
                 final_uv = self.state["best_stable_uv_mv"]
                 final_vram = self.state["best_stable_vram_mhz"]
-                if smart_used:
-                    pass                                   # power limit + hardening were done by the smart engine
-                elif self.power_mode == "auto":
-                    self.state["phase"] = "power"
-                    self.push_progress(0.56, phase="power")
-                    self.cooldown_gate(target_c=62.0, max_wait_sec=15)
-                    self.auto_power_limit()
                 self.state["phase"] = "ai_hardening"
-                if smart_used:
-                    self.smart_progress(0, "harden")
-                else:
-                    self.push_progress(0.68, phase="ai_hardening")
-                if not smart_used:
-                    self.log("Phase 3a: AI hardening – candidate values must survive a long real AI workload...")
-                    final_uv, final_vram = self.ai_hardening(final_uv, final_vram)
-                if self.state.get("hardening_failed") and not self.stop_event.is_set():
-                    self.call_bridge(["--reset"], quiet=True)
-                    self.state["phase"] = "failed"
-                    self.save_state()
-                    self.log("=" * 72)
-                    self.log(" RESULT: NOT STABLE – no undervolt survived the AI hardening within the round budget.")
-                    self.log("   Factory voltage, VRAM clock and power limit are active; nothing is applied at logon.")
-                    self.log("   Tip: previous working values (if any) are archived in the 'history' folder (Adrenalin_Manuelle_Werte_*.txt) – re-apply via Stability check -> Own values.")
-                    self.log("   Tips: close overlays/recorders/AI apps, try the 'Stable' preset, VRAM timing = Default,")
-                    self.log("   and post this log – it helps calibrate the presets.")
-                    self.log("=" * 72)
-                    archive_run_outputs(WORK_DIR, gpu_name, self.profile_cfg["label"] + "_NOT_STABLE")
-                    self.open_log_on_failure()
-                    return False
+                self.smart_progress(0, "harden")           # power limit + hardening were done by the smart engine
                 self.state["phase"] = "completed"
                 self.state["best_stable_uv_mv"] = final_uv
                 self.state["best_stable_vram_mhz"] = final_vram
@@ -2657,46 +2276,6 @@ Remove-Item $canary -Force -ErrorAction SilentlyContinue
                     base_clk, base_pwr, base_gflops = s_clk, s_pwr, s_gf
                     base_eff = round(base_gflops / max(1.0, base_pwr), 2)
                 _, _, _, final_bw_gbps = self.run_gpu_validation_pass(4, mode="vram_ecc")
-
-                # CRITICAL POST-BURN-IN THERMAL ECC CHECK:
-                # In your log, 2810 MHz achieved ~670 GB/s when cold, but dropped to 661.96 GB/s (Spread: 6.04 GB/s)
-                # right after the 10-second 286W burn-in because hot GDDR6 chips started ECC-retrying at 2810 MHz!
-                # If hot post-burn-in bandwidth has high spread (> max_warm_spread) or drops below our verified curve,
-                # automatically step down VRAM by -15 MHz until hot bandwidth is 100% rock-solid!
-                expected_bw = self.state["peak_bw_gbps"] - ((vram_guard / 25.0) * 5.8)
-                hot_backoff_tries = 0
-                while (
-                    not smart_used
-                    and hot_backoff_tries < 3
-                    and final_vram > self.state["base_vram_mhz"] + 150
-                    and (self.last_vram_jitter > max_warm_spread or final_bw_gbps < expected_bw - 4.5)
-                ):
-                    hot_backoff_tries += 1
-                    prev_vram = final_vram
-                    prev_bw = final_bw_gbps
-                    prev_jitter = self.last_vram_jitter
-                    probe_vram = max(self.state["base_vram_mhz"], final_vram - 15)
-                    self.log(
-                        f" [HOT-VRAM ECC GUARD] Checking thermal ECC margin at {prev_vram} MHz "
-                        f"({prev_bw} GB/s | Spread: {prev_jitter} GB/s) -> Probing {probe_vram} MHz..."
-                    )
-                    self.call_bridge(["--set-vram", probe_vram, self.ft])
-                    time.sleep(0.6)
-                    _, _, _, probe_bw = self.run_gpu_validation_pass(4, mode="vram_ecc")
-
-                    # Restore prev_vram if dropping 15 MHz lost real bandwidth OR prev_vram was both faster and steadier.
-                    if ((prev_bw - probe_bw) > 3.2 and self.last_vram_jitter <= 9.0) or (prev_bw >= probe_bw and prev_jitter <= self.last_vram_jitter):
-                        self.log(f" -> {prev_vram} MHz confirmed faster than {probe_vram} MHz ({prev_bw} vs {probe_bw} GB/s). Restoring {prev_vram} MHz!")
-                        final_vram = prev_vram
-                        final_bw_gbps = prev_bw
-                        self.state["best_stable_vram_mhz"] = final_vram
-                        self.call_bridge(["--set-vram", final_vram, self.ft])
-                        break
-                    else:
-                        final_vram = probe_vram
-                        final_bw_gbps = probe_bw
-                        self.state["best_stable_vram_mhz"] = final_vram
-                        expected_bw -= 3.5
 
                 final_eff = round(final_gflops / max(1.0, final_pwr), 2) if final_pwr > 0 else 0.0
                 self.state["final_clock_mhz"] = final_clk
@@ -2730,7 +2309,7 @@ Remove-Item $canary -Force -ErrorAction SilentlyContinue
                     return False
                 self.last_report_title = f"Result: {gpu_name} ({final_uv} mV | {final_vram} MHz | {self.power_limit:+d}% PL)"
                 self.last_report_md = (
-                    f"### RDNA 4 Sweet-Spot Tuner Result\n"
+                    f"### {APP_NAME} Result\n"
                     f"- **GPU:** {gpu_name}\n"
                     f"- **Goal / Stability:** {self.goal_cfg['label']} / {self.profile_cfg['label']}\n"
                     f"- **Voltage Offset:** `{final_uv} mV`\n"
@@ -2740,13 +2319,13 @@ Remove-Item $canary -Force -ErrorAction SilentlyContinue
                     f"- **Telemetry:** {summary}\n"
                 ) + self._build_llm_digest()
                 self.emit_telemetry(phase="completed", progress=1.0, eta_sec=0, uv_mv=final_uv, vram_mhz=final_vram, gflops=final_gflops, eff=final_eff)
-                self.export_adrenalin_profile_and_autostart(final_uv, final_vram, summary)
+                self.apply_and_install_autostart(final_uv, final_vram, summary)
                 self.log("=" * 72)
-                self.log(" SUCCESS! " + ("Error-counted, hardened" if smart_used else "Progressive-Funnel & Hot-VRAM Verified") + " sweet spot applied:")
+                self.log(" SUCCESS! Error-counted, hardened sweet spot applied:")
                 self.log(f"   * Safety Preset  : {self.profile_cfg['label']}")
                 self.log(f"   * AI Verified    : {'YES – survived the full AI soak' if self.state.get('ai_verified') else 'no – AI soak unavailable or unusable on this system, verified with the built-in soak instead'}")
-                self.log(f"   * Voltage Offset : {final_uv} mV " + ("(2 mV edge search + reserve + hardening)" if smart_used else "(1mV Funnel + Cross-Load Verified)"))
-                self.log(f"   * VRAM Clock     : {final_vram} MHz " + (("(pattern test + GPU-timed bandwidth, confirmed at near-full VRAM)" if smart_used else "(5MHz Funnel + Hot-Burn-In ECC Verified)") if self.vram_oc else "(factory - VRAM overclock off)"))
+                self.log(f"   * Voltage Offset : {final_uv} mV (2 mV edge search + reserve + hardening)")
+                self.log(f"   * VRAM Clock     : {final_vram} MHz " + ("(pattern test + GPU-timed bandwidth, confirmed at near-full VRAM)" if self.vram_oc else "(factory - VRAM overclock off)"))
                 pl_line = {"off": "driver default", "manual": f"{self.power_limit:+d} % (manual)"}.get(self.power_mode)
                 if self.power_mode == "auto":
                     r = self.pl_result or {}
@@ -2760,8 +2339,7 @@ Remove-Item $canary -Force -ErrorAction SilentlyContinue
                                     f"{final_uv - int(r['uv'])} mV higher, see Real Telemetry for the result)")
                 self.log(f"   * Power Limit    : {pl_line}")
                 self.log("   * Max Clock      : " + ((f"{self.cap_mhz:+d} MHz offset (" + ("more clock for Max FPS" if self.cap_mhz > 0 else "goal optimizer / light-load spike protection") + ")") if self.clock_cap is not None and self.cap_mhz else "driver default"))
-                if smart_used:
-                    self.log("   * Verified by    : rdna4_stress – zero wrong results (compute, FP16 matrix, ray tracing, VRAM patterns, transients)")
+                self.log("   * Verified by    : rdna4_stress – zero wrong results (compute, FP16 matrix, ray tracing, VRAM patterns, transients)")
                 self.log(f"   * Real Telemetry : {summary}")
                 self.log("=" * 72)
                 archive_run_outputs(WORK_DIR, gpu_name, self.profile_cfg["label"])
@@ -2808,7 +2386,7 @@ def archive_run_outputs(base_dir, gpu_name="GPU", preset_name="Preset"):
     ts = datetime.now().strftime("%Y-%m-%d_%H%M%S")
     safe_gpu = re.sub(r"[^A-Za-z0-9_-]+", "_", str(gpu_name or "GPU")).strip("_") or "GPU"
     safe_pre = re.sub(r"[^A-Za-z0-9_-]+", "_", str(preset_name or "Preset")).strip("_") or "Preset"
-    for fname in ("Adrenalin_Manuelle_Werte.txt", "tuner_debug.log", "RDNA4_SweetSpot_Adrenalin.xml"):
+    for fname in ("Adrenalin_Manuelle_Werte.txt", "tuner_debug.log"):
         src = os.path.join(base_dir, fname)
         if os.path.isfile(src):
             stem, ext = os.path.splitext(fname)
