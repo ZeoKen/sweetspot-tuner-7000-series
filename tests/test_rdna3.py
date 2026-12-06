@@ -84,8 +84,11 @@ class TestRdna3Units(unittest.TestCase):
         why = ("CPU core watchdog timeout (WHEA 18, MCA bank 5) – a core waited too long on a device, typically the graphics "
                "card hanging = system hang; " + WHY_PSU)
         e, hang = self._guard(why, probe)
+        self.assertEqual(hang.get("vram"), 2638)      # hung while SWITCHING to 2663 -> one step below is unsafe too
+        self.assertEqual(e.vram_max, 2613)
+        probe["test"] = "vram"                         # hung DURING a test at 2663 -> 2663 itself is the limit
+        e, hang = self._guard(why, probe)
         self.assertEqual(hang.get("vram"), 2663)
-        self.assertEqual(e.vram_max, 2638)
 
     def _tuner_calls(self, applied):
         t = autotuner.RDNA4AutoTuner.__new__(autotuner.RDNA4AutoTuner)

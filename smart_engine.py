@@ -60,6 +60,7 @@ MAX_HOTSPOT_C = 94.0
 PREHEAT_PLATEAU_C = 1.0      # rise per 10 s chunk below this = plateau reached
 PREHEAT_HOT_C = 86.0         # or the hotspot is already this hot
 VRAM_STEP_S = 8              # VRAM search step (was 5 s): long enough for a hot, settled bandwidth number
+VRAM_STEP_MHZ = 25          # VRAM search coarse step; a hang while switching memory clocks is stored one step lower
 VRAM_SOAK_DROP_PCT = 1.0     # hot VRAM soak: a bandwidth drop above this = GDDR error-correction retries -> lower clock
 STAIR_MV = 20
 # v3.5.20 (Reddit, AriGrandeisQT, RX 9070 XT, v3.5.19 Balanced / Maximum: "computer restarting a few minutes after the
@@ -336,8 +337,16 @@ class SmartEngine:
                 self.log(f"    -> restart at +{pl} % power limit / +{clk} MHz max clock: stored as a power-limit / clock ceiling "
                          "(load-jump power peaks or PSU protection), not as a voltage or memory limit.")
             elif v and v > self.base_vram:
+                if stg == "vram" and str(pr.get("test") or "").startswith("applied"):
+                    # v4 (owner's RX 7800 XT, 4 runs): the system hung WHILE switching to 2638-2713 MHz (memory training),
+                    # never in a pattern test, and the same clocks passed in other runs – the switch into the top range is
+                    # what fails, at random. One extra step below keeps the search out of that range.
+                    v -= VRAM_STEP_MHZ
+                    self.log(f"    -> the hang came while switching the memory clock (memory training), not during a test: "
+                             f"memory clocks from {v} MHz up are now treated as unsafe on this card.")
+                else:
+                    self.log("    -> this memory clock is now treated as unsafe on this card.")
                 hang["vram"] = min(int(hang.get("vram") or 99999), v)
-                self.log("    -> this memory clock is now treated as unsafe on this card.")
             elif u <= HANG_UV_MIN_MV:
                 hang["uv"] = max(int(hang.get("uv") or -999), u)
                 self.log("    -> this voltage is now treated as unsafe on this card.")
@@ -347,7 +356,7 @@ class SmartEngine:
                          "restart here usually means the power supply switched off on the test's fast load jumps (its "
                          "over-current protection), or the system itself is not stable. Check: More options -> Stability "
                          "check -> Factory; if the PC restarts there too, it is not the tuning.")
-            if restarts >= 2:
+            if restarts >= 2 and "watchdog timeout" not in why_l:    # a watchdog hang names its own cause (the GPU step)
                 self.log(f"[!] This PC has restarted {restarts}x during tuning runs. Repeated restarts at different steps point to "
                          "the power supply (wattage / quality, one cable per 8-pin / 12V-2x6 connector, no daisy chain) or a "
                          "system problem, not to the GPU values.")
