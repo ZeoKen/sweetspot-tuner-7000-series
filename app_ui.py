@@ -21,8 +21,6 @@ import smart_engine
 CREATE_NO_WINDOW = 0x08000000
 
 APP_VERSION = "v4.0.0"
-APP_AUTHOR = "Patrik Mozejko (SpawnItems)"
-APP_COPYRIGHT = "© 2026 Patrik Mozejko · MIT License"
 
 # ---------------------------------------------------------------- design tokens
 THEMES = {
@@ -556,19 +554,16 @@ def show_startup_banner(root, on_done):
     splash.overrideredirect(True)
     splash.attributes("-topmost", True)
     splash.configure(bg=LINE_STRONG)
-    w, h = 490, 214
+    w, h = 490, 180
     sw, sh = splash.winfo_screenwidth(), splash.winfo_screenheight()
     splash.geometry(f"{w}x{h}+{(sw - w) // 2}+{(sh - h) // 2}")
 
     inner = tk.Frame(splash, bg=SURFACE)
     inner.pack(fill="both", expand=True, padx=1, pady=1)
 
-    # Top brand row: Logo + SpawnItems left, pill badge right
+    # Top row: version pill
     top = tk.Frame(inner, bg=SURFACE)
     top.pack(fill="x", padx=22, pady=(16, 10))
-    SpawnItemsLogo(top, size=24, bg=SURFACE).pack(side="left")
-    tk.Label(top, text="SpawnItems", font=("Bahnschrift SemiBold Condensed", 15, "bold"),
-             fg=TEXT, bg=SURFACE).pack(side="left", padx=(7, 0))
     tk.Label(top, text="  " + APP_VERSION + " · " + _("free & open source") + "  ", font=("Segoe UI Semibold", 8),
              fg=ACCENT_INK, bg=ACCENT_SOFT, pady=3).pack(side="right")
 
@@ -582,13 +577,8 @@ def show_startup_banner(root, on_done):
 
     # Apple-style rounded progress bar
     bar = AppleProgressBar(inner, height=7, bg=SURFACE)
-    bar.pack(fill="x", padx=22, pady=(16, 0))
+    bar.pack(fill="x", padx=22, pady=(16, 18))
     splash.after(60, lambda: bar.set(1.0))
-
-    # Very subtle bottom line with author & license
-    foot = tk.Frame(inner, bg=SURFACE)
-    foot.pack(fill="x", padx=22, pady=(12, 12))
-    tk.Label(foot, text=APP_COPYRIGHT, font=("Segoe UI", 7), fg=FAINT, bg=SURFACE).pack(side="left")
 
     def finish():
         splash.destroy()
@@ -1096,8 +1086,7 @@ class SweetSpotApp:
         # ---------- footer
         _foot = tk.Frame(self.root, bg=CANVAS)
         _foot.pack(fill="x", padx=18, pady=(0, 8))
-        tk.Label(_foot, text="SpawnItems  ·  " + _("Built for AMD Radeon RX 7000") + f"  ·  {APP_COPYRIGHT}",
-                 font=("Segoe UI", 8), fg=FAINT, bg=CANVAS).pack(side="left")
+        tk.Label(_foot, text=_("Built for AMD Radeon RX 7000"), font=("Segoe UI", 8), fg=FAINT, bg=CANVAS).pack(side="left")
         tip(sb, TIPS["status"])
         for _key, (_pled, _plbl, _label) in self.phase_w.items():
             tip(_pled.master, {"baseline": _("Measure: factory speed, power and a self-check of every test."),
