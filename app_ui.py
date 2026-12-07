@@ -8,7 +8,6 @@ import sys
 import threading
 import tkinter as tk
 import tkinter.font as tkfont
-import webbrowser
 from tkinter import messagebox
 
 from autotuner import (APP_NAME, AUTOSTART_TASKS, BRIDGE_EXE, LOG_FILE, PLACEHOLDER_GPU, WORK_DIR, RDNA3AutoTuner,
@@ -24,7 +23,6 @@ CREATE_NO_WINDOW = 0x08000000
 APP_VERSION = "v4.0.0"
 APP_AUTHOR = "Patrik Mozejko (SpawnItems)"
 APP_COPYRIGHT = "© 2026 Patrik Mozejko · MIT License"
-KOFI_URL = "https://ko-fi.com/spawnitems"
 
 # ---------------------------------------------------------------- design tokens
 THEMES = {
@@ -519,7 +517,6 @@ TIPS = {
     "own_pl": _("Power limit in %, e.g. −10 or +5."),
     "done": _("Closes this window. Your choices are kept."),
     "details": _("Shows / hides the technical log of the current run (every test, value and measurement)."),
-    "kofi": _("Support the project with a coffee (Ko-fi). The tuner is and stays free."),
     "status": _("Status of your PC: graphics card found, administrator rights, all program files present."),
     "tile_hotspot_c": _("Hottest point of the graphics chip right now. The tuner keeps the card at 70–90 °C during tests and "
                       "stops at 94 °C."),
@@ -1101,10 +1098,6 @@ class SweetSpotApp:
         _foot.pack(fill="x", padx=18, pady=(0, 8))
         tk.Label(_foot, text="SpawnItems  ·  " + _("Built for AMD Radeon RX 7000") + f"  ·  {APP_COPYRIGHT}",
                  font=("Segoe UI", 8), fg=FAINT, bg=CANVAS).pack(side="left")
-        _kofi = tk.Label(_foot, text=_("☕ Buy me a coffee"), font=("Segoe UI", 8, "bold"), fg=MUTED, bg=CANVAS, cursor="hand2")
-        _kofi.pack(side="right")
-        _kofi.bind("<Button-1>", lambda _e: webbrowser.open(KOFI_URL))
-        tip(_kofi, TIPS["kofi"])
         tip(sb, TIPS["status"])
         for _key, (_pled, _plbl, _label) in self.phase_w.items():
             tip(_pled.master, {"baseline": _("Measure: factory speed, power and a self-check of every test."),
