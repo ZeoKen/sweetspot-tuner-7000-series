@@ -26,7 +26,7 @@ APP_AUTHOR = "Patrik Mozejko (SpawnItems)"
 APP_COPYRIGHT = "© 2026 Patrik Mozejko · MIT License"
 KOFI_URL = "https://ko-fi.com/spawnitems"
 
-# ---------------------------------------------------------------- design tokens (matching spawnitems-group.gitlab.io)
+# ---------------------------------------------------------------- design tokens
 THEMES = {
     "dark": {
         "CANVAS": "#090B0E",
@@ -470,7 +470,7 @@ TIPS = {
     "log": _("Opens the full technical log of the last run (tuner_debug.log). Send it along when you report a problem."),
     "copylog": _("Copies the end of the technical log to the clipboard – paste it wherever you ask for help."),
     "lang": _("Language of the app. The technical log stays English so it can be shared when you ask for help."),
-    "theme": _("Switch between Dark mode (default, matching spawnitems-group.gitlab.io) and Light mode."),
+    "theme": _("Switch between Dark mode (default) and Light mode."),
     "gpu_pick": _("Switch between detected AMD graphics cards. Integrated GPUs are skipped automatically when a discrete card is present."),
     "copy": _("Copies your result as text (for Reddit, Discord or a forum)."),
     "more": _("Options for special cases: memory tuning, power limit, clock limits, fan curve, older cards. The recommended "
@@ -531,7 +531,7 @@ TIPS = {
 
 
 class SpawnItemsLogo(tk.Canvas):
-    """Vector isometric cube logo matching spawnitems-group.gitlab.io."""
+    """Vector isometric cube logo."""
 
     def __init__(self, parent, size=26, bg=None):
         bg = SURFACE if bg is None else bg
@@ -554,7 +554,7 @@ class SpawnItemsLogo(tk.Canvas):
 
 
 def show_startup_banner(root, on_done):
-    """Frameless startup banner styled after spawnitems-group.gitlab.io."""
+    """Frameless startup banner."""
     splash = tk.Toplevel(root)
     splash.overrideredirect(True)
     splash.attributes("-topmost", True)
@@ -592,7 +592,6 @@ def show_startup_banner(root, on_done):
     foot = tk.Frame(inner, bg=SURFACE)
     foot.pack(fill="x", padx=22, pady=(12, 12))
     tk.Label(foot, text=APP_COPYRIGHT, font=("Segoe UI", 7), fg=FAINT, bg=SURFACE).pack(side="left")
-    tk.Label(foot, text="spawnitems-group.gitlab.io", font=("Segoe UI", 7), fg=FAINT, bg=SURFACE).pack(side="right")
 
     def finish():
         splash.destroy()

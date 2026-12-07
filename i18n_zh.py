@@ -280,7 +280,6 @@ T = {
 
 # v3.5.25
 T.update({
-    'Switch between Dark mode (default, matching spawnitems-group.gitlab.io) and Light mode.': '在深色模式（默认）与浅色模式之间切换。',
 })
 
 # v3.5.26 (iGPU auto-skip + multi-GPU selector)

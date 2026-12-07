@@ -280,7 +280,6 @@ T = {
 
 # v3.5.25
 T.update({
-    'Switch between Dark mode (default, matching spawnitems-group.gitlab.io) and Light mode.': 'Zwischen Dark-Mode (Standard, passend zu spawnitems-group.gitlab.io) und Light-Mode umschalten.',
 })
 
 # v3.5.26 (iGPU auto-skip + multi-GPU selector)
