@@ -765,7 +765,6 @@ class RDNA3AutoTuner:
         self._progress_val = 0.0
         self.stop_event = threading.Event()
         self.drv_limits = {}
-        self.last_report_title = ""
         self.last_report_md = ""
         self.result_plain = None
         self._est_total_sec = self._estimate_total_seconds()
@@ -2440,7 +2439,6 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
                     self.call_bridge(["--reset"], quiet=True)
                     self.log("[!] Tuning stopped by user. GPU reset to factory settings.")
                     return False
-                self.last_report_title = f"Result: {gpu_name} ({final_uv} mV | {final_vram} MHz | {self.power_limit:+d}% PL)"
                 self.last_report_md = (
                     f"### {APP_NAME} Result\n"
                     f"- **GPU:** {gpu_name}\n"

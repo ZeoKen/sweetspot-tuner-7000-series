@@ -8,7 +8,6 @@ import sys
 import threading
 import tkinter as tk
 import tkinter.font as tkfont
-import urllib.parse
 import webbrowser
 from tkinter import messagebox
 
@@ -470,8 +469,6 @@ TIPS = {
     "undo": _("Back to factory: resets voltage, memory clock, power limit and max clock in the driver and removes the "
             "Windows-start task. Your fan curve stays."),
     "log": _("Opens the full technical log of the last run (tuner_debug.log). Send it along when you report a problem."),
-    "share": _("Opens a pre-filled GitLab issue with your result (GPU, values, measured gains) – helps calibrate the presets. "
-             "Nothing is sent without you pressing submit."),
     "copylog": _("Copies the end of the technical log to the clipboard – paste it into a Reddit comment or a GitLab issue "
                "when you ask for help."),
     "lang": _("Language of the app. The technical log stays English so it can be shared when you ask for help."),
@@ -895,11 +892,8 @@ class SweetSpotApp:
                                                                             padx=(0 if i == 0 else 3, 0 if i == 2 else 3))
             row.columnconfigure(i, weight=1, uniform="actions")
         self.share_row = tk.Frame(left, bg=CANVAS)
-        self.btn_share_gl = self.button(self.share_row, _("Share result (GitLab)"), self.share_gitlab)
-        self.btn_share_gl.pack(side="left", fill="x", expand=True, padx=(0, 4))
         self.btn_copy_rd = self.button(self.share_row, _("Copy result"), self.copy_reddit)
-        self.btn_copy_rd.pack(side="left", fill="x", expand=True, padx=(4, 0))
-        tip(self.btn_share_gl, TIPS["share"])
+        self.btn_copy_rd.pack(side="left", fill="x", expand=True)
         tip(self.btn_copy_rd, TIPS["copy"])
 
         # ---------- more options: own window (popup), main window stays simple
@@ -2272,15 +2266,6 @@ class SweetSpotApp:
         self.set_headline(_("Stopping…"), _("Finishing the current step and putting the card back to factory values."))
         self.write_log("[!] Stop requested – finishing current step and resetting GPU …")
         self.tuner.request_stop()
-
-    def share_gitlab(self):
-        if not self.tuner or not self.tuner.last_report_md:
-            return
-        q = urllib.parse.urlencode({
-            "issue[title]": self.tuner.last_report_title,
-            "issue[description]": self.tuner.last_report_md,
-        })
-        webbrowser.open(f"{GITLAB_REPO_URL}/-/issues/new?{q}")
 
     def copy_reddit(self):
         if not self.tuner or not self.tuner.last_report_md:
