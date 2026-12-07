@@ -20,7 +20,7 @@ import smart_engine
 
 CREATE_NO_WINDOW = 0x08000000
 
-APP_VERSION = "v4.0.0"
+APP_VERSION = "v4.0.1"
 
 # ---------------------------------------------------------------- design tokens
 THEMES = {

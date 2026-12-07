@@ -1,5 +1,17 @@
 # Changelog
 
+## 4.0.1
+
+### Interface
+- Removed the "Share result (GitLab)" button; "Copy result" now spans the row.
+- Removed the footer links "Check for updates ↗" and "☕ Buy me a coffee"; the app no longer opens any web page.
+- Removed the upstream branding: the logo in the header and startup banner, the "SpawnItems" name, the author's name and copyright line, and the website address. The footer reads "Built for AMD Radeon RX 7000"; the startup banner is shorter.
+- The "Copy log" tooltip and confirmation say "paste it wherever you ask for help" instead of naming Reddit or GitLab.
+- Tooltips and run-log messages no longer refer to "the author's card"; measurements from upstream testing are labelled "in testing on an RX 9070 XT".
+- Fixed two tooltips opening at once when hovering the "Edit fan curve …" link.
+- Exe file properties and the optional code-signing description no longer name a company or link to the upstream project.
+- Changed or new texts are shown in English in every language until they are translated.
+
 ## 4.0.0 (RX 7000 fork)
 
 Forked from upstream v3.5.26. The tuner now targets AMD Radeon RX 7000 (RDNA 3) on Windows only.
@@ -29,16 +41,6 @@ Forked from upstream v3.5.26. The tuner now targets AMD Radeon RX 7000 (RDNA 3) 
 
 ### AI test
 - The AI test pack takes the whole hipBLASLt kernel folder (about 66 MB download); FP16 and INT8 run on RDNA 3. Older partial packs are downloaded again.
-
-### Interface
-- Removed the "Share result (GitLab)" button; "Copy result" now spans the row.
-- Removed the footer links "Check for updates ↗" and "☕ Buy me a coffee"; the app no longer opens any web page.
-- Removed the upstream branding: the logo in the header and startup banner, the "SpawnItems" name, the author's name and copyright line, and the website address. The footer reads "Built for AMD Radeon RX 7000"; the startup banner is shorter.
-- The "Copy log" tooltip and confirmation say "paste it wherever you ask for help" instead of naming Reddit or GitLab.
-- Tooltips and run-log messages no longer refer to "the author's card"; measurements from upstream testing are labelled "in testing on an RX 9070 XT".
-- Fixed two tooltips opening at once when hovering the "Edit fan curve …" link.
-- Exe file properties and the optional code-signing description no longer name a company or link to the upstream project.
-- Changed or new texts are shown in English in every language until they are translated.
 
 ### Tested RX 7800 XT result
 - Balanced / Standard, default timing: −78 mV, 2588 MHz, −10 % power limit; 233 → 205 W at the same compute (5948 → 5976 GFLOPS); memory bandwidth 554 → 585 GB/s.
