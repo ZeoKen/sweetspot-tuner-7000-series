@@ -441,7 +441,7 @@ TIPS = {
     "goal_balanced": _("Balanced (recommended): measures power limit × clock and picks the best speed per watt "
                      "(energy-delay optimum) while staying at most 3 % slower than possible."),
     "goal_efficiency": _("Quiet & cool: least energy per frame. Lowers power limit and max clock – often a third less power and "
-                       "a much quieter fan, at most 10 % slower. The author's daily profile."),
+                       "a much quieter fan, at most 10 % slower."),
     "preset_rock_solid": _("Safest: the biggest safety margin (+24 mV reserve, boost clock trimmed by 100 MHz, longest "
                          "tests). Best if you play or run AI apps (ComfyUI, Stable Diffusion) every day."),
     "preset_balanced": _("Standard (recommended): error-free with a solid margin (+14 mV reserve). The right choice for most people."),
@@ -467,8 +467,8 @@ TIPS = {
                 "that catches undervolts which are stable in games but give black or broken AI images. Nothing is "
                 "installed in Windows; \"Remove\" deletes it again."),
     "ai_status": _("Precise AI test: runs AMD's hipBLASLt FP16/FP8/INT8 matrix multiply (the kernel PyTorch uses) hundreds of times "
-                 "per second and compares every result bit for bit. On the author's card it was the only test that found "
-                 "the real AI limit. Without it the tuner uses its built-in FP16 tests plus an extra safety reserve."),
+                 "per second and compares every result bit for bit. In testing on an RX 9070 XT it was the only test that "
+                 "found the real AI limit. Without it the tuner uses its built-in FP16 tests plus an extra safety reserve."),
     "ai_test": _("Runs the AI test for 10 seconds at the current settings to check that the AI test pack works on this PC."),
     "ai_remove": _("Deletes the AI test pack (ai_pack folder). The tuner then uses its built-in tests plus a reserve again."),
     "vram": _("Raises the VRAM clock in small steps while every stored bit is checked and the measured bandwidth keeps "

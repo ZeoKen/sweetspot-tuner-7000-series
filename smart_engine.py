@@ -642,7 +642,7 @@ class SmartEngine:
             if v == "skip" and "busy" in (text or ""):   # v3.5.11 (Reddit, tsoltan): only when a port is really busy
                 # v3.5.6 log 18:03: the AI Studio / ComfyUI was running -> soak skipped, but the log said "not installed"
                 self.log("[!] An AI app is using the GPU – close the AI Studio / ComfyUI and re-run: without the AI soak "
-                         "the result is NOT verified for AI work (on the author's card the AI edge was ~25 mV higher).")
+                         "the result is NOT verified for AI work (in testing on an RX 9070 XT the AI edge was ~25 mV higher).")
 
     def limit_boost_to_stock(self, uv, vram):
         """Option "never boost above stock" (Reddit: an undervolt raised the boost 3231 -> 3354 MHz and a game that
@@ -1916,7 +1916,7 @@ class SmartEngine:
         if not self.cfg.get("ai_s") and b2 > self.uv_floor + 2:
             add = pack_add = NO_AI_PACK_EXTRA_MV.get(self.mode, 12)
             final_uv = min(0, final_uv + add)
-            self.log(f"No AI soak available: +{add} mV extra over the FP16 matrix edge = {final_uv} mV (on the author's card "
+            self.log(f"No AI soak available: +{add} mV extra over the FP16 matrix edge = {final_uv} mV (in testing on an RX 9070 XT "
                      "PyTorch found errors 12 mV above that edge, and a user's game crashed 24 mV above it; with the AI test "
                      "set up, the edge is measured instead).")
             pre = min(30, max(0, int(learned or 0) - 4))   # v3.5.9: first run without card profile -> learned is None (Reddit crash)
@@ -1932,7 +1932,7 @@ class SmartEngine:
             extra = NO_AI_EXTRA_MV.get(self.mode, 30)
             final_uv = min(0, final_uv + extra)
             self.log(f"[!] No wrong result down to the preset floor ({self.uv_floor} mV) and no AI soak available -> "
-                     f"+{extra} mV extra reserve = {final_uv} mV. On the author's card AI apps produced wrong results "
+                     f"+{extra} mV extra reserve = {final_uv} mV. In testing on an RX 9070 XT AI apps produced wrong results "
                      "~35 mV above the floor. With the optional ROCm + PyTorch probe the edge is measured and only a small reserve is needed.")
         floor_core = self.core_floor(vram)
         if floor_core is not None and final_uv < floor_core:
