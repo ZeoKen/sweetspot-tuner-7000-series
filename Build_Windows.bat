@@ -82,14 +82,14 @@ rmdir /s /q dist 2>nul
 del /q *.spec *.obj rdna3_adlx_bridge_old.exe rdna3_stress_old.exe rdna3_aiprobe_old.exe version_info.txt 2>nul
 
 rem Optional code signing: create sign_config.bat (not in git) that sets SIGN_CMD, e.g. for a Certum certificate.
-rem The certificate names the person ("Open Source Developer, <name>"); /d adds "RX 7000 Sweet-Spot Tuner (SpawnItems)"
-rem as the program name in the Windows admin prompt and /du the project URL.
+rem The certificate names the person ("Open Source Developer, <name>"); /d adds "RX 7000 Sweet-Spot Tuner"
+rem as the program name in the Windows admin prompt.
 rem   set "SIGN_CMD=signtool sign /fd sha256 /tr http://time.certum.pl /td sha256 /sha1 THUMBPRINT_OF_YOUR_CERTIFICATE"
 if exist sign_config.bat call sign_config.bat
 if defined SIGN_CMD (
   echo === Signing ===
   for %%f in (RX7000_SweetSpot_Tuner.exe rdna3_adlx_bridge.exe rdna3_stress.exe rdna3_aiprobe.exe) do (
-    %SIGN_CMD% /d "RX 7000 Sweet-Spot Tuner (SpawnItems)" /du "https://gitlab.com/spawnitems-group/sweetspot-tuner" "%%f"
+    %SIGN_CMD% /d "RX 7000 Sweet-Spot Tuner" "%%f"
     if errorlevel 1 echo SIGNING FAILED: %%f
   )
 ) else (

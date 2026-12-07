@@ -58,11 +58,6 @@ THEMES = {
         "TIP_BORDER": "#344052",
         "TOGGLE_THUMB": "#061217",
         "TOGGLE_THUMB_OFF": "#94A0B2",
-        "LOGO_TOP": "#22D3EE",
-        "LOGO_LEFT": "#273142",
-        "LOGO_RIGHT": "#0E7490",
-        "LOGO_CORE_TOP": "#67E8F9",
-        "LOGO_CORE_LEFT": "#FB7185",
         "TITLEBAR_BGR": 0x000E0B09,
     },
     "light": {
@@ -99,11 +94,6 @@ THEMES = {
         "TIP_BORDER": "#344052",
         "TOGGLE_THUMB": "#FFFFFF",
         "TOGGLE_THUMB_OFF": "#FFFFFF",
-        "LOGO_TOP": "#0891B2",
-        "LOGO_LEFT": "#10151C",
-        "LOGO_RIGHT": "#0E7490",
-        "LOGO_CORE_TOP": "#E0F4F8",
-        "LOGO_CORE_LEFT": "#E11D48",
         "TITLEBAR_BGR": 0x00F9F7F6,
     },
 }
@@ -114,7 +104,6 @@ ACCENT = ACCENT_HI = ACCENT_INK = ACCENT_SOFT = ACCENT_SOFT_HI = PRIMARY_FG = ""
 LED_OK = LED_WARN = LED_BAD = LED_OFF = HALO_OK = HALO_WARN = HALO_BAD = ""
 LOG_BG = LOG_FG = TAG_OK = TAG_ERR = TAG_WARN = TAG_TELE = ""
 TIP_BG = TIP_FG = TIP_BORDER = TOGGLE_THUMB = TOGGLE_THUMB_OFF = ""
-LOGO_TOP = LOGO_LEFT = LOGO_RIGHT = LOGO_CORE_TOP = LOGO_CORE_LEFT = ""
 TITLEBAR_BGR = 0
 
 
@@ -525,29 +514,6 @@ TIPS = {
 }
 
 
-class SpawnItemsLogo(tk.Canvas):
-    """Vector isometric cube logo."""
-
-    def __init__(self, parent, size=26, bg=None):
-        bg = SURFACE if bg is None else bg
-        super().__init__(parent, width=size, height=size, bg=bg, highlightthickness=0)
-        s = size
-        cx, cy = s * 0.5, s * 0.5
-        r = s * 0.44
-        dx, dy = r * 0.866, r * 0.5
-        # Top face (cyan/teal)
-        self.create_polygon(cx, cy - r, cx + dx, cy - dy, cx, cy, cx - dx, cy - dy, fill=LOGO_TOP, outline="")
-        # Left face (slate/charcoal)
-        self.create_polygon(cx - dx, cy - dy, cx, cy, cx, cy + r, cx - dx, cy + dy, fill=LOGO_LEFT, outline="")
-        # Right face (deep cyan/teal)
-        self.create_polygon(cx + dx, cy - dy, cx + dx, cy + dy, cx, cy + r, cx, cy, fill=LOGO_RIGHT, outline="")
-        # Subtle inner accent core
-        ir = r * 0.34
-        idx, idy = ir * 0.866, ir * 0.5
-        self.create_polygon(cx, cy - ir, cx + idx, cy - idy, cx, cy, cx - idx, cy - idy, fill=LOGO_CORE_TOP, outline="")
-        self.create_polygon(cx - idx, cy - idy, cx, cy, cx, cy + ir, cx - idx, cy + idy, fill=LOGO_CORE_LEFT, outline="")
-
-
 def show_startup_banner(root, on_done):
     """Frameless startup banner."""
     splash = tk.Toplevel(root)
@@ -818,7 +784,6 @@ class SweetSpotApp:
         # ---------- header: name + RX 7000 pill + theme & language + ONE plain status line
         head = tk.Frame(self.root, bg=CANVAS)
         head.pack(fill="x", padx=22, pady=(16, 10))
-        SpawnItemsLogo(head, size=26, bg=CANVAS).pack(side="left", padx=(0, 8))
         tk.Label(head, text=APP_NAME, font=("Bahnschrift SemiBold Condensed", 20, "bold"), fg=TEXT, bg=CANVAS).pack(side="left")
         tk.Label(head, text=f" {APP_VERSION} · RX 7000 ", font=("Cascadia Mono", 8, "bold"),
                  fg=ACCENT_INK, bg=ACCENT_SOFT, pady=2, padx=4).pack(side="left", padx=(8, 0), pady=(3, 0))
