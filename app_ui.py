@@ -24,7 +24,6 @@ CREATE_NO_WINDOW = 0x08000000
 APP_VERSION = "v4.0.0"
 APP_AUTHOR = "Patrik Mozejko (SpawnItems)"
 APP_COPYRIGHT = "© 2026 Patrik Mozejko · MIT License"
-GITLAB_REPO_URL = "https://gitlab.com/spawnitems-group/sweetspot-tuner"
 KOFI_URL = "https://ko-fi.com/spawnitems"
 
 # ---------------------------------------------------------------- design tokens (matching spawnitems-group.gitlab.io)
@@ -469,8 +468,7 @@ TIPS = {
     "undo": _("Back to factory: resets voltage, memory clock, power limit and max clock in the driver and removes the "
             "Windows-start task. Your fan curve stays."),
     "log": _("Opens the full technical log of the last run (tuner_debug.log). Send it along when you report a problem."),
-    "copylog": _("Copies the end of the technical log to the clipboard – paste it into a Reddit comment or a GitLab issue "
-               "when you ask for help."),
+    "copylog": _("Copies the end of the technical log to the clipboard – paste it wherever you ask for help."),
     "lang": _("Language of the app. The technical log stays English so it can be shared when you ask for help."),
     "theme": _("Switch between Dark mode (default, matching spawnitems-group.gitlab.io) and Light mode."),
     "gpu_pick": _("Switch between detected AMD graphics cards. Integrated GPUs are skipped automatically when a discrete card is present."),
@@ -521,7 +519,6 @@ TIPS = {
     "own_pl": _("Power limit in %, e.g. −10 or +5."),
     "done": _("Closes this window. Your choices are kept."),
     "details": _("Shows / hides the technical log of the current run (every test, value and measurement)."),
-    "updates": _("Opens the download page of the newest version on GitLab."),
     "kofi": _("Support the project with a coffee (Ko-fi). The tuner is and stays free."),
     "status": _("Status of your PC: graphics card found, administrator rights, all program files present."),
     "tile_hotspot_c": _("Hottest point of the graphics chip right now. The tuner keeps the card at 70–90 °C during tests and "
@@ -1105,10 +1102,6 @@ class SweetSpotApp:
         _foot.pack(fill="x", padx=18, pady=(0, 8))
         tk.Label(_foot, text="SpawnItems  ·  " + _("Built for AMD Radeon RX 7000") + f"  ·  {APP_COPYRIGHT}",
                  font=("Segoe UI", 8), fg=FAINT, bg=CANVAS).pack(side="left")
-        _rel = tk.Label(_foot, text=_("Check for updates ↗"), font=("Segoe UI", 8), fg=ACCENT_INK, bg=CANVAS, cursor="hand2")
-        _rel.pack(side="right", padx=(10, 0))
-        _rel.bind("<Button-1>", lambda e: webbrowser.open(f"{GITLAB_REPO_URL}/-/releases/permalink/latest"))
-        tip(_rel, TIPS["updates"])
         _kofi = tk.Label(_foot, text=_("☕ Buy me a coffee"), font=("Segoe UI", 8, "bold"), fg=MUTED, bg=CANVAS, cursor="hand2")
         _kofi.pack(side="right")
         _kofi.bind("<Button-1>", lambda _e: webbrowser.open(KOFI_URL))
@@ -2390,7 +2383,7 @@ class SweetSpotApp:
             return
         self.root.clipboard_clear()
         self.root.clipboard_append(f"{APP_NAME} {APP_VERSION} – log ({len(lines)} lines)\n```\n" + "".join(lines) + "```\n")
-        messagebox.showinfo(_("Log copied"), _("The log is in the clipboard – paste it into your Reddit comment or GitLab issue."))
+        messagebox.showinfo(_("Log copied"), _("The log is in the clipboard – paste it wherever you ask for help."))
 
     def open_debug_log(self):
         if os.path.exists(LOG_FILE):
