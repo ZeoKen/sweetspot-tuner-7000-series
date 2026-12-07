@@ -438,7 +438,12 @@ class Tooltip:
 
 
 def tip(widget, text, children=True):
-    """Attach a tooltip to a widget (and its child widgets, so a whole row reacts). Returns the widget."""
+    """Attach a tooltip to a widget (and its child widgets, so a whole row reacts). Returns the widget.
+    A widget keeps its first tooltip: a parent's tooltip is not stacked on a child that already has its own
+    (e.g. the info card and its "Edit fan curve …" link both showed up at once)."""
+    if getattr(widget, "_has_tip", False):
+        return widget
+    widget._has_tip = True
     Tooltip(widget, text)
     if children:
         for c in widget.winfo_children():
