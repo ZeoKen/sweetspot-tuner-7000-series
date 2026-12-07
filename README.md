@@ -1,7 +1,5 @@
 # RX 7000 Sweet-Spot Tuner
 
-**SpawnItems** · [spawnitems-group.gitlab.io](https://spawnitems-group.gitlab.io) · MIT License
-
 Automatic undervolt, VRAM clock and power-limit tuning for **AMD Radeon RX 7000 (RDNA 3)** on **Windows** – tested on an **RX 7800 XT**. Forked from the RDNA 4 Sweet-Spot Tuner. On RDNA 3 the voltage setting is an absolute maximum (stock + offset) that shifts the whole voltage curve, idle clocks included, so the tuner also checks a light desktop load.
 
 **No dependencies.** Everything the tuner needs ships in the download or comes with Windows and the AMD driver. No games, no extra tools, no installers. ROCm + PyTorch are an *optional* extra test.
