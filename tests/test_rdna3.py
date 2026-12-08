@@ -161,7 +161,7 @@ class TestRdna3Units(unittest.TestCase):
 
     def test_crash_info_classifies_cpu_whea(self):
         class R:
-            stdout = "KP41 0\nWHEA-WDT 18\nWHEA-CPU 18\nMicrosoft-Windows-WHEA-Logger 18\nEventLog 6008\n"
+            stdout = "KP41 0\nWHEA-WDT 18\nWHEA-CPU 18\nMicrosoft-Windows-WHEA-Logger 18\nSHUT 12/7/2026 5:24:56 PM\n"
         t = autotuner.RDNA3AutoTuner.__new__(autotuner.RDNA3AutoTuner)
         orig = autotuner.subprocess.run
         autotuner.subprocess.run = lambda *a, **k: R()
@@ -172,6 +172,7 @@ class TestRdna3Units(unittest.TestCase):
         self.assertTrue(why.startswith("CPU machine-check error (WHEA 18"), why)
         self.assertIn("hardware error reported (Microsoft-Windows-WHEA-Logger 18)", why)
         self.assertIn("CPU core watchdog timeout (WHEA 18, MCA bank 5)", why)
+        self.assertIn("unexpected shutdown at 12/7/2026 5:24:56 PM", why)
 
 
 @unittest.skipIf(os.environ.get("SKIP_SIM") == "1", "SKIP_SIM=1")

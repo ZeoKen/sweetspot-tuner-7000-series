@@ -974,6 +974,7 @@ class RDNA3AutoTuner:
             "Select-Object -First 8 | ForEach-Object { if ($_.Id -eq 41) { 'KP41 ' + ('{0:X}' -f [int64]$_.Properties[0].Value) } "
             "elseif ($_.ProviderName -match 'WHEA' -and " + self._CPU_WDT + ") { 'WHEA-WDT ' + $_.Id } "
             "elseif ($_.ProviderName -match 'WHEA' -and " + self._CPU_MCE + ") { 'WHEA-CPU ' + $_.Id } "
+            "elseif ($_.Id -eq 6008) { 'SHUT ' + (($_.Properties[1].Value + ' ' + $_.Properties[0].Value) -replace '[^\\x20-\\x7E]', '') } "
             "else { $_.ProviderName + ' ' + $_.Id } }"
         )
         try:
@@ -1001,13 +1002,13 @@ class RDNA3AutoTuner:
                 out.append(f"hardware error reported ({l})")
             elif l.endswith(" 4101"):
                 out.append("GPU driver reset (Display 4101)")
-            elif l.endswith(" 6008"):
-                out.append("unexpected shutdown (EventLog 6008)")
+            elif l.startswith("SHUT "):
+                out.append(f"unexpected shutdown at {l[5:]} (EventLog 6008, last heartbeat)")
         seen = []
         for o in out:
             if o not in seen:
                 seen.append(o)
-        return "; ".join(seen[:4])
+        return "; ".join(seen[:5])
 
     def check_windows_tdr_or_whea_errors(self, since_seconds=20):
         try:
@@ -1725,14 +1726,17 @@ class RDNA3AutoTuner:
                 return
             time.sleep(1.5)
 
-    def ab_compute(self, final_uv, final_vram):
+    def ab_compute(self, final_uv, final_vram, perf=None):
         """v3.5.11 (owner logs 2026-11-24: factory measured at the START on a 48-55 °C card, tuned at the END on a hot card
         -> "265 -> 270 W, +1.3 %" although the power-limit step had just measured 296 -> 269 W). Measure factory and tuned
-        back to back at the same temperature, so the result compares like with like."""
+        back to back at the same temperature, so the result compares like with like.
+        perf: optional callable (SmartEngine.perf_bench) – the game-like perf test runs right after each GFLOPS reading;
+        returns (factory, tuned) perf results as the third element (None when not run / not usable)."""
         self.call_bridge(["--reset"], quiet=True)          # factory values (the fan curve is re-applied by call_bridge)
         time.sleep(0.8)
         self.cooldown_gate(target_c=64.0, max_wait_sec=15)
         _, s_clk, s_pwr, s_gf = self.run_gpu_validation_pass(6, mode="core_uv")
+        s_pf = perf() if perf else None
         self.call_bridge(["--set-uv", final_uv])
         self.call_bridge(["--set-vram", final_vram, self.ft])
         if self.clock_cap is not None:
@@ -1741,8 +1745,12 @@ class RDNA3AutoTuner:
         time.sleep(0.8)
         self.cooldown_gate(target_c=64.0, max_wait_sec=15)
         _, f_clk, f_pwr, f_gf = self.run_gpu_validation_pass(6, mode="core_uv")
+        f_pf = perf() if perf else None
         self.log(f"    -> same-temperature comparison: factory {s_gf} GFLOPS at {s_pwr} W | tuned {f_gf} GFLOPS at {f_pwr} W")
-        return (s_clk, s_pwr, s_gf), (f_clk, f_pwr, f_gf)
+        if s_pf and f_pf:
+            self.log(f"    -> same-temperature perf test: factory {s_pf['score']:.2f} fps at {s_pf['power_w']:.0f} W | "
+                     f"tuned {f_pf['score']:.2f} fps at {f_pf['power_w']:.0f} W ({(f_pf['score'] / s_pf['score'] - 1) * 100:+.1f} %)")
+        return (s_clk, s_pwr, s_gf), (f_clk, f_pwr, f_gf), (s_pf, f_pf)
 
     def reapply_power(self):
         """A driver reset also resets the power limit - put the chosen limit back."""
@@ -2403,7 +2411,8 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
                 time.sleep(0.8)
                 self.cooldown_gate(target_c=64.0, max_wait_sec=15)
                 self.log("Phase 3b: Measuring final Hot-GPU 1:1 Compute & Thermal GDDR6 ECC Verification...")
-                (s_clk, s_pwr, s_gf), (final_clk, final_pwr, final_gflops) = self.ab_compute(final_uv, final_vram)
+                (s_clk, s_pwr, s_gf), (final_clk, final_pwr, final_gflops), (s_pf, f_pf) = self.ab_compute(
+                    final_uv, final_vram, perf=eng.perf_bench if smart_engine.PERF_COMPARE else None)
                 if s_gf > 0 and s_pwr > 0:                # compare with factory at the SAME temperature (v3.5.11)
                     base_clk, base_pwr, base_gflops = s_clk, s_pwr, s_gf
                     base_eff = round(base_gflops / max(1.0, base_pwr), 2)
@@ -2425,6 +2434,8 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
                     f"Efficiency: {base_eff} -> {final_eff} GF/W ({eff_gain_pct:+.1f}%{' (within noise)' if abs(eff_gain_pct) < 0.8 else ''}) | "
                     f"Clock: {base_clk} -> {final_clk} MHz | "
                     f"Power: {base_pwr} -> {final_pwr} W"
+                    + (f" | Perf test: {s_pf['score']:.2f} -> {f_pf['score']:.2f} fps ({(f_pf['score'] / s_pf['score'] - 1) * 100:+.1f}%)"
+                       if s_pf and f_pf else "")
                 )
                 # plain-language result for the UI result card (v3.5.8)
                 self.result_plain = {"uv": final_uv, "vram": final_vram if self.vram_oc else None, "pwr0": base_pwr, "pwr1": final_pwr,

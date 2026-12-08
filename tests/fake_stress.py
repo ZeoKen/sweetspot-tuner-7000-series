@@ -15,6 +15,13 @@ core_edge = os.environ.get("SIM_VRAM_CORE_EDGE")
 if core_edge and t == "vram" and sec >= 60 and uv < int(core_edge): p_fail = 1.0
 hc = os.environ.get("SIM_HARDEN_CRASH_PL")
 if hc is not None and t == "suite" and pl >= int(hc): sys.exit(4)   # no JSON: simulated crash of the hardening suite
+if t == "perf":
+    # game-like frame: power-limit bound (score ~ PL^0.35), plus a memory part that follows the VRAM clock
+    score = 45.0 * (1 + pl / 100.0) ** 0.35 * (1 + 0.15 * ((min(vram or 2500, vedge) - 2500) / 2500.0)) * (1 + random.uniform(-0.002, 0.002))
+    print(json.dumps({"ok": True, "errors": 0, "test": "perf", "parts": {"perf": 0}, "vram_gbps": 0, "vram_gb": 0,
+                      "perf": {"version": 1, "score": score, "spread_pct": 0.2, "render_ms": 15.0, "chase_mreads": 4100.0, "stream_gbps": 615.0},
+                      "info": {"gpu": "SIM", "cus": 64, "vram_total_gb": 16, "vram_budget_gb": 15, "vram_used_gb": 1, "ray_query": True}}))
+    sys.exit(0)
 if t == "desktop":
     de = os.environ.get("SIM_DESKTOP_EDGE")
     dfail = bool(de) and uv < int(de)

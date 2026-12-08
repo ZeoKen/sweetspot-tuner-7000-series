@@ -1,0 +1,44 @@
+#version 460
+// RX 7000 Sweet-Spot Tuner – performance test, memory part (MIT). Not a stability check: it measures how fast the
+// graphics memory answers, with a fixed amount of work so results of different runs compare 1:1.
+//  mode 0: builds the node table – one 128-byte node per cache line, word 0 = index of the next node. The next index is
+//          a bijective hash of the node index (multiply by an odd constant / xor-shift on log2(nodes) bits), so the
+//          walk jumps over the whole buffer: far beyond the Infinity Cache, a new DRAM row on almost every read.
+//  mode 1: dependent walk – every thread follows its own chain for `steps` reads. Many chains in flight on scattered
+//          banks: throughput set by row activate/precharge timings (tRC, tRRD, tFAW) – what Fast Timing tightens.
+//  mode 2: streaming read of the whole buffer `steps` times (coalesced 16-byte loads) – bandwidth, set by the memory clock.
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) buffer Mem { uint m[]; };
+layout(std430, binding = 1) buffer Sink { uint sink[]; };
+layout(std430, binding = 2) readonly buffer Mem4 { uvec4 m4[]; };     // the same buffer as Mem, read as 16-byte words
+layout(push_constant) uniform PC { uint nodes; uint steps; uint mode; uint bits; uint p4; uint p5; uint p6; uint p7; } pc;
+const uint NODE = 32u;                                                  // words per node (128 bytes)
+
+uint perm(uint x) {                                                     // bijection on [0, nodes), nodes = 2^bits
+    uint mask = pc.nodes - 1u, s = (pc.bits + 1u) / 2u;
+    x = (x * 0x9E3779B1u) & mask; x ^= x >> s;
+    x = (x * 0x85EBCA77u) & mask; x ^= x >> s;
+    x = (x * 0xC2B2AE3Du) & mask; x ^= x >> s;
+    return x;
+}
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x, n = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+    if (pc.mode == 0u) {
+        for (uint i = gid; i < pc.nodes; i += n) {
+            m[i * NODE] = perm(i);
+            for (uint k = 1u; k < NODE; ++k) m[i * NODE + k] = i ^ (k * 0x01010101u);
+        }
+        return;
+    }
+    uint acc = 0u;
+    if (pc.mode == 1u) {
+        uint p = (gid * 0x2C1B3C6Du + 0x297A2D39u) & (pc.nodes - 1u);
+        for (uint s = 0u; s < pc.steps; ++s) { p = m[p * NODE]; acc += p; }
+    } else {
+        uint words = pc.nodes * (NODE / 4u);
+        for (uint s = 0u; s < pc.steps; ++s)
+            for (uint i = gid; i < words; i += n) { uvec4 v = m4[i]; acc += v.x ^ v.y ^ v.z ^ v.w; }
+    }
+    if (acc == 0xFFFFFFFFu) sink[gid & 1023u] = acc;                    // practically never: keeps the loads alive
+}

@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+### Performance test (alongside the GFLOPS probe)
+- New `rdna3_stress --test perf`: a fixed game-like frame scored in frames per second. Each frame has a 720p graphics pass with FP16 matrix work on the async compute queue, a graphics pass whose pixels make dependent reads from 1 GB of VRAM, random reads over the same 1 GB, and a streaming read. Unlike the GFLOPS probe it follows the power limit and the memory timings. On an RX 7800 XT at −103 mV / 2588 MHz it measured Fast Timing +1.6 % and −10 % power limit −1.8 % (GFLOPS probe −0.3 %; Steel Nomad +4.4 % / −3.5 %, Cyberpunk 2077 +2.6 % / −2.4 %).
+- The goal optimizer runs it at every power-limit / max-clock point and logs both results side by side, plus the point the perf test would pick. Decisions are still made by the GFLOPS probe.
+- The final factory-vs-tuned comparison also runs it; the result line shows "Perf test: X -> Y fps".
+- Adds about 15 s per measured point to the power-limit step.
+
+### Stability tests
+- The graphics engine renders at 1280×720 instead of 2560×1440. The graphics tests still size their work by time, so their load stays the same.
+- When the VRAM test fails at the factory memory clock and the tuner checks whether Fast Timing is to blame, it now resets the card to factory and waits 4 s before switching Fast Timing off. Switching the memory timing on a hot, undervolted card hung the GPU and rebooted the PC.
+
+### Crash diagnosis
+- New `tools/crash_events.py`: lists the crash, hang and driver-reset events of the last hours with a verdict, using the tuner's own rule (WHEA bank 5 / extended code 0 = the GPU hung the system, not a CPU fault). Incidents are recorded in `docs/CRASH_LOG.md`.
+- When a reboot interrupted the previous tuning run, the tuner adds a row to `docs/CRASH_LOG.md`: the values under test (including Fast Timing), the decoded Windows events, the cause and what it now treats as unsafe. The run log's event summary now includes the time Windows went down.
+
 ## 4.0.1
 
 ### Interface

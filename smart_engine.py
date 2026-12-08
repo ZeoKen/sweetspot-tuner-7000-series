@@ -77,6 +77,15 @@ STALL_FACTOR = 3.0           # a test running longer than 3x its length + 20 s =
 # card_profile.json, and a few random restarts ratcheted the result towards 0 mV.
 HANG_UV_MIN_MV = -45         # restarts at -44 mV or milder (e.g. the -20 / -40 mV staircase steps) are not stored as a voltage edge
 GRID_MARGIN_MV = 20         # mV added to the (negative) voltage edge, i.e. moved towards 0 mV, while the power-limit / max-clock grid is measured
+# v4.1 (owner's RX 7800 XT, Steel Nomad / Cyberpunk 2077 2026-12-07): the GFLOPS probe measured -0.3 % at -10 % power limit,
+# the games lost 2.4-3.5 %; +5 % gave +1.2 % in Steel Nomad. The probe runs from registers at the boost-clock cap (2698 MHz,
+# 208 W after the undervolt) – blind to the power limit and to the memory timings. rdna3_stress --test perf (fixed game-like
+# frame: graphics + async FP16 matrix on the power limit, random memory reads, streaming reads) now runs at every goal-grid
+# point and in the factory-vs-tuned comparison, NEXT TO the GFLOPS probe: logged side by side, decisions still by GFLOPS.
+PERF_COMPARE = True
+PERF_S = 14                 # perf test length per point (incl. warm-up)
+PERF_WARMUP_S = 4           # the card is already hot from the GFLOPS reading just before
+FT_RESET_SETTLE_S = 4.0     # pause after the factory reset before the Fast Timing diagnosis re-applies values (see vram_reference_retry)
 
 
 def stage_estimates(cfg, vram_oc, power_mode):
@@ -86,7 +95,7 @@ def stage_estimates(cfg, vram_oc, power_mode):
             "clock_cap": 2,
             "voltage": c["preheat_s"] * 0.6 + 8 * (c["screen_s"] + o) + 3 * c["screen_s"] + o,
             "vram": (c["preheat_s"] * 0.6 + 13 * (VRAM_STEP_S + o) + 2 * (20 + o) + c["vram_soak_min"] * 64) if vram_oc else 0,
-            "power": (20 + 10 * (2 * 6 + 3)) if power_mode == "auto" else 0,    # v3.5.12 goal optimizer: ~8 grid + 2 refine points
+            "power": ((20 + 10 * (2 * 6 + 3)) + (10 * (PERF_S + o) if PERF_COMPARE else 0)) if power_mode == "auto" else 0,    # v3.5.12 goal optimizer: ~8 grid + 2 refine points (+ perf test each)
             "refine": 5 * (c["screen_s"] + o) + 3 * c["screen_s"] + o + (25 if c["ai_s"] else 0),
             "harden": c["preheat_s"] * 0.3 + c["confirm_runs"] * (c["confirm_s"] + 5) + 15 + c["cold_boost_s"] + c["desktop_s"] + o + (c["ai_s"] + 10 + 40 if c["ai_s"] else 0)}   # + AI probe (15-60 s)
 
@@ -269,6 +278,7 @@ class SmartEngine:
 
     def _probe_marker(self, test):
         return {"uv": int(self.uv or 0), "vram": int(self.vram or 0) if self.vram_oc else 0,
+                "ft": int(getattr(self.p, "ft", 0) or 0) if self.vram_oc else 0,
                 "pl": int(self._pl_now or 0), "clk": int(self.cap_mhz or 0), "stage": getattr(self, "stage", None) or "",
                 "auto": self.power_mode == "auto",
                 "test": test, "t": time.strftime("%Y-%m-%d %H:%M"), "ts": int(time.time())}
@@ -327,7 +337,9 @@ class SmartEngine:
                 self.log(f"    -> Windows event log: {why}")
             restarts = int(prof.get("restarts") or 0) + 1
             why_l = why.lower()
+            action = ""
             if "cpu machine-check" in why_l and "watchdog timeout" not in why_l:
+                action = "not stored as a GPU limit (CPU fault)"
                 self.log("    -> NOT stored as a GPU limit: Windows logged a CPU machine-check error – the processor crashed, not "
                          "the graphics card. Check the BIOS (PBO / Curve Optimizer, memory overclock DOCP / EXPO) and CPU "
                          "temperatures, and test the CPU alone (OCCT, y-cruncher); GPU results are unreliable until it is stable.")
@@ -336,6 +348,7 @@ class SmartEngine:
                     hang["pl"] = min(int(hang.get("pl") or 999), pl)
                 if clk > 0:
                     hang["clk"] = min(int(hang.get("clk") or 9999), clk)
+                action = f"stored as power-limit / clock ceiling (+{pl} % / +{clk} MHz)"
                 self.log(f"    -> restart at +{pl} % power limit / +{clk} MHz max clock: stored as a power-limit / clock ceiling "
                          "(load-jump power peaks or PSU protection), not as a voltage or memory limit.")
             elif v and v > self.base_vram:
@@ -349,10 +362,13 @@ class SmartEngine:
                 else:
                     self.log("    -> this memory clock is now treated as unsafe on this card.")
                 hang["vram"] = min(int(hang.get("vram") or 99999), v)
+                action = f"memory clocks from {v} MHz up treated as unsafe"
             elif u <= HANG_UV_MIN_MV:
                 hang["uv"] = max(int(hang.get("uv") or -999), u)
+                action = f"{u} mV treated as unsafe"
                 self.log("    -> this voltage is now treated as unsafe on this card.")
             else:
+                action = f"not stored as a voltage limit ({u} mV is too close to factory)"
                 self.log(f"    -> NOT stored as a voltage limit: {u} mV is too close to the factory voltage to be the undervolt "
                          "(a too-deep undervolt shows up as wrong results, not as a restart at a mild offset). A sudden "
                          "restart here usually means the power supply switched off on the test's fast load jumps (its "
@@ -363,6 +379,7 @@ class SmartEngine:
                          "the power supply (wattage / quality, one cable per 8-pin / 12V-2x6 connector, no daisy chain) or a "
                          "system problem, not to the GPU values.")
             self.save_profile(probe=None, hang=hang, restarts=restarts)
+            self._append_crash_log(pr, why, action)
         if hang.get("uv") and int(hang["uv"]) > HANG_UV_MIN_MV:
             # v3.5.21: older versions stored every restart as a voltage limit – a mild one is dropped again
             self.log(f"    -> dropped the stored voltage limit {hang['uv']} mV from an earlier restart (too close to the factory "
@@ -387,6 +404,47 @@ class SmartEngine:
         if hang.get("clk"):
             self.clk_ceiling = int(hang["clk"]) - 100
             self.log(f"    -> max-clock search stays at or below {self.clk_ceiling:+d} MHz (delete card_profile.json to forget it).")
+
+    def _append_crash_log(self, pr, why, action):
+        """v4.1: every restart found by hang_guard becomes a row in docs/CRASH_LOG.md (newest first), so the cause of each
+        crash stays on record for people and for coding agents (see AGENTS.md). Never fails the run."""
+        why_l = why.lower()
+        if "watchdog timeout" in why_l:
+            cause = "GPU hang (CPU core watchdog timeout)"
+        elif "cpu machine-check" in why_l:
+            cause = "CPU machine-check fault"
+        elif "blue screen" in why_l:
+            cause = "blue screen"
+        elif "sudden power-off" in why_l:
+            cause = "hard reset without blue screen (system hang or power supply)"
+        else:
+            cause = "unknown"
+        mv = int(pr.get("vram") or 0)
+        ran = (f"{pr.get('test') or '?'} (stage {pr.get('stage') or '?'}) at {int(pr.get('uv') or 0)} mV, VRAM "
+               f"{f'{mv} MHz' if mv else 'factory'}{', Fast Timing' if pr.get('ft') else ''}, power limit "
+               f"{int(pr.get('pl') or 0):+d} %, max clock {int(pr.get('clk') or 0):+d} MHz")
+        cells = [f"after {pr.get('t') or '?'} (tuner entry; exact time: the shutdown time in the next column)",
+                 why or "no event found", ran, cause,
+                 action or "–"]
+        row = "| " + " | ".join(c.replace("|", "/").replace("\n", " ") for c in cells) + " |\n"
+        path = os.path.join(self.work_dir, "docs", "CRASH_LOG.md")
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            lines = open(path, encoding="utf-8").readlines() if os.path.isfile(path) else []
+            sep = next((i for i, l in enumerate(lines) if l.startswith("|---")), None)
+            if sep is None:
+                lines += ["# Crash log\n", "\n",
+                          "One row per unexpected reboot, black screen or driver reset. Rows marked \"tuner entry\" were added "
+                          "by the tuner when it found that its previous run had ended in the middle of a test.\n", "\n",
+                          "| Crash time | Decoded events | What ran at that moment | Cause | Fix / rule |\n",
+                          "|---|---|---|---|---|\n"]
+                sep = len(lines) - 1
+            lines.insert(sep + 1, row)
+            with open(path, "w", encoding="utf-8", newline="\n") as f:
+                f.writelines(lines)
+            self.log(f"    -> recorded in {path}")
+        except OSError as e:
+            self.log(f"    -> could not write the crash log ({e}).")
 
     def _run(self, test, seconds, extra=None, label=None, hot=True):
         """Run rdna3_stress and watch the GPU meanwhile. Returns a dict with 'verdict':
@@ -452,6 +510,7 @@ class SmartEngine:
         res["rc"] = rc
         res["pwr_avg"] = round(sum(tele["pwr"]) / len(tele["pwr"]), 1) if tele["pwr"] else 0
         res["clk_max"] = max(tele["clk"]) if tele["clk"] else 0
+        res["clk_avg"] = round(sum(tele["clk"]) / len(tele["clk"])) if tele["clk"] else 0
         res["hot_max"] = tele["hot"]
         res["hot_avg"] = round(sum(tele["hots"]) / len(tele["hots"])) if tele["hots"] else 0
         reset_seen = self.p.smart_driver_reset_since(t0 - 2)
@@ -500,6 +559,56 @@ class SmartEngine:
             return (f"{r.get('errors', '?')} wrong results ({bad or r.get('first_error', '')})"
                     + (f" – {r['note']}" if r.get("collapse") else ""))
         return f"{v}: {r.get('note', '')}"
+
+    def perf_bench(self):
+        """Performance test (rdna3_stress --test perf) at the values applied right now. Returns its "perf" result plus the
+        board power / clock measured meanwhile, or None (not available, wrong results, crash, hotspot limit)."""
+        r = self._run("perf", PERF_S, extra=["--warmup", PERF_WARMUP_S], hot=False)
+        pf = r.get("perf") or {}
+        if r.get("verdict") != "pass" or not pf.get("score"):
+            self.log(f"    -> perf test not usable here: {self.short(r)}")
+            return None
+        return dict(pf, power_w=float(r.get("pwr_avg") or 0), clock_mhz=int(r.get("clk_avg") or 0), hot_avg=r.get("hot_avg", 0))
+
+    @staticmethod
+    def perf_line(pf):
+        return (f"{pf['score']:.2f} fps (render {pf.get('render_ms', 0):.2f} ms, random reads {pf.get('chase_mreads', 0):.0f} M/s, "
+                f"stream {pf.get('stream_gbps', 0):.0f} GB/s) | {pf['clock_mhz']} MHz at {pf['power_w']:.0f} W")
+
+    def _log_perf_compare(self, pts, ref_key, pick, obj, max_loss):
+        """Goal grid, GFLOPS probe vs perf test side by side, and the point the perf test would have picked with the same
+        goal rules (only logged – the GFLOPS probe still decides)."""
+        ref_pf = (pts.get(ref_key) or {}).get("perf")
+        if not ref_pf:
+            self.log("    Probe comparison: no perf test reading at the reference point – nothing to compare.")
+            return
+        r_gf, r_pf = pts[ref_key]["gflops"], ref_pf["score"]
+        self.log("    Probe comparison (change vs reference 0 % | factory max clock; decisions by GFLOPS):")
+        self.log("      power limit | max clock |  GFLOPS        W  |  perf fps        W")
+        for k in sorted(pts, key=lambda k: (k[1], k[0])):
+            m, pf = pts[k], pts[k].get("perf")
+            gf = f"{(m['gflops'] / r_gf - 1) * 100:+6.1f} % {m['power_w']:5.0f} W"
+            pp = f"{(pf['score'] / r_pf - 1) * 100:+6.1f} % {pf['power_w']:5.0f} W" if pf else "  (no reading)"
+            self.log(f"      {k[0]:+9d} % | {k[1]:+6d} MHz | {gf} | {pp}" + ("   <- picked" if k == pick else ""))
+        perf_pts = {k: m["perf"] for k, m in pts.items() if m.get("perf")}
+
+        def sc(pf):
+            s, w = pf["score"], max(1.0, pf["power_w"])
+            return s if obj == "perf" else (s * s / w if obj == "edp" else s / w)
+        feas = {k: pf for k, pf in perf_pts.items() if obj == "perf" or 1 - pf["score"] / r_pf <= max_loss + 0.003}
+        top = max(sc(pf) for pf in feas.values())
+        near = [k for k, pf in feas.items() if sc(pf) >= top * (1 - (0.004 if obj == "perf" else 0.01))]
+        if obj == "edp":
+            alt = max(near, key=lambda k: feas[k]["score"])
+        elif obj == "perf":
+            alt = min(near, key=lambda k: (k[0], k[1], feas[k]["power_w"]))
+        else:
+            alt = min(near, key=lambda k: feas[k]["power_w"])
+        same = "the same point" if alt == pick else "a DIFFERENT point"
+        self.log(f"    -> by the perf test the goal would pick {alt[0]:+d} % | {alt[1]:+d} MHz – {same} "
+                 f"({(perf_pts[alt]['score'] / r_pf - 1) * 100:+.1f} % fps vs {(perf_pts[pick]['score'] / r_pf - 1) * 100:+.1f} % "
+                 f"for the GFLOPS pick)." if pick in perf_pts else
+                 f"    -> by the perf test the goal would pick {alt[0]:+d} % | {alt[1]:+d} MHz (the GFLOPS pick has no perf reading).")
 
     # ------------------------------------------------------------------------------------------ card profile
     def load_profile(self):
@@ -945,7 +1054,14 @@ class SmartEngine:
             self.vram_core_fallback = True        # v3.5.9: soak again at the FINAL core voltage (combo_soak)
             return r1, 0
         if int(getattr(self.p, "ft", 0) or 0) and hasattr(self.p, "smart_set_fast_timing"):
+            # v4.1 (owner's RX 7800 XT, 2026-12-07 17:25: hard reboot, WHEA 18 core watchdog timeout = GPU hang): switching
+            # the memory timing on a hot, just-loaded card with live tuning values hung the GPU. The perf-test scripts
+            # since then go to factory first (reset -> pause -> power -> voltage -> VRAM) and switched clean every time.
+            # Same here: the driver reset drops Fast Timing together with every other value, the card settles, and
+            # apply() then finds factory memory clock + default timing already in place (no second memory retrain).
             self.p.smart_set_fast_timing(False)
+            self.p.smart_reset()
+            time.sleep(FT_RESET_SETTLE_S)
             self.apply(0, self.base_vram)
             r2 = self.run("vram", VRAM_STEP_S, ["--fill", 50])
             self.log(f"    -> Fast Timing off: {self.short(r2)}")
@@ -1625,8 +1741,11 @@ class SmartEngine:
                     ms.append(m)
             if not ms:
                 return False
-            return {"gflops": sum(m["gflops"] for m in ms) / len(ms), "power_w": sum(m["power_w"] for m in ms) / len(ms),
-                    "clock_mhz": max(m.get("clock_mhz", 0) for m in ms)}
+            res = {"gflops": sum(m["gflops"] for m in ms) / len(ms), "power_w": sum(m["power_w"] for m in ms) / len(ms),
+                   "clock_mhz": max(m.get("clock_mhz", 0) for m in ms)}
+            if PERF_COMPARE:
+                res["perf"] = self.perf_bench()            # same values, card already hot: the game-like reading next to it
+            return res
 
         setp(0, base_off)
         self.p.smart_measure(8)                                   # warm-up: clocks and temperature settle
@@ -1645,6 +1764,8 @@ class SmartEngine:
             self.apply()
             return
         self.log(f"    -> reference 0 % | {base_off:+d} MHz: {ref['gflops']:.1f} GFLOPS | {ref['clock_mhz']} MHz at {ref['power_w']:.0f} W")
+        if ref.get("perf"):
+            self.log(f"       perf test: {self.perf_line(ref['perf'])}")
         pts = {(0, base_off): ref}
 
         def score(m):
@@ -1675,6 +1796,8 @@ class SmartEngine:
                 loss = 1 - m["gflops"] / ref["gflops"]
                 self.log(f"    -> {pct:+d} % | {off:+d} MHz: {m['gflops']:.1f} GFLOPS | {m['clock_mhz']} MHz at {m['power_w']:.0f} W "
                          f"({-loss * 100:+.1f} % speed, {m['gflops'] / max(1.0, m['power_w']):.2f} GF/W)")
+                if m.get("perf") and ref.get("perf"):
+                    self.log(f"       perf test: {self.perf_line(m['perf'])} ({(m['perf']['score'] / ref['perf']['score'] - 1) * 100:+.1f} %)")
                 if obj == "perf":
                     if best_here and m["gflops"] < best_here["gflops"] * 1.003:
                         break                                     # more power limit adds nothing at this clock
@@ -1767,6 +1890,8 @@ class SmartEngine:
         self.log(f"[OK] {g['label']}: power limit {pct:+d} %, max clock {off:+d} MHz – {ref['power_w']:.0f} W -> "
                  f"{best_m['power_w']:.0f} W, speed {loss:+.1f} %, {best_m['gflops'] / max(1.0, best_m['power_w']):.2f} GF/W "
                  f"(was {ref['gflops'] / max(1.0, ref['power_w']):.2f}; {len(pts)} points measured, {len(front)} Pareto-optimal).")
+        if PERF_COMPARE:
+            self._log_perf_compare(pts, (0, base_off), pick, obj, max_loss)
 
     def _hot_power_fallback(self, g, base_off, measure, setp):
         """Finding (v3.5.19): the reference

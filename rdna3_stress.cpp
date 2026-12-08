@@ -8,7 +8,7 @@
 // The Vulkan headers are vendored in third_party/vulkan (Apache-2.0 OR MIT), the shaders are pre-compiled into
 // rdna3_stress_spirv.h (see shaders/compile_shaders.py). Builds with MSVC, MinGW and Clang on Windows.
 //
-// Usage:  rdna3_stress --test <info|selfcheck|screen|suite|alu|boost|transient|desktop|resonance|stutter|rt|vram|mat|matjump>
+// Usage:  rdna3_stress --test <info|selfcheck|screen|suite|alu|boost|transient|desktop|resonance|stutter|rt|vram|mat|matjump|perf>
 //                      [--seconds N] [--load PCT] [--fill PCT] [--fill-gb GB] [--focus HZ] [--seed N]
 //                      [--no-rt] [--no-mat] [--mat-f16] [--keep-going] [--rt-tris N] [--quiet]
 // (also --test matfull: sustained FP16 matrix full load; --test gemm / gemmfull: real FP16 GEMM from VRAM on the matrix
@@ -23,6 +23,9 @@
 // mat / matjump: FP16 matrix chains like AI workloads (tanh(A@B)), on the matrix cores (WMMA, VK_KHR_cooperative_matrix)
 // when the driver offers them, else packed FP16 FMA. "mat" = partial load with 2 ms gaps, "matjump" = full-load bursts
 // after pauses of 4..600 ms. These are the load patterns where too-low voltage shows up first in AI / video work.
+// --test perf [--warmup S] [--windows N]: performance test, not a stability check – fixed game-like work per frame
+// (graphics + async FP16 matrix, random memory reads, streaming reads), score = frames/s; see t_perf. --seconds is the
+// total time including the warm-up (default 5 s, at most half of it); adds a "perf" object to the JSON line.
 // Output: one JSON line on stdout. Exit code: 0 = no errors, 2 = errors found, 3 = cannot run, 4 = device lost / hang.
 
 #define VK_NO_PROTOTYPES
@@ -46,7 +49,7 @@
 #include <thread>
 #include <vector>
 
-static const char* TOOL_VERSION = "1.9.0";
+static const char* TOOL_VERSION = "1.10.0";
 
 // ------------------------------------------------------------------------------------------------ small helpers
 using Clock = std::chrono::steady_clock;
@@ -118,7 +121,7 @@ struct Result {
     std::vector<std::pair<std::string, uint64_t>> parts;           // per sub-test errors
 };
 static Result g_res;
-static std::string g_info_json;
+static std::string g_info_json, g_perf_json;
 
 static std::string jesc(const std::string& s) {
     std::string o;
@@ -143,6 +146,7 @@ static std::string jesc(const std::string& s) {
     if (!r.first_error.empty()) j += ",\"first_error\":\"" + jesc(r.first_error) + "\"";
     if (!r.note.empty()) j += ",\"note\":\"" + jesc(r.note) + "\"";
     if (!g_info_json.empty()) j += ",\"info\":" + g_info_json;
+    if (!g_perf_json.empty()) j += ",\"perf\":" + g_perf_json;
     j += "}";
     std::printf("%s\n", j.c_str());
     std::fflush(stdout);
@@ -181,6 +185,14 @@ struct Ctx {
     VkCommandBuffer cmd = VK_NULL_HANDLE;
     VkFence fence = VK_NULL_HANDLE;
     VkDescriptorPool dpool = VK_NULL_HANDLE;
+    // second, compute-only queue (--test perf: async compute next to the graphics queue, like games use it)
+    bool has_async = false, ats_ok = false;
+    uint32_t aqfam = UINT32_MAX;
+    uint64_t ats_mask = ~0ull;
+    VkQueue aqueue = VK_NULL_HANDLE;
+    VkCommandPool apool = VK_NULL_HANDLE;
+    VkCommandBuffer acmd = VK_NULL_HANDLE;
+    VkFence afence = VK_NULL_HANDLE;
 } C;
 
 static void* g_lib = nullptr;
@@ -205,7 +217,7 @@ static std::string to_lower_ascii(std::string s) {
     return s;
 }
 
-static void create_context(bool want_rt, int req_pci_bus = -1, const std::string& req_gpu_name = "") {
+static void create_context(bool want_rt, int req_pci_bus = -1, const std::string& req_gpu_name = "", bool want_async = false) {
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     app.pApplicationName = "rdna3_stress"; app.apiVersion = VK_API_VERSION_1_2;
     VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
@@ -361,10 +373,18 @@ static void create_context(bool want_rt, int req_pci_bus = -1, const std::string
     C.ts_ok = qf[C.qfam].timestampValidBits >= 32 && C.props.limits.timestampPeriod > 0;
     C.ts_period_ns = C.props.limits.timestampPeriod;
     if (C.ts_ok && qf[C.qfam].timestampValidBits < 64) C.ts_mask = (1ull << qf[C.qfam].timestampValidBits) - 1;
+    if (want_async)
+        for (uint32_t i = 0; i < nq; ++i)
+            if (i != C.qfam && (qf[i].queueFlags & VK_QUEUE_COMPUTE_BIT) && !(qf[i].queueFlags & VK_QUEUE_GRAPHICS_BIT)) { C.aqfam = i; break; }
+    if (C.aqfam != UINT32_MAX) {
+        C.ats_ok = qf[C.aqfam].timestampValidBits >= 32 && C.props.limits.timestampPeriod > 0;
+        if (C.ats_ok && qf[C.aqfam].timestampValidBits < 64) C.ats_mask = (1ull << qf[C.aqfam].timestampValidBits) - 1;
+    }
 
     float prio = 1.0f;
-    VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
-    qci.queueFamilyIndex = C.qfam; qci.queueCount = 1; qci.pQueuePriorities = &prio;
+    VkDeviceQueueCreateInfo qcis[2]{{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO}, {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO}};
+    qcis[0].queueFamilyIndex = C.qfam; qcis[0].queueCount = 1; qcis[0].pQueuePriorities = &prio;
+    qcis[1].queueFamilyIndex = C.aqfam; qcis[1].queueCount = 1; qcis[1].pQueuePriorities = &prio;
     std::vector<const char*> en;
     if (C.has_budget) en.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
     VkPhysicalDeviceVulkan12Features e12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
@@ -391,7 +411,7 @@ static void create_context(bool want_rt, int req_pci_bus = -1, const std::string
       } }
     VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     dci.pNext = &e11;
-    dci.queueCreateInfoCount = 1; dci.pQueueCreateInfos = &qci;
+    dci.queueCreateInfoCount = C.aqfam != UINT32_MAX ? 2 : 1; dci.pQueueCreateInfos = qcis;
     dci.enabledExtensionCount = (uint32_t)en.size(); dci.ppEnabledExtensionNames = en.data();
     VkResult rd = vkCreateDevice(C.phys, &dci, nullptr, &C.dev);
     if (rd != VK_SUCCESS && C.has_coop) {          // optional matrix cores must never cost the whole test: retry without
@@ -407,6 +427,18 @@ static void create_context(bool want_rt, int req_pci_bus = -1, const std::string
     if (C.has_rt) { VK_RT(LOADD) }
 #undef LOADD
     vkGetDeviceQueue(C.dev, C.qfam, 0, &C.queue);
+    if (C.aqfam != UINT32_MAX) {
+        vkGetDeviceQueue(C.dev, C.aqfam, 0, &C.aqueue);
+        VkCommandPoolCreateInfo api{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+        api.queueFamilyIndex = C.aqfam;
+        check_vk(vkCreateCommandPool(C.dev, &api, nullptr, &C.apool), "vkCreateCommandPool (async)");
+        VkCommandBufferAllocateInfo aai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        aai.commandPool = C.apool; aai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; aai.commandBufferCount = 1;
+        check_vk(vkAllocateCommandBuffers(C.dev, &aai, &C.acmd), "vkAllocateCommandBuffers (async)");
+        VkFenceCreateInfo afi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        check_vk(vkCreateFence(C.dev, &afi, nullptr, &C.afence), "vkCreateFence (async)");
+        C.has_async = true;
+    }
 
     VkCommandPoolCreateInfo cpi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
     cpi.queueFamilyIndex = C.qfam;
@@ -735,12 +767,24 @@ struct Gemm {
 // (Vulkan keeps primitive order for blending, so a healthy GPU gives identical bits).
 static bool g_inject_gfx = false;
 struct Gfx {
-    static const uint32_t W = 2560, H = 1440;           // v1.7: 1440p like a game (was 1024x1024)
+    // v1.10 (owner 2026-12-07): 720p (was 1440p since v1.7). The stability tests calibrate their particle count by time
+    // (quads_for), so their load stays; the perf test sets a fixed particle count for this size.
+    static const uint32_t W = 1280, H = 720;
     VkImage col[2]{}, dep[2]{}, tex{}; VkImageView vcol[2]{}, vdep[2]{}, vtex{};
     VkSampler samp{}; VkRenderPass rp{}; VkFramebuffer fb[2]{}; VkDescriptorSetLayout dsl{}; VkPipelineLayout pl{};
     VkPipeline pipe{}; VkDescriptorPool dp{}; VkDescriptorSet set{};
-    Pipe cmpP; VkDescriptorSet cmpSet{}; Buf out[2], err;
-    bool ready = false, rt = false; uint32_t seed = 11; double ns_per_quad = 0;
+    Pipe cmpP; VkDescriptorSet cmpSet{}; Buf out[2], err, nomem;
+    bool ready = false, rt = false; uint32_t seed = 11, mem_flags = 0; double ns_per_quad = 0;
+    // perf test only: dependent reads per pixel from a large node table (shaders/perf_mem.comp layout, binding 2).
+    // bind_mem returns the flags for it (bit 2 on, bits 8..15 reads per pixel, bits 16..20 log2(nodes)); they act while
+    // the caller puts them into mem_flags. Stability tests keep mem_flags = 0.
+    uint32_t bind_mem(VkBuffer b, uint32_t node_bits, uint32_t reads) {
+        VkDescriptorBufferInfo bi{b, 0, VK_WHOLE_SIZE};
+        VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        w.dstSet = set; w.dstBinding = 2; w.descriptorCount = 1; w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; w.pBufferInfo = &bi;
+        vkUpdateDescriptorSets(C.dev, 1, &w, 0, nullptr);
+        return reads ? (4u | (std::min(reads, 255u) << 8) | (node_bits << 16)) : 0u;
+    }
     uint32_t errors() const { return ready ? ((volatile uint32_t*)err.map)[0] : 0; }
     uint32_t checks() const { return ready ? ((volatile uint32_t*)err.map)[2] : 0; }
     uint32_t first() const { return ((volatile uint32_t*)err.map)[1]; }
@@ -828,23 +872,27 @@ struct Gfx {
             fi.renderPass = rp; fi.attachmentCount = 2; fi.pAttachments = v; fi.width = W; fi.height = H; fi.layers = 1;
             if (vkCreateFramebuffer(C.dev, &fi, nullptr, &fb[i]) != VK_SUCCESS) return false;
         }
-        // descriptors (own pool: one combined image sampler)
-        VkDescriptorSetLayoutBinding lb[2] = {{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
-                                              {1, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};
-        VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO}; li.bindingCount = rt ? 2 : 1; li.pBindings = lb;
+        // descriptors (own pool): 0 texture, 1 TLAS (ray queries), 2 node table of the perf test (a small dummy otherwise)
+        std::vector<VkDescriptorSetLayoutBinding> lb{{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+                                                     {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};
+        if (rt) lb.push_back({1, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr});
+        VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO}; li.bindingCount = (uint32_t)lb.size(); li.pBindings = lb.data();
         if (vkCreateDescriptorSetLayout(C.dev, &li, nullptr, &dsl) != VK_SUCCESS) return false;
-        VkDescriptorPoolSize ps[2] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2}, {VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 2}};
-        VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO}; dpi.maxSets = 2; dpi.poolSizeCount = rt ? 2 : 1; dpi.pPoolSizes = ps;
+        VkDescriptorPoolSize ps[3] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2}, {VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 2}};
+        VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO}; dpi.maxSets = 2; dpi.poolSizeCount = rt ? 3 : 2; dpi.pPoolSizes = ps;
         if (vkCreateDescriptorPool(C.dev, &dpi, nullptr, &dp) != VK_SUCCESS) return false;
         VkDescriptorSetAllocateInfo sai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO}; sai.descriptorPool = dp; sai.descriptorSetCount = 1; sai.pSetLayouts = &dsl;
         if (vkAllocateDescriptorSets(C.dev, &sai, &set) != VK_SUCCESS) return false;
+        if (!make_buffer(nomem, 256, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false, true)) return false;
         VkDescriptorImageInfo dii{samp, vtex, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-        VkWriteDescriptorSet w[2]{{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}, {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}};
+        VkDescriptorBufferInfo dbi{nomem.b, 0, VK_WHOLE_SIZE};
+        VkWriteDescriptorSet w[3]{{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}, {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}, {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}};
         w[0].dstSet = set; w[0].descriptorCount = 1; w[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; w[0].pImageInfo = &dii;
+        w[1].dstSet = set; w[1].dstBinding = 2; w[1].descriptorCount = 1; w[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; w[1].pBufferInfo = &dbi;
         VkWriteDescriptorSetAccelerationStructureKHR wa{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR};
         wa.accelerationStructureCount = 1; wa.pAccelerationStructures = &tlas;
-        w[1].pNext = &wa; w[1].dstSet = set; w[1].dstBinding = 1; w[1].descriptorCount = 1; w[1].descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
-        vkUpdateDescriptorSets(C.dev, rt ? 2 : 1, w, 0, nullptr);
+        w[2].pNext = &wa; w[2].dstSet = set; w[2].dstBinding = 1; w[2].descriptorCount = 1; w[2].descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
+        vkUpdateDescriptorSets(C.dev, rt ? 3 : 2, w, 0, nullptr);
         VkPushConstantRange pcr{VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16};
         VkPipelineLayoutCreateInfo pli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
         pli.setLayoutCount = 1; pli.pSetLayouts = &dsl; pli.pushConstantRangeCount = 1; pli.pPushConstantRanges = &pcr;
@@ -891,7 +939,7 @@ struct Gfx {
         vkCmdBeginRenderPass(C.cmd, &rb, VK_SUBPASS_CONTENTS_INLINE);
         vkCmdBindPipeline(C.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
         vkCmdBindDescriptorSets(C.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pl, 0, 1, &set, 0, nullptr);
-        uint32_t pc[4] = {seed, quads, iters, rt ? 2u : 0u};                  // particles (+ ray query per pixel)
+        uint32_t pc[4] = {seed, quads, iters, (rt ? 2u : 0u) | mem_flags};    // particles (+ ray query / memory reads per pixel)
         vkCmdPushConstants(C.cmd, pl, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16, pc);
         vkCmdDraw(C.cmd, quads * 6, 1, 0, 0);
         uint32_t pt[4] = {seed ^ 0xA5A5A5A5u, quads * 8, 2, 1u};              // tiny triangles: rasterizer / geometry load
@@ -920,7 +968,7 @@ struct Gfx {
         return (uint32_t)std::max(16.0, std::min(q, 400000.0));
     }
     void calibrate() {
-        // small steps first: with ray queries per pixel at 1440p one frame of 9216 particles can be very slow on weak GPUs
+        // small steps first: with ray queries per pixel one frame of 9216 particles can be very slow on weak GPUs
         double t0 = run(16, 4, "gfx calibrate");
         if (rt && t0 > 0.5) {                                   // ray queries far too slow here (software / weak GPU): raster only
             rt = false;
@@ -1166,7 +1214,7 @@ struct Opts {
     std::string test = "selfcheck";
     std::string gpu_name;
     int pci_bus = -1;
-    double seconds = 10, load = 100, fill = 85, fill_gb = 0, focus = 0;
+    double seconds = 10, load = 100, fill = 85, fill_gb = 0, focus = 0, warmup = 5, windows = 3;
     bool rt = true, mat = true, mat_f16 = false, gemm = true, gfx = true, hold = false, keep_going = false, inject = false, hot = false;
     uint32_t rt_tris = 300000;
 };
@@ -1417,7 +1465,7 @@ static void t_vram(double seconds, bool heat) {
     double t_end = now_s() + seconds;
     // v1.8: real heat. Real logs showed the VRAM steps at ~45 W (cold memory) – the edge found cold was not clean hot
     // (warm bandwidth fell 665 -> 656 GB/s). After every pattern cycle the graphics engine runs at the board power limit
-    // for as long as the cycle took (~50 % duty): core, board and the memory (FP16 1440p targets + copies) stay hot.
+    // for as long as the cycle took (~50 % duty): core, board and the memory (FP16 render targets + copies) stay hot.
     uint32_t heat_it = heat ? A.iters_for(C.cus * 8, 6) : 0;
     uint32_t pattern = rnd() % 4;
     while (!should_stop(t_end)) {
@@ -1444,6 +1492,194 @@ static void t_vram(double seconds, bool heat) {
         }
     }
     g_res.vram_gbps = V.median_bw();
+}
+
+// ------------------------------------------------------------------------------------------------ performance test
+// --test perf: not a stability check – a fixed amount of game-like work per "frame", timed, so two runs (factory vs
+// tuned, power limit A vs B, Fast Timing on/off) compare 1:1. The tuner's GFLOPS probe runs from registers at the
+// boost-clock cap (owner's RX 7800 XT at -130 mV: 2698 MHz, 208 W) – blind to the power limit and the memory timings.
+// Each frame runs on the graphics queue, with FP16 matrix work on the async compute queue under ~70 % of it:
+//  1a. render, ALU pass: the graphics engine (720p raster, 4 texture taps, long ALU loop, FP16 blending, frame copy +
+//      compare) – with the matrix work on the power limit even at -103 mV: follows clock, voltage and power limit
+//  1b. render, memory pass: the same engine, every pixel does 4 dependent reads from the 1 GB node table with a short ALU
+//      chain between them that picks the next address – like a game shader's dependent texture / G-buffer fetches
+//  2.  chase: dependent random 128-byte reads over 1 GB (16x the Infinity Cache) – row activations
+//  3.  stream: coalesced reads of the same 1 GB – bandwidth, memory clock
+// Fast Timing speeds up the memory itself by ~4 % (owner's RX 7800 XT, -103 mV / 2588 MHz: random reads +3.8 %, random
+// read-modify-write +3.9 %, single-chain latency +1.6 %, streaming +0.4 %), so the frame's Fast Timing gain is ~4 % x
+// its memory-bound share – and memory-bound time is time the power limit does not act on. Measured trade-off:
+//   render memory-bound (4 reads, little ALU):  Fast Timing +3.5 %, +15 % power -0.2 %, -10 % power -0.7 %
+//   render ALU-heavy (2 reads per pixel):        Fast Timing +0.8 %, +15 % power +2.5 %, -10 % power -3.4 %
+//   this mix (owner's choice, near Cyberpunk):   Fast Timing +2.0 %, +15 % power +0.8 %, -10 % power -1.6 %
+//   (Steel Nomad: +4.4 % / +1.4 % / -3.5 %, Cyberpunk 2077: +2.6 % / -0.5 % / -2.4 %)
+// The matrix work must stay SHORTER than the graphics queue: when it set the frame time (v1: 240 instead of 200
+// iterations) the power-limit gain doubled. Interleaving reads with long ALU in ONE pass showed no Fast Timing gain at
+// all (the ALU of other waves hides the memory) – hence two passes.
+// The work per frame is fixed (only scaled by the CU count, which never changes for a card): no calibration, so the
+// score of one run never depends on the clock state at its start. Bump PERF_VERSION whenever a constant changes.
+static const int PERF_VERSION = 2;
+static const uint32_t PERF_QUADS = 12000, PERF_GFX_ITERS = 96;                  // render ALU pass: particles, ALU loop
+static const uint32_t PERF_MQUADS = 1000, PERF_MITERS = 6, PERF_GFX_READS = 4;  // render memory pass: particles, ALU per read, reads
+static const uint32_t PERF_MAT_ITERS = 170, PERF_MAT_REPS = 3;                  // async FP16 matrix: iterations x write+verify pairs
+static const uint32_t PERF_CHASE_STEPS = 128, PERF_STREAM_PASSES = 1;           // memory: reads per chain, full-buffer passes
+static uint32_t g_perf_gfx_flags = 0;                                           // Gfx flags of the memory pass (bind_mem)
+
+struct PerfMem {
+    Pipe p; Buf mem, sink; VkDescriptorSet set{};
+    uint32_t nodes = 0, bits = 0, chase_groups = 0, stream_groups = 0;
+    bool ready = false;
+    void dispatch(uint32_t mode, uint32_t steps, uint32_t groups) {
+        vkCmdBindPipeline(C.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipe);
+        vkCmdBindDescriptorSets(C.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p.layout, 0, 1, &set, 0, nullptr);
+        push(p, PC8{{nodes, steps, mode, bits, 0, 0, 0, 0}});
+        vkCmdDispatch(C.cmd, groups, 1, 1);
+    }
+    bool init() {
+        p = make_pipe(SPV_PERF_MEM, SPV_PERF_MEM_SIZE, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER}, true);
+        if (p.pipe == VK_NULL_HANDLE) return false;
+        for (bits = 23; bits >= 21; --bits)          // 1 GB of 128-byte nodes; 512 / 256 MB when VRAM is short (reported)
+            if (make_buffer(mem, (VkDeviceSize)128 << bits, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false, true)) break;
+        if (bits < 21) return false;
+        nodes = 1u << bits;
+        make_buffer(sink, 4096, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false);
+        set = make_set(p, {mem.b, sink.b, mem.b});
+        chase_groups = C.cus * 16;
+        stream_groups = C.cus * 8;
+        begin(); dispatch(0, 0, C.cus * 16); submit_wait("perf memory init");
+        ready = true;
+        return true;
+    }
+    double mb() const { return (double)nodes * 128 / 1048576.0; }
+    double chase_reads() const { return (double)chase_groups * 256 * PERF_CHASE_STEPS; }
+    double stream_bytes() const { return (double)nodes * 128 * PERF_STREAM_PASSES; }
+};
+static PerfMem PM;
+
+struct PerfTs {                                 // GPU timestamps: graphics queue 0 start, 1 render, 2 chase, 3 stream; async 0..1
+    VkQueryPool g = VK_NULL_HANDLE, a = VK_NULL_HANDLE;
+    void init() {
+        VkQueryPoolCreateInfo qpi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+        qpi.queryType = VK_QUERY_TYPE_TIMESTAMP; qpi.queryCount = 4;
+        if (C.ts_ok && vkCreateQueryPool(C.dev, &qpi, nullptr, &g) != VK_SUCCESS) g = VK_NULL_HANDLE;
+        qpi.queryCount = 2;
+        if (C.has_async && C.ats_ok && vkCreateQueryPool(C.dev, &qpi, nullptr, &a) != VK_SUCCESS) a = VK_NULL_HANDLE;
+    }
+    static void ts(VkQueryPool q, uint32_t i, VkPipelineStageFlagBits st) { if (q) vkCmdWriteTimestamp(C.cmd, st, q, i); }
+    static bool read(VkQueryPool q, uint32_t n, uint64_t* out) {
+        return q && vkGetQueryPoolResults(C.dev, q, 0, n, n * 8, out, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS;
+    }
+    static double ms(uint64_t a, uint64_t b, uint64_t mask) { return ((b - a) & mask) * C.ts_period_ns * 1e-6; }
+};
+static PerfTs PT;
+
+struct PerfFrame { double wall_ms = 0, render_ms = 0, mat_ms = 0, chase_ms = 0, stream_ms = 0; };
+
+static void abegin() {
+    check_vk(vkResetCommandPool(C.dev, C.apool, 0), "vkResetCommandPool (async)");
+    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    check_vk(vkBeginCommandBuffer(C.acmd, &bi), "vkBeginCommandBuffer (async)");
+}
+static void perf_mat_work() {                   // records into C.cmd (the caller swaps in the async buffer)
+    for (uint32_t k = 0; k < PERF_MAT_REPS; ++k) M.record(M.full_groups, PERF_MAT_ITERS);
+}
+// One frame = ONE submit per queue. Graphics queue: render, then the random reads, then the streaming reads. Async compute
+// queue: FP16 matrix work over most of the frame. First version: render (+ matrix) and memory as two submits – the
+// memory part (~5 ms of low power) let the board-power average stay below the limit and the render part boosted
+// through it: -103 mV, +10 % power limit = +0.1 % (render alone, same values: +15 % = +4.4 %). Games keep the board
+// near the limit for the whole frame; the matrix work running under the memory part does the same here.
+static PerfFrame perf_frame() {
+    PerfFrame f;
+    bool async = M.ready && C.has_async;
+    begin();
+    if (PT.g) vkCmdResetQueryPool(C.cmd, PT.g, 0, 4);
+    PerfTs::ts(PT.g, 0, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
+    X.mem_flags = 0;
+    X.record(PERF_QUADS, PERF_GFX_ITERS);                    // render ALU pass
+    X.mem_flags = g_perf_gfx_flags;
+    X.record(PERF_MQUADS, PERF_MITERS);                      // render memory pass
+    X.mem_flags = 0;
+    if (M.ready && !async) perf_mat_work();                   // no async queue: the matrix work runs after the render
+    PerfTs::ts(PT.g, 1, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+    PM.dispatch(1, PERF_CHASE_STEPS, PM.chase_groups);
+    barrier();
+    PerfTs::ts(PT.g, 2, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+    PM.dispatch(2, PERF_STREAM_PASSES, PM.stream_groups);
+    PerfTs::ts(PT.g, 3, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+    barrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_HOST_BIT);
+    check_vk(vkEndCommandBuffer(C.cmd), "vkEndCommandBuffer");
+    if (async) {
+        abegin();
+        std::swap(C.cmd, C.acmd);                              // the engines record into C.cmd
+        if (PT.a) vkCmdResetQueryPool(C.cmd, PT.a, 0, 2);
+        PerfTs::ts(PT.a, 0, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
+        perf_mat_work();
+        PerfTs::ts(PT.a, 1, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+        barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT);
+        check_vk(vkEndCommandBuffer(C.cmd), "vkEndCommandBuffer (async)");
+        std::swap(C.cmd, C.acmd);
+    }
+    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO}; si.commandBufferCount = 1; si.pCommandBuffers = &C.cmd;
+    VkSubmitInfo sa{VK_STRUCTURE_TYPE_SUBMIT_INFO}; sa.commandBufferCount = 1; sa.pCommandBuffers = &C.acmd;
+    check_vk(vkResetFences(C.dev, 1, &C.fence), "vkResetFences");
+    if (async) check_vk(vkResetFences(C.dev, 1, &C.afence), "vkResetFences (async)");
+    double t0 = now_s();
+    check_vk(vkQueueSubmit(C.queue, 1, &si, C.fence), "perf frame");
+    if (async) check_vk(vkQueueSubmit(C.aqueue, 1, &sa, C.afence), "perf async matrix");
+    check_vk(vkWaitForFences(C.dev, 1, &C.fence, VK_TRUE, (uint64_t)(g_fence_timeout_s * 1e9)), "perf frame");
+    if (async) check_vk(vkWaitForFences(C.dev, 1, &C.afence, VK_TRUE, (uint64_t)(g_fence_timeout_s * 1e9)), "perf async matrix");
+    f.wall_ms = (now_s() - t0) * 1e3;
+    uint64_t q[4], qa[2];
+    if (PerfTs::read(PT.g, 4, q)) {
+        f.render_ms = PerfTs::ms(q[0], q[1], C.ts_mask);
+        f.chase_ms = PerfTs::ms(q[1], q[2], C.ts_mask);
+        f.stream_ms = PerfTs::ms(q[2], q[3], C.ts_mask);
+    }
+    if (async && PerfTs::read(PT.a, 2, qa)) f.mat_ms = PerfTs::ms(qa[0], qa[1], C.ats_mask);
+    return f;
+}
+static double median_of(std::vector<double> v) {
+    if (v.empty()) return 0;
+    std::sort(v.begin(), v.end());
+    size_t n = v.size();
+    return n % 2 ? v[n / 2] : 0.5 * (v[n / 2 - 1] + v[n / 2]);
+}
+// warm-up (not counted), then `windows` equal measuring windows; score = median window frame rate
+static void t_perf(double seconds) {
+    double warm = std::min(O.warmup, seconds * 0.5);
+    double t_warm = now_s() + warm;
+    while (now_s() < t_warm && !should_stop(t_warm)) perf_frame();
+    int nw = std::max(1, (int)O.windows);
+    double win = std::max(0.5, (seconds - warm) / nw);
+    std::vector<double> fps;
+    PerfFrame sum; uint64_t frames = 0;
+    for (int w = 0; w < nw && (O.keep_going || total_errors() == 0); ++w) {
+        double t_end = now_s() + win, wall = 0; uint64_t n = 0;
+        while (!should_stop(t_end) || n == 0) {
+            PerfFrame f = perf_frame();
+            wall += f.wall_ms; ++n;
+            sum.wall_ms += f.wall_ms; sum.render_ms += f.render_ms; sum.mat_ms += f.mat_ms;
+            sum.chase_ms += f.chase_ms; sum.stream_ms += f.stream_ms;
+            if (total_errors() && !O.keep_going) break;
+        }
+        fps.push_back(1000.0 * n / std::max(1e-6, wall));
+        frames += n;
+    }
+    double nf = (double)std::max<uint64_t>(1, frames);
+    double score = median_of(fps);
+    double lo = fps.empty() ? 0 : *std::min_element(fps.begin(), fps.end()), hi = fps.empty() ? 0 : *std::max_element(fps.begin(), fps.end());
+    double chase_ms = sum.chase_ms / nf, stream_ms = sum.stream_ms / nf;
+    std::string ws;
+    for (size_t i = 0; i < fps.size(); ++i) { char b[32]; std::snprintf(b, sizeof b, "%s%.3f", i ? "," : "", fps[i]); ws += b; }
+    char b[1024];
+    std::snprintf(b, sizeof b, "{\"version\":%d,\"score\":%.3f,\"spread_pct\":%.3f,\"windows\":[%s],\"frames\":%llu,\"warmup_s\":%.1f,"
+                  "\"frame_ms\":%.3f,\"render_ms\":%.3f,\"mat_ms\":%.3f,\"chase_ms\":%.3f,\"stream_ms\":%.3f,"
+                  "\"chase_mreads\":%.1f,\"stream_gbps\":%.1f,\"mem_mb\":%.0f,\"async\":%s,\"mat\":%s,\"timestamps\":%s}",
+                  PERF_VERSION, score, score > 0 ? (hi - lo) / score * 100.0 : 0.0, ws.c_str(), (unsigned long long)frames, warm,
+                  sum.wall_ms / nf, sum.render_ms / nf, sum.mat_ms / nf, chase_ms, stream_ms,
+                  chase_ms > 0 ? PM.chase_reads() / (chase_ms * 1e-3) / 1e6 : 0.0, stream_ms > 0 ? PM.stream_bytes() / (stream_ms * 1e-3) / 1e9 : 0.0,
+                  PM.mb(), (M.ready && C.has_async) ? "true" : "false", M.ready ? "true" : "false", PT.g ? "true" : "false");
+    g_perf_json = b;
 }
 
 // ------------------------------------------------------------------------------------------------ main
@@ -1478,6 +1714,8 @@ int main(int argc, char** argv) {
         else if (a == "--no-gemm") O.gemm = false;
         else if (a == "--hold") O.hold = true;
         else if (a == "--hot") O.hot = true;
+        else if (a == "--warmup") val(O.warmup);
+        else if (a == "--windows") val(O.windows);
         else if (a == "--no-gfx") O.gfx = false;
         else if (a == "--gemm-variant" && i + 1 < argc) g_gemm_v = std::atoi(argv[++i]);   // 0 FP32, 1 B-col, 2 FP16 acc, 3 both          // keep --fill % of VRAM allocated during the test (like the AI soak)      // force the FP16-FMA matrix path (no matrix cores)
         else if (a == "--keep-going") O.keep_going = true;
@@ -1496,7 +1734,8 @@ int main(int argc, char** argv) {
 
     load_vulkan();
     bool need_rt = O.rt && (O.test == "rt" || O.test == "gfx" || O.test == "gfxburst" || O.test == "screen" || O.test == "suite" || O.test == "selfcheck" || O.test == "info");
-    create_context(need_rt, O.pci_bus, O.gpu_name);
+    bool perf = O.test == "perf";
+    create_context(need_rt, O.pci_bus, O.gpu_name, perf);
     info_json();
     g_res.rt = !O.rt ? "disabled" : (!C.rt_supported ? "unsupported" : (need_rt ? "ready" : "not-run"));
     if (O.test == "info") finish(0);
@@ -1514,6 +1753,8 @@ int main(int argc, char** argv) {
     else if (need_mat) {
         if (M.init(!O.mat_f16)) { M.calibrate(); g_res.mat = M.coop ? "wmma" : "fp16"; }
         else g_res.mat = C.has_f16 ? "unsupported" : "no-fp16";
+    } else if (perf) {          // fixed work, no calibration: the buffers are first used on the async compute queue
+        g_res.mat = M.init(!O.mat_f16) ? (M.coop ? "wmma" : "fp16") : (C.has_f16 ? "unsupported" : "no-fp16");
     }
     g_inject_mat = O.inject && (O.test == "mat" || O.test == "matjump" || O.test == "matfull");   // after calibration, like the ALU inject
     bool need_gemm = O.gemm && (O.test == "gemm" || O.test == "gemmsmall" || O.test == "gemmfull" || O.test == "aicycle" || O.test == "screen" || O.test == "suite" || O.test == "selfcheck");
@@ -1524,9 +1765,12 @@ int main(int argc, char** argv) {
         if (!R.init(O.rt_tris)) g_res.rt = "unsupported";
         else g_res.rt = "ok";
     }
-    bool need_gfx = O.gfx && (O.hot || O.test == "gfx" || O.test == "gfxburst" || O.test == "vram" || O.test == "screen" || O.test == "suite" || O.test == "selfcheck");
+    bool need_gfx = O.gfx && (O.hot || perf || O.test == "gfx" || O.test == "gfxburst" || O.test == "vram" || O.test == "screen" || O.test == "suite" || O.test == "selfcheck");
     if (!O.gfx) g_res.gfx = "disabled";
-    else if (need_gfx) { if (X.init(R.ready ? R.tlas : VK_NULL_HANDLE)) { X.calibrate(); g_res.gfx = "ok"; } else g_res.gfx = C.has_gfx ? "unsupported" : "no-graphics-queue"; }
+    else if (need_gfx) {
+        if (X.init(R.ready ? R.tlas : VK_NULL_HANDLE)) { if (!perf) X.calibrate(); g_res.gfx = "ok"; }
+        else g_res.gfx = C.has_gfx ? "unsupported" : "no-graphics-queue";
+    }
     g_inject_gfx = O.inject && (O.test == "gfx" || O.test == "gfxburst");
 
     // v1.8.1 --hot: light/transient parts are interleaved with full graphics load at the power limit (itself a checked
@@ -1572,6 +1816,13 @@ int main(int argc, char** argv) {
     else if (t == "gfx" || t == "gfxburst") {
         if (!X.ready) { g_res.ok = false; g_res.note = "graphics test not available (" + g_res.gfx + ")"; finish(3); }
         if (t == "gfx") part("gfx", s, t_gfx); else part("gfxburst", s, t_gfx_burst);
+    }
+    else if (t == "perf") {
+        if (!X.ready) { g_res.ok = false; g_res.note = "performance test needs the graphics pipeline (" + g_res.gfx + ")"; finish(3); }
+        if (!PM.init()) { g_res.ok = false; g_res.note = "performance test: no VRAM for the 256 MB memory part"; finish(3); }
+        PT.init();
+        g_perf_gfx_flags = X.bind_mem(PM.mem.b, PM.bits, PERF_GFX_READS);
+        part("perf", s, t_perf);
     }
     else if (t == "gemmsmall") part("gemmsmall", s, t_gemm_small);
     else if (t == "trans") part("trans", s, t_trans);
