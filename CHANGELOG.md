@@ -7,6 +7,7 @@
 - The goal optimizer runs it at every power-limit / max-clock point and logs both results side by side, plus the point the perf test would pick. Decisions are still made by the GFLOPS probe.
 - The final factory-vs-tuned comparison also runs it; the result line shows "Perf test: X -> Y fps".
 - Adds about 15 s per measured point to the power-limit step.
+- The result summary's power-limit line reports the perf test's change and board power (for example "244 W -> 215 W, perf test -1.8 %") instead of the GFLOPS probe's "compute" number. Runs without a perf test reading keep the GFLOPS number. After a crash forced a lower power limit or clock, the line no longer shows numbers measured at the setting that crashed.
 
 ### Stability tests
 - The graphics engine renders at 1280×720 instead of 2560×1440. The graphics tests still size their work by time, so their load stays the same.

@@ -2471,12 +2471,17 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
                 pl_line = {"off": "driver default", "manual": f"{self.power_limit:+d} % (manual)"}.get(self.power_mode)
                 if self.power_mode == "auto":
                     r = self.pl_result or {}
+                    if r.get("perf_pwr0") and r.get("perf_pwr") and "perf_loss" in r:
+                        measured = f" - {r['perf_pwr0']} W -> {r['perf_pwr']} W, perf test {r['perf_loss']:+.1f} %"
+                    elif r.get("pwr") and r.get("pwr0"):
+                        measured = f" - {r['pwr0']} W -> {r['pwr']} W, compute {r['loss']:+.1f} %"
+                    else:
+                        measured = ""
                     pl_line = (f"{self.power_limit:+d} % (auto, {self.goal_mode})"
-                               + (" - card too hot at 0 %, lower limit chosen for heat" if r.get("thermal") else
-                                  (f" - {r['pwr0']} W -> {r['pwr']} W, compute {r['loss']:+.1f} %" if r.get("pwr") and r.get("pwr0") else "")))
+                               + (" - card too hot at 0 %, lower limit chosen for heat" if r.get("thermal") else measured))
                     # v3.5.23 (user report: "122 W -> 107 W" in the result, but the final voltage was
                     # 56 mV higher than during that measurement and the same-temperature comparison showed 112 -> 111 W)
-                    if r.get("pwr") and r.get("pwr0") and "uv" in r and final_uv - int(r["uv"]) >= 10:
+                    if measured and "uv" in r and final_uv - int(r["uv"]) >= 10:
                         pl_line += (f" (measured during the search at {int(r['uv'])} mV – the final voltage is "
                                     f"{final_uv - int(r['uv'])} mV higher, see Real Telemetry for the result)")
                 self.log(f"   * Power Limit    : {pl_line}")

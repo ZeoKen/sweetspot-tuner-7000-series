@@ -213,6 +213,7 @@ class TestRdna3Sim(unittest.TestCase):
         res = self._result(r2.stdout)
         self.assertIsNotNone(res)
         self.assertLessEqual(int((res.get("pl_result") or {}).get("pct", 0)), 5)
+        self.assertIn("perf_loss", res["pl_result"])        # the result summary reports the perf test, not GFLOPS
 
     def test_hardening_backs_off_power_limit(self):
         r = self._sim("aggressive", SIM_GOAL="performance", SIM_HARDEN_CRASH_PL="5")

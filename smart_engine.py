@@ -1546,6 +1546,9 @@ class SmartEngine:
                     self.cap, self.cap_mhz = self.clock_value(off), off
                     if self.pl_result:
                         self.pl_result["clock_off"] = off
+                if self.pl_result:      # the measured power / loss belong to the point that crashed – not reported any more
+                    for k in ("pwr0", "pwr", "loss", "perf_loss", "perf_pwr0", "perf_pwr"):
+                        self.pl_result.pop(k, None)
                 self.log(f" -> crash at a raised power limit / clock: back to {int(self.power or 0):+d} % | {int(self.cap_mhz or 0):+d} MHz (voltage unchanged this round)")
                 continue
             if mem and self.vram_oc and vram > self.base_vram:
@@ -1887,8 +1890,17 @@ class SmartEngine:
         loss = (best_m["gflops"] / ref["gflops"] - 1) * 100
         self.pl_result = {"pct": pct, "pwr0": int(ref["power_w"]), "pwr": int(best_m["power_w"]), "loss": round(loss, 1),
                           "clock_off": off, "objective": obj, "points": len(pts), "uv": int(self.uv or 0)}
+        # v4.1 (owner's RX 7800 XT, 2026-12-08: -10 % = GFLOPS -0.4 %, perf test -1.8 %, Cyberpunk -2.4 %, Steel Nomad
+        # -3.5 %): the result reports the perf test's loss and power when both points have a reading – the GFLOPS
+        # probe runs at the clock cap and barely sees the power limit
+        rp, bp = ref.get("perf"), best_m.get("perf")
+        if rp and bp:
+            self.pl_result.update(perf_loss=round((bp["score"] / rp["score"] - 1) * 100, 1),
+                                  perf_pwr0=int(rp["power_w"]), perf_pwr=int(bp["power_w"]))
         self.log(f"[OK] {g['label']}: power limit {pct:+d} %, max clock {off:+d} MHz – {ref['power_w']:.0f} W -> "
-                 f"{best_m['power_w']:.0f} W, speed {loss:+.1f} %, {best_m['gflops'] / max(1.0, best_m['power_w']):.2f} GF/W "
+                 f"{best_m['power_w']:.0f} W, GFLOPS {loss:+.1f} %"
+                 + (f", perf test {self.pl_result['perf_loss']:+.1f} %" if "perf_loss" in self.pl_result else "")
+                 + f", {best_m['gflops'] / max(1.0, best_m['power_w']):.2f} GF/W "
                  f"(was {ref['gflops'] / max(1.0, ref['power_w']):.2f}; {len(pts)} points measured, {len(front)} Pareto-optimal).")
         if PERF_COMPARE:
             self._log_perf_compare(pts, (0, base_off), pick, obj, max_loss)
