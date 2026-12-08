@@ -1970,6 +1970,37 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
         return {"supported": True, "mode": "absolute",
                 "min": int(r["min"]), "max": int(r["max"]), "default": int(r.get("default", 0))}
 
+    def smart_power_trace(self, seconds, interval_ms=100):
+        """Board power / clock every interval_ms (rdna3_adlx_bridge --monitor) in the background for at most `seconds`.
+        Returns stop() -> [(arrival time, watts, MHz)], or None if the bridge cannot start. --status starts a new bridge
+        process per reading (~1 s apart): only ~10 readings over a 10 s perf-test window, ±5 W between grid points."""
+        args = [BRIDGE_EXE] + (["--gpu", str(self.gpu_id)] if self.gpu_id is not None else []) + \
+               ["--monitor", f"{seconds:g}", str(int(interval_ms))]
+        try:
+            proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                                    creationflags=CREATE_NO_WINDOW)
+        except OSError:
+            return None
+        samples = []
+
+        def reader():
+            for line in proc.stdout:
+                try:
+                    d = json.loads(line)
+                except ValueError:
+                    continue
+                if d.get("w"):
+                    samples.append((time.time(), float(d["w"]), int(d.get("mhz") or 0)))
+        th = threading.Thread(target=reader, daemon=True)
+        th.start()
+
+        def stop():
+            if proc.poll() is None:
+                proc.kill()
+            th.join(timeout=2)
+            return list(samples)
+        return stop
+
     def smart_set_power(self, pct):
         r = self.call_bridge(["--set-power", pct], quiet=True)
         if "error" in r:

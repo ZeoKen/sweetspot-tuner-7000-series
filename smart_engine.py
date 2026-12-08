@@ -466,12 +466,21 @@ class SmartEngine:
         flags = 0x08000000 if os.name == "nt" else 0      # CREATE_NO_WINDOW
         t0 = time.time()
         tele = {"pwr": [], "clk": [], "hot": 0.0, "hots": [], "tp": []}
+        # perf test: board power every 100 ms from one long-running bridge process (optional platform method); the
+        # status polling below gives ~1 reading per second – too few for close goal-grid points (±5 W, 2026-12-08)
+        trace = self.p.smart_power_trace(seconds + 30, 100) if tail_s and hasattr(self.p, "smart_power_trace") else None
         try:
             proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, creationflags=flags)
         except Exception as e:
+            if trace:
+                trace()
             return {"verdict": "unusable", "note": f"cannot start rdna3_stress: {e}"}
-        out = {"text": ""}
-        reader = threading.Thread(target=lambda: out.__setitem__("text", proc.stdout.read()), daemon=True)
+        out = {"text": "", "eof": None}
+
+        def read_out():
+            out["text"] = proc.stdout.read()
+            out["eof"] = time.time()               # the tool's stdout closed = it ended (the poll loop is up to ~1.5 s late)
+        reader = threading.Thread(target=read_out, daemon=True)
         reader.start()
         thermal = False
         hot_hits = 0
@@ -479,6 +488,8 @@ class SmartEngine:
         while proc.poll() is None:
             if self.stopped():
                 proc.kill()
+                if trace:
+                    trace()
                 return {"verdict": "aborted"}
             if time.time() - t0 > limit:
                 proc.kill()
@@ -502,8 +513,8 @@ class SmartEngine:
                 proc.kill()
                 break
             time.sleep(0.6)
-        t_end = time.time()
         reader.join(timeout=5)
+        t_end = out["eof"] or time.time()
         res = {}
         for line in (out["text"] or "").splitlines():
             line = line.strip()
@@ -520,10 +531,14 @@ class SmartEngine:
         res["hot_max"] = tele["hot"]
         res["hot_avg"] = round(sum(tele["hots"]) / len(tele["hots"])) if tele["hots"] else 0
         if tail_s:
-            tail = [(p, c) for t, p, c in tele["tp"] if t >= t_end - float(tail_s)]
+            samples = trace() if trace else []
+            if len(samples) < 20:                     # no / broken trace: the status readings
+                samples = tele["tp"]
+            tail = [(p, c) for t, p, c in samples if t_end - float(tail_s) <= t <= t_end]
             if tail:
                 res["pwr_tail"] = round(sum(p for p, _ in tail) / len(tail), 1)
                 res["clk_tail"] = round(sum(c for _, c in tail) / len(tail))
+                res["tail_n"] = len(tail)
         reset_seen = self.p.smart_driver_reset_since(t0 - 2)
         res["elapsed"] = round(time.time() - t0, 1)
         if thermal:
