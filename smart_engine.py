@@ -81,8 +81,9 @@ GRID_MARGIN_MV = 20         # mV added to the (negative) voltage edge, i.e. move
 # the games lost 2.4-3.5 %; +5 % gave +1.2 % in Steel Nomad. The probe runs from registers at the boost-clock cap (2698 MHz,
 # 208 W after the undervolt) – blind to the power limit and to the memory timings. rdna3_stress --test perf (fixed game-like
 # frame: graphics + async FP16 matrix on the power limit, random memory reads, streaming reads) now runs at every goal-grid
-# point and in the factory-vs-tuned comparison, NEXT TO the GFLOPS probe: logged side by side, decisions still by GFLOPS.
-PERF_COMPARE = True
+# point and in the factory-vs-tuned comparison, next to the GFLOPS probe. Since 2026-12-08 the goal optimizer DECIDES by
+# it (power limit and max clock); the GFLOPS reading is still taken and logged. False = GFLOPS only, no perf test.
+PERF_GOAL = True
 PERF_S = 14                 # perf test length per point (incl. warm-up)
 PERF_WARMUP_S = 4           # the card is already hot from the GFLOPS reading just before
 FT_RESET_SETTLE_S = 4.0     # pause after the factory reset before the Fast Timing diagnosis re-applies values (see vram_reference_retry)
@@ -95,7 +96,7 @@ def stage_estimates(cfg, vram_oc, power_mode):
             "clock_cap": 2,
             "voltage": c["preheat_s"] * 0.6 + 8 * (c["screen_s"] + o) + 3 * c["screen_s"] + o,
             "vram": (c["preheat_s"] * 0.6 + 13 * (VRAM_STEP_S + o) + 2 * (20 + o) + c["vram_soak_min"] * 64) if vram_oc else 0,
-            "power": ((20 + 10 * (2 * 6 + 3)) + (10 * (PERF_S + o) if PERF_COMPARE else 0)) if power_mode == "auto" else 0,    # v3.5.12 goal optimizer: ~8 grid + 2 refine points (+ perf test each)
+            "power": ((20 + 10 * (2 * 6 + 3)) + (10 * (PERF_S + o) if PERF_GOAL else 0)) if power_mode == "auto" else 0,    # v3.5.12 goal optimizer: ~8 grid + 2 refine points (+ perf test each)
             "refine": 5 * (c["screen_s"] + o) + 3 * c["screen_s"] + o + (25 if c["ai_s"] else 0),
             "harden": c["preheat_s"] * 0.3 + c["confirm_runs"] * (c["confirm_s"] + 5) + 15 + c["cold_boost_s"] + c["desktop_s"] + o + (c["ai_s"] + 10 + 40 if c["ai_s"] else 0)}   # + AI probe (15-60 s)
 
@@ -446,9 +447,11 @@ class SmartEngine:
         except OSError as e:
             self.log(f"    -> could not write the crash log ({e}).")
 
-    def _run(self, test, seconds, extra=None, label=None, hot=True):
+    def _run(self, test, seconds, extra=None, label=None, hot=True, tail_s=None):
         """Run rdna3_stress and watch the GPU meanwhile. Returns a dict with 'verdict':
-        pass | fail (wrong results) | crash (device lost / hang / driver reset) | thermal | unusable."""
+        pass | fail (wrong results) | crash (device lost / hang / driver reset) | thermal | unusable.
+        tail_s: also average power and clock over only the last tail_s seconds before the tool ended ('pwr_tail',
+        'clk_tail') – the measuring windows of --test perf, without start-up and warm-up."""
         args = [self.tool, "--test", test, "--seconds", f"{seconds:g}", "--quiet"]
         if self.pci_bus is not None:
             args += ["--pci-bus", str(self.pci_bus)]
@@ -462,7 +465,7 @@ class SmartEngine:
         args += [str(a) for a in (extra or [])]
         flags = 0x08000000 if os.name == "nt" else 0      # CREATE_NO_WINDOW
         t0 = time.time()
-        tele = {"pwr": [], "clk": [], "hot": 0.0, "hots": []}
+        tele = {"pwr": [], "clk": [], "hot": 0.0, "hots": [], "tp": []}
         try:
             proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, creationflags=flags)
         except Exception as e:
@@ -485,6 +488,8 @@ class SmartEngine:
                 tele["pwr"].append(float(s["power_w"]))
             if s.get("gpu_mhz"):
                 tele["clk"].append(int(s["gpu_mhz"]))
+            if s.get("power_w") and s.get("gpu_mhz"):
+                tele["tp"].append((time.time(), float(s["power_w"]), int(s["gpu_mhz"])))
             hot = float(s.get("hotspot_c") or 0)
             tele["hot"] = max(tele["hot"], hot)
             if hot:
@@ -497,6 +502,7 @@ class SmartEngine:
                 proc.kill()
                 break
             time.sleep(0.6)
+        t_end = time.time()
         reader.join(timeout=5)
         res = {}
         for line in (out["text"] or "").splitlines():
@@ -513,6 +519,11 @@ class SmartEngine:
         res["clk_avg"] = round(sum(tele["clk"]) / len(tele["clk"])) if tele["clk"] else 0
         res["hot_max"] = tele["hot"]
         res["hot_avg"] = round(sum(tele["hots"]) / len(tele["hots"])) if tele["hots"] else 0
+        if tail_s:
+            tail = [(p, c) for t, p, c in tele["tp"] if t >= t_end - float(tail_s)]
+            if tail:
+                res["pwr_tail"] = round(sum(p for p, _ in tail) / len(tail), 1)
+                res["clk_tail"] = round(sum(c for _, c in tail) / len(tail))
         reset_seen = self.p.smart_driver_reset_since(t0 - 2)
         res["elapsed"] = round(time.time() - t0, 1)
         if thermal:
@@ -560,55 +571,80 @@ class SmartEngine:
                     + (f" – {r['note']}" if r.get("collapse") else ""))
         return f"{v}: {r.get('note', '')}"
 
-    def perf_bench(self):
-        """Performance test (rdna3_stress --test perf) at the values applied right now. Returns its "perf" result plus the
-        board power / clock measured meanwhile, or None (not available, wrong results, crash, hotspot limit)."""
-        r = self._run("perf", PERF_S, extra=["--warmup", PERF_WARMUP_S], hot=False)
+    def _perf_run(self):
+        """One perf test (rdna3_stress --test perf) at the values applied right now -> (result or None, raw run result).
+        The result is the tool's "perf" object plus board power and clock averaged over its measuring windows only
+        (start-up and warm-up excluded: whole-run averages read 255 W at a 246 W limit on the owner's RX 7800 XT)."""
+        r = self._run("perf", PERF_S, extra=["--warmup", PERF_WARMUP_S], hot=False, tail_s=PERF_S - PERF_WARMUP_S)
         pf = r.get("perf") or {}
         if r.get("verdict") != "pass" or not pf.get("score"):
             self.log(f"    -> perf test not usable here: {self.short(r)}")
-            return None
-        return dict(pf, power_w=float(r.get("pwr_avg") or 0), clock_mhz=int(r.get("clk_avg") or 0), hot_avg=r.get("hot_avg", 0))
+            return None, r
+        return dict(pf, power_w=float(r.get("pwr_tail") or r.get("pwr_avg") or 0),
+                    clock_mhz=int(r.get("clk_tail") or r.get("clk_avg") or 0), hot_avg=r.get("hot_avg", 0)), r
+
+    def perf_bench(self):
+        """Perf test result at the values applied right now, or None (not available, wrong results, crash, hotspot)."""
+        return self._perf_run()[0]
 
     @staticmethod
     def perf_line(pf):
         return (f"{pf['score']:.2f} fps (render {pf.get('render_ms', 0):.2f} ms, random reads {pf.get('chase_mreads', 0):.0f} M/s, "
                 f"stream {pf.get('stream_gbps', 0):.0f} GB/s) | {pf['clock_mhz']} MHz at {pf['power_w']:.0f} W")
 
-    def _log_perf_compare(self, pts, ref_key, pick, obj, max_loss):
-        """Goal grid, GFLOPS probe vs perf test side by side, and the point the perf test would have picked with the same
-        goal rules (only logged – the GFLOPS probe still decides)."""
-        ref_pf = (pts.get(ref_key) or {}).get("perf")
-        if not ref_pf:
+    @staticmethod
+    def goal_score(m, obj):
+        s, w = m["speed"], max(1.0, m["power_w"])
+        return s if obj == "perf" else (s * s / w if obj == "edp" else s / w)
+
+    @staticmethod
+    def goal_pick(cands, ref_speed, obj, max_loss):
+        """The goal's choice among measured points {(pct, off): {"speed", "power_w"}}: inside the allowed loss, Pareto
+        filter (drop a point when another is >= 0.2 % faster AND >= 3 W lower), goal metric, noise-aware tie-break.
+        Returns (pick, feasible points, Pareto front)."""
+        sc = SmartEngine.goal_score
+        feas = {k: m for k, m in cands.items() if obj == "perf" or 1 - m["speed"] / ref_speed <= max_loss + 0.003}
+        front = {k: m for k, m in feas.items() if not any(o is not m and o["speed"] >= m["speed"] * 1.002
+                                                         and o["power_w"] <= m["power_w"] - 3 for o in feas.values())}
+        top = max(sc(m, obj) for m in front.values())
+        tol = 0.004 if obj == "perf" else 0.01
+        near = [k for k, m in front.items() if sc(m, obj) >= top * (1 - tol)]
+        if obj == "edp":
+            pick = max(near, key=lambda k: front[k]["speed"])
+        elif obj == "perf":
+            # v4 (owner's RX 7800 XT, Max FPS 2026-12-06 and v3.5.24): +5 % power limit measured 0.3 % SLOWER at 204 vs 206 W
+            # and was picked because "less power" won the tie – a 2 W gap is noise. Within the noise band Max FPS takes
+            # the least aggressive setting (lowest power limit, then lowest max clock): no extra load-jump peaks for nothing.
+            pick = min(near, key=lambda k: (k[0], k[1], front[k]["power_w"]))
+        else:
+            pick = min(near, key=lambda k: front[k]["power_w"])  # Quiet: equal speed -> less power
+        return pick, feas, front
+
+    def _log_probe_compare(self, pts, ref_key, pick, obj, max_loss, by_perf):
+        """Goal grid, GFLOPS probe vs perf test side by side, and the point the probe that did NOT decide would have
+        picked with the same goal rules (Pareto filter, refinement steps not repeated)."""
+        ref = pts.get(ref_key) or {}
+        if not ref.get("perf"):
             self.log("    Probe comparison: no perf test reading at the reference point – nothing to compare.")
             return
-        r_gf, r_pf = pts[ref_key]["gflops"], ref_pf["score"]
-        self.log("    Probe comparison (change vs reference 0 % | factory max clock; decisions by GFLOPS):")
+        gf = {k: {"speed": m["gflops"], "power_w": m["gf_power_w"]} for k, m in pts.items()}
+        pf = {k: {"speed": m["perf"]["score"], "power_w": m["perf"]["power_w"]} for k, m in pts.items() if m.get("perf")}
+        r_gf, r_pf = gf[ref_key]["speed"], pf[ref_key]["speed"]
+        self.log(f"    Probe comparison (change vs reference 0 % | factory max clock; decisions by {'the perf test' if by_perf else 'GFLOPS'}):")
         self.log("      power limit | max clock |  GFLOPS        W  |  perf fps        W")
         for k in sorted(pts, key=lambda k: (k[1], k[0])):
-            m, pf = pts[k], pts[k].get("perf")
-            gf = f"{(m['gflops'] / r_gf - 1) * 100:+6.1f} % {m['power_w']:5.0f} W"
-            pp = f"{(pf['score'] / r_pf - 1) * 100:+6.1f} % {pf['power_w']:5.0f} W" if pf else "  (no reading)"
-            self.log(f"      {k[0]:+9d} % | {k[1]:+6d} MHz | {gf} | {pp}" + ("   <- picked" if k == pick else ""))
-        perf_pts = {k: m["perf"] for k, m in pts.items() if m.get("perf")}
-
-        def sc(pf):
-            s, w = pf["score"], max(1.0, pf["power_w"])
-            return s if obj == "perf" else (s * s / w if obj == "edp" else s / w)
-        feas = {k: pf for k, pf in perf_pts.items() if obj == "perf" or 1 - pf["score"] / r_pf <= max_loss + 0.003}
-        top = max(sc(pf) for pf in feas.values())
-        near = [k for k, pf in feas.items() if sc(pf) >= top * (1 - (0.004 if obj == "perf" else 0.01))]
-        if obj == "edp":
-            alt = max(near, key=lambda k: feas[k]["score"])
-        elif obj == "perf":
-            alt = min(near, key=lambda k: (k[0], k[1], feas[k]["power_w"]))
+            g = f"{(gf[k]['speed'] / r_gf - 1) * 100:+6.1f} % {gf[k]['power_w']:5.0f} W"
+            p = f"{(pf[k]['speed'] / r_pf - 1) * 100:+6.1f} % {pf[k]['power_w']:5.0f} W" if k in pf else "  (no reading)"
+            self.log(f"      {k[0]:+9d} % | {k[1]:+6d} MHz | {g} | {p}" + ("   <- picked" if k == pick else ""))
+        other, r_o, name = (gf, r_gf, "GFLOPS") if by_perf else (pf, r_pf, "the perf test")
+        alt = self.goal_pick(other, r_o, obj, max_loss)[0]
+        if pick in other:
+            self.log(f"    -> by {name} the goal would pick {alt[0]:+d} % | {alt[1]:+d} MHz – "
+                     + ("the same point" if alt == pick else "a DIFFERENT point")
+                     + f" ({name}: {(other[alt]['speed'] / r_o - 1) * 100:+.1f} % there vs {(other[pick]['speed'] / r_o - 1) * 100:+.1f} % "
+                     "at the chosen point).")
         else:
-            alt = min(near, key=lambda k: feas[k]["power_w"])
-        same = "the same point" if alt == pick else "a DIFFERENT point"
-        self.log(f"    -> by the perf test the goal would pick {alt[0]:+d} % | {alt[1]:+d} MHz – {same} "
-                 f"({(perf_pts[alt]['score'] / r_pf - 1) * 100:+.1f} % fps vs {(perf_pts[pick]['score'] / r_pf - 1) * 100:+.1f} % "
-                 f"for the GFLOPS pick)." if pick in perf_pts else
-                 f"    -> by the perf test the goal would pick {alt[0]:+d} % | {alt[1]:+d} MHz (the GFLOPS pick has no perf reading).")
+            self.log(f"    -> by {name} the goal would pick {alt[0]:+d} % | {alt[1]:+d} MHz (no {name} reading at the chosen point).")
 
     # ------------------------------------------------------------------------------------------ card profile
     def load_profile(self):
@@ -1663,11 +1699,13 @@ class SmartEngine:
                 self.log("    -> fan curve back to normal.")
 
     def _search_power(self):
-        """Goal optimizer (v3.5.12): measures speed and power over a small grid of power limit x max-clock offset under the
-        realistic cross load (core + VRAM, 2 x 6 s per point), keeps the Pareto-optimal points (nothing else is faster AND
-        uses less power) and picks the best one for the goal's metric. Near-ties (inside the measurement noise) go to the
-        quieter point (less power) – or, for Balanced, the faster one. All final values are re-checked afterwards: voltage
-        edge at the final clock / power limit (step 4, may only move up) and the hardening incl. cold boost."""
+        """Goal optimizer (v3.5.12): measures speed and power over a small grid of power limit x max-clock offset, keeps the
+        Pareto-optimal points (nothing else is faster AND uses less power) and picks the best one for the goal's metric.
+        Near-ties (inside the measurement noise) go to the quieter point (less power) – or, for Balanced, the faster one.
+        v4.1: speed and power come from the perf test (game-like frame on the power limit) when it has a reading at the
+        reference point; the GFLOPS cross load (2 x 6 s) still runs first at every point – it heats the card for the perf
+        test and is logged next to it. All final values are re-checked afterwards: voltage edge at the final clock /
+        power limit (step 4, may only move up) and the hardening incl. cold boost."""
         g = self.goal_plan()
         pl_grid = [p for p in g["pl_grid"] if int(p) <= self.pl_ceiling] or [0]
         if self.power_mode != "auto":
@@ -1725,6 +1763,11 @@ class SmartEngine:
             time.sleep(1.0)
             return True
 
+        # v4.1 (owner's RX 7800 XT, 2026-12-08 grid): the GFLOPS probe runs at the clock cap – -10 % power limit cost it
+        # 0.4 % (perf test 1.8 %, Cyberpunk 2.4 %, Steel Nomad 3.5 %) and -100 MHz max clock 7.2 % (perf test 1.3 %:
+        # in a game-like load the power limit holds the clock below the cap anyway). Decisions follow the perf test.
+        by = {"perf": None}          # None until the reference point: True = perf test decides, False = GFLOPS (fallback)
+
         def measure(_again=True):
             ms = []
             for _ in range(2):           # v3.5.11: the 6 s cross-load reading scatters by about ±15 W -> average two
@@ -1744,11 +1787,39 @@ class SmartEngine:
                     ms.append(m)
             if not ms:
                 return False
-            res = {"gflops": sum(m["gflops"] for m in ms) / len(ms), "power_w": sum(m["power_w"] for m in ms) / len(ms),
-                   "clock_mhz": max(m.get("clock_mhz", 0) for m in ms)}
-            if PERF_COMPARE:
-                res["perf"] = self.perf_bench()            # same values, card already hot: the game-like reading next to it
+            res = {"gflops": sum(m["gflops"] for m in ms) / len(ms), "gf_power_w": sum(m["power_w"] for m in ms) / len(ms),
+                   "gf_clock_mhz": max(m.get("clock_mhz", 0) for m in ms)}
+            if PERF_GOAL and by["perf"] is not False:
+                pf, r = self._perf_run()             # same values, card hot from the cross load
+                if r.get("verdict") == "thermal":
+                    if _again and cool_for_retry():
+                        return measure(False)
+                    self.apply()
+                    return "hot"
+                if not pf and (by["perf"] or r.get("verdict") == "crash"):
+                    return False                     # deciding reading missing / driver reset (_run reset the card)
+                res["perf"] = pf
+            if res.get("perf"):
+                res.update(speed=res["perf"]["score"], power_w=res["perf"]["power_w"], clock_mhz=res["perf"]["clock_mhz"])
+            else:
+                res.update(speed=res["gflops"], power_w=res["gf_power_w"], clock_mhz=res["gf_clock_mhz"])
             return res
+
+        def show(m, ref_m=None):
+            """One point as logged: the deciding reading first, the other one after it."""
+            def ch(a, b):
+                return f" ({(a / b - 1) * 100:+.1f} %)"
+            gfl = (f"GFLOPS {m['gflops']:.1f}{ch(m['gflops'], ref_m['gflops']) if ref_m else ''} | "
+                   f"{m['gf_clock_mhz']} MHz at {m['gf_power_w']:.0f} W")
+            if not m.get("perf"):
+                return gfl
+            pf = m["perf"]
+            ptxt = (f"perf test {pf['score']:.2f} fps{ch(pf['score'], ref_m['perf']['score']) if ref_m and ref_m.get('perf') else ''} | "
+                    f"{pf['clock_mhz']} MHz at {pf['power_w']:.0f} W")
+            return f"{ptxt} || {gfl}" if by["perf"] else f"{gfl} || {ptxt}"
+
+        def score(m):
+            return self.goal_score(m, obj)
 
         setp(0, base_off)
         self.p.smart_measure(8)                                   # warm-up: clocks and temperature settle
@@ -1766,14 +1837,11 @@ class SmartEngine:
             self._pl_now = 0
             self.apply()
             return
-        self.log(f"    -> reference 0 % | {base_off:+d} MHz: {ref['gflops']:.1f} GFLOPS | {ref['clock_mhz']} MHz at {ref['power_w']:.0f} W")
-        if ref.get("perf"):
-            self.log(f"       perf test: {self.perf_line(ref['perf'])}")
+        by["perf"] = bool(ref.get("perf"))
+        if PERF_GOAL and not by["perf"]:
+            self.log("    [!] no perf test reading at the reference point – the goal grid is decided by the GFLOPS probe.")
+        self.log(f"    -> reference 0 % | {base_off:+d} MHz: {show(ref)}")
         pts = {(0, base_off): ref}
-
-        def score(m):
-            gf, pw = m["gflops"], max(1.0, m["power_w"])
-            return gf if obj == "perf" else (gf * gf / pw if obj == "edp" else gf / pw)
 
         for off in offs:
             best_here = None
@@ -1796,38 +1864,20 @@ class SmartEngine:
                     self.apply()
                     break
                 pts[(pct, off)] = m
-                loss = 1 - m["gflops"] / ref["gflops"]
-                self.log(f"    -> {pct:+d} % | {off:+d} MHz: {m['gflops']:.1f} GFLOPS | {m['clock_mhz']} MHz at {m['power_w']:.0f} W "
-                         f"({-loss * 100:+.1f} % speed, {m['gflops'] / max(1.0, m['power_w']):.2f} GF/W)")
-                if m.get("perf") and ref.get("perf"):
-                    self.log(f"       perf test: {self.perf_line(m['perf'])} ({(m['perf']['score'] / ref['perf']['score'] - 1) * 100:+.1f} %)")
+                loss = 1 - m["speed"] / ref["speed"]
+                self.log(f"    -> {pct:+d} % | {off:+d} MHz: {show(m, ref)}")
                 if obj == "perf":
-                    if best_here and m["gflops"] < best_here["gflops"] * 1.003:
+                    if best_here and m["speed"] < best_here["speed"] * 1.003:
                         break                                     # more power limit adds nothing at this clock
                 elif loss > max_loss + 0.02:
                     break                                         # any lower limit is only slower
                 if not best_here or score(m) > score(best_here):
                     best_here = m
             if obj == "perf" and off > base_off and best_here and \
-                    max(m["gflops"] for k, m in pts.items() if k[1] != off) >= best_here["gflops"] * 0.999:
+                    max(m["speed"] for k, m in pts.items() if k[1] != off) >= best_here["speed"] * 0.999:
                 break                                             # a higher clock gave nothing – do not go further up
 
-        # Pareto filter + goal metric + noise-aware tie-break
-        feas = {k: m for k, m in pts.items() if obj == "perf" or 1 - m["gflops"] / ref["gflops"] <= max_loss + 0.003}
-        front = {k: m for k, m in feas.items() if not any(o is not m and o["gflops"] >= m["gflops"] * 1.002
-                                                         and o["power_w"] <= m["power_w"] - 3 for o in feas.values())}
-        top = max(score(m) for m in front.values())
-        tol = 0.004 if obj == "perf" else 0.01
-        near = [k for k, m in front.items() if score(m) >= top * (1 - tol)]
-        if obj == "edp":
-            pick = max(near, key=lambda k: front[k]["gflops"])
-        elif obj == "perf":
-            # v4 (owner's RX 7800 XT, Max FPS 2026-12-06 and v3.5.24): +5 % power limit measured 0.3 % SLOWER at 204 vs 206 W
-            # and was picked because "less power" won the tie – a 2 W gap is noise. Within the noise band Max FPS now takes
-            # the least aggressive setting (lowest power limit, then lowest max clock): no extra load-jump peaks for nothing.
-            pick = min(near, key=lambda k: (k[0], k[1], front[k]["power_w"]))
-        else:
-            pick = min(near, key=lambda k: front[k]["power_w"])  # Quiet: equal speed -> less power
+        pick, feas, front = self.goal_pick(pts, ref["speed"], obj, max_loss)
         # Refinement along the clock axis (owner logs 2026-11-24 18:42 / 19:09): the coarse grid left gains on the table –
         # Quiet & cool: -200 MHz -5.7 % at 216 W, -400 MHz -11.7 % at 167 W (just over the 10 % limit, 44 vs 37 GF/W);
         # Max FPS: +200 MHz still gave +1.7 % over +100 MHz. Speed-per-watt goals have their optimum AT the speed limit,
@@ -1853,11 +1903,8 @@ class SmartEngine:
                                 self.apply()
                                 break
                             pts[(pct0, mid)] = m
-                        loss = 1 - m["gflops"] / ref["gflops"]
-                        ok = loss <= max_loss + 0.003
-                        self.log(f"    -> refine {pct0:+d} % | {mid:+d} MHz: {m['gflops']:.1f} GFLOPS at {m['power_w']:.0f} W "
-                                 f"({-loss * 100:+.1f} % speed, {m['gflops'] / max(1.0, m['power_w']):.2f} GF/W)"
-                                 + (" [OK]" if ok else " – too slow"))
+                        ok = 1 - m["speed"] / ref["speed"] <= max_loss + 0.003
+                        self.log(f"    -> refine {pct0:+d} % | {mid:+d} MHz: {show(m, ref)}" + (" [OK]" if ok else " – too slow"))
                         if ok:
                             lo_off = mid
                             if score(m) > score(pts[pick]):
@@ -1865,16 +1912,15 @@ class SmartEngine:
                         else:
                             hi_off = mid
             elif obj == "perf" and off0 > 0 and off0 == max(k[1] for k in pts) and off0 + 100 <= min(hi, self.clk_ceiling):
-                prev = [m["gflops"] for k, m in pts.items() if k[1] < off0]
-                if prev and pts[pick]["gflops"] >= max(prev) * 1.01:
+                prev = [m["speed"] for k, m in pts.items() if k[1] < off0]
+                if prev and pts[pick]["speed"] >= max(prev) * 1.01:
                     nxt = off0 + 100
                     if setp(pct0, nxt) is not None:
                         m = measure()
                         if m and m != "hot":
                             pts[(pct0, nxt)] = m
-                            gain = m["gflops"] >= pts[pick]["gflops"] * 1.004
-                            self.log(f"    -> extend {pct0:+d} % | {nxt:+d} MHz: {m['gflops']:.1f} GFLOPS | {m['clock_mhz']} MHz at "
-                                     f"{m['power_w']:.0f} W" + (" [GAIN]" if gain else " – no extra speed"))
+                            gain = m["speed"] >= pts[pick]["speed"] * 1.004
+                            self.log(f"    -> extend {pct0:+d} % | {nxt:+d} MHz: {show(m, ref)}" + (" [GAIN]" if gain else " – no extra speed"))
                             if gain:
                                 pick = (pct0, nxt)
                         else:
@@ -1887,23 +1933,21 @@ class SmartEngine:
             self.cap, self.cap_mhz = self.clock_value(off), off
         self.apply()
         self.power = pct
-        loss = (best_m["gflops"] / ref["gflops"] - 1) * 100
+        loss = (best_m["speed"] / ref["speed"] - 1) * 100
         self.pl_result = {"pct": pct, "pwr0": int(ref["power_w"]), "pwr": int(best_m["power_w"]), "loss": round(loss, 1),
                           "clock_off": off, "objective": obj, "points": len(pts), "uv": int(self.uv or 0)}
-        # v4.1 (owner's RX 7800 XT, 2026-12-08: -10 % = GFLOPS -0.4 %, perf test -1.8 %, Cyberpunk -2.4 %, Steel Nomad
-        # -3.5 %): the result reports the perf test's loss and power when both points have a reading – the GFLOPS
-        # probe runs at the clock cap and barely sees the power limit
+        # the result summary reports the perf test's loss and power whenever both points have a reading
         rp, bp = ref.get("perf"), best_m.get("perf")
         if rp and bp:
             self.pl_result.update(perf_loss=round((bp["score"] / rp["score"] - 1) * 100, 1),
                                   perf_pwr0=int(rp["power_w"]), perf_pwr=int(bp["power_w"]))
+        unit = "fps" if by["perf"] else "GFLOPS"
         self.log(f"[OK] {g['label']}: power limit {pct:+d} %, max clock {off:+d} MHz – {ref['power_w']:.0f} W -> "
-                 f"{best_m['power_w']:.0f} W, GFLOPS {loss:+.1f} %"
-                 + (f", perf test {self.pl_result['perf_loss']:+.1f} %" if "perf_loss" in self.pl_result else "")
-                 + f", {best_m['gflops'] / max(1.0, best_m['power_w']):.2f} GF/W "
-                 f"(was {ref['gflops'] / max(1.0, ref['power_w']):.2f}; {len(pts)} points measured, {len(front)} Pareto-optimal).")
-        if PERF_COMPARE:
-            self._log_perf_compare(pts, (0, base_off), pick, obj, max_loss)
+                 f"{best_m['power_w']:.0f} W, {'perf test' if by['perf'] else 'GFLOPS'} {loss:+.1f} %, "
+                 f"{best_m['speed'] / max(1.0, best_m['power_w']):.3g} {unit}/W "
+                 f"(was {ref['speed'] / max(1.0, ref['power_w']):.3g}; {len(pts)} points measured, {len(front)} Pareto-optimal).")
+        if PERF_GOAL:
+            self._log_probe_compare(pts, (0, base_off), pick, obj, max_loss, by["perf"])
 
     def _hot_power_fallback(self, g, base_off, measure, setp):
         """Finding (v3.5.19): the reference
@@ -1929,7 +1973,8 @@ class SmartEngine:
                 self.log(f"    -> {pct:+d} % | {base_off:+d} MHz: driver reset / no reading – not usable")
                 continue
             pick_m = m
-            self.log(f"    -> {pct:+d} % | {base_off:+d} MHz: {m['gflops']:.1f} GFLOPS | {m['clock_mhz']} MHz at {m['power_w']:.0f} W – "
+            spd = f"{m['perf']['score']:.2f} fps" if m.get("perf") else f"{m['gflops']:.1f} GFLOPS"
+            self.log(f"    -> {pct:+d} % | {base_off:+d} MHz: {spd} | {m['clock_mhz']} MHz at {m['power_w']:.0f} W – "
                      "below the hotspot limit")
             break
         if pick is None:

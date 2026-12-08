@@ -20,7 +20,11 @@ class P:
             return False
         st.update(uv=uv, vram=vram, cap=cap, cap_off=((cap - 2565) if cap is not None else 0)); save(); return True
     def smart_reset(self): pass
-    def smart_status(self): return {"power_w": 230, "gpu_mhz": 2430, "hotspot_c": 70}
+    def smart_status(self):
+        # board telemetry under the test loads: game-like load on the power limit (same model as the perf test in
+        # fake_stress.py) – the perf test's power must follow the power limit / clock cap, or every goal picks 0 %
+        clk = min(2430 + 120 + st.get("cap_off", 0), 2430 * (1 + st["pl"] / 100.0) ** (1 / 2.6))
+        return {"power_w": round(263 * (clk / 2430) ** 2.6, 1), "gpu_mhz": int(clk), "hotspot_c": 70}
     def smart_driver_reset_since(self, t): return False
     def smart_clock_cap_info(self): return {"supported": True, "mode": "absolute", "min": 500, "max": 5000, "default": 2565}
     def smart_set_power(self, pct):

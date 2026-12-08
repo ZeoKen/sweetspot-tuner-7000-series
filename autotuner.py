@@ -2412,7 +2412,7 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
                 self.cooldown_gate(target_c=64.0, max_wait_sec=15)
                 self.log("Phase 3b: Measuring final Hot-GPU 1:1 Compute & Thermal GDDR6 ECC Verification...")
                 (s_clk, s_pwr, s_gf), (final_clk, final_pwr, final_gflops), (s_pf, f_pf) = self.ab_compute(
-                    final_uv, final_vram, perf=eng.perf_bench if smart_engine.PERF_COMPARE else None)
+                    final_uv, final_vram, perf=eng.perf_bench if smart_engine.PERF_GOAL else None)
                 if s_gf > 0 and s_pwr > 0:                # compare with factory at the SAME temperature (v3.5.11)
                     base_clk, base_pwr, base_gflops = s_clk, s_pwr, s_gf
                     base_eff = round(base_gflops / max(1.0, base_pwr), 2)
