@@ -1,6 +1,5 @@
 """RX 7000 Sweet-Spot Tuner – translations (fallback: English)."""
 T = {
-    'Max FPS: highest speed. Raises the power limit and – only with "Maximum" – the max clock (+100 / +200 / +300 MHz). Uses more power and gets warmer. Good for benchmarks and competitive games.': 'Max FPS：最高速度。電力制限を上げ、「最大」のときだけ最大クロックも上げます（+100 / +200 / +300 MHz）。消費電力と温度は上がります。ベンチマークや対戦ゲーム向け。',
     'Balanced (recommended): measures power limit × clock and picks the best speed per watt (energy-delay optimum) while staying at most 3 % slower than possible.': 'バランス（推奨）：電力制限 × クロックを測定し、ワットあたりの速度が最も良い点（エネルギー・遅延の最適点）を選びます。可能な速度より最大 3 % 遅いだけです。',
     'Safest: the biggest safety margin (+24 mV reserve, boost clock trimmed by 100 MHz, longest tests). Best if you play or run AI apps (ComfyUI, Stable Diffusion) every day.': '最も安全：最大の安全マージン（+24 mV の余裕、ブーストクロックを 100 MHz カット、最長のテスト）。毎日ゲームや AI アプリ（ComfyUI、Stable Diffusion）を使う方に最適。',
     'Standard (recommended): error-free with a solid margin (+14 mV reserve). The right choice for most people.': '標準（推奨）：エラーなしで十分なマージン（+14 mV の余裕）。ほとんどの人に最適な選択です。',

@@ -436,8 +436,9 @@ def tip(widget, text, children=True):
 
 # Mouse-over texts for every function (plain language, what it does + when to use it)
 TIPS = {
-    "goal_gamer": _("Max FPS: highest speed. Raises the power limit and – only with \"Maximum\" – the max clock "
-                  "(+100 / +200 / +300 MHz). Uses more power and gets warmer. Good for benchmarks and competitive games."),
+    "goal_gamer": _("Max FPS: highest speed. Raises the power limit and the max clock (+100 / +200 MHz, at most +300); the "
+                  "clock is not raised when \"Trim the top boost clock\" or \"Never boost higher than stock\" is on. Uses more "
+                  "power and gets warmer. Good for benchmarks and competitive games."),
     "goal_balanced": _("Balanced (recommended): measures power limit × clock and picks the best speed per watt "
                      "(energy-delay optimum) while staying at most 3 % slower than possible."),
     "goal_efficiency": _("Quiet & cool: least energy per frame. Lowers power limit and max clock – often a third less power and "

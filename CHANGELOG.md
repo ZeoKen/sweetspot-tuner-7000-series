@@ -18,6 +18,9 @@
 - New `tools/crash_events.py`: lists the crash, hang and driver-reset events of the last hours with a verdict, using the tuner's own rule (WHEA bank 5 / extended code 0 = the GPU hung the system, not a CPU fault). Incidents are recorded in `docs/CRASH_LOG.md`.
 - When a reboot interrupted the previous tuning run, the tuner adds a row to `docs/CRASH_LOG.md`: the values under test (including Fast Timing), the decoded Windows events, the cause and what it now treats as unsafe. The run log's event summary now includes the time Windows went down.
 
+### Interface
+- The Max FPS tooltip said the max clock is raised "only with Maximum". It is raised with any stability preset unless "Trim the top boost clock" or "Never boost higher than stock" is on; the tooltip now says so. The new text is shown in English in every language until it is translated.
+
 ## 4.0.1
 
 ### Interface
