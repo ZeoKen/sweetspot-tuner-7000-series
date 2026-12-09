@@ -24,7 +24,8 @@
 // when the driver offers them, else packed FP16 FMA. "mat" = partial load with 2 ms gaps, "matjump" = full-load bursts
 // after pauses of 4..600 ms. These are the load patterns where too-low voltage shows up first in AI / video work.
 // --test perf [--warmup S] [--windows N]: performance test, not a stability check – fixed game-like work per frame
-// (graphics + async FP16 matrix, random memory reads, streaming reads), score = frames/s; see t_perf. --seconds is the
+// (memory-bound render pass, random memory reads, streaming reads under async FP16 matrix work, then the ALU render
+// pass), score = frames/s; see t_perf. --seconds is the
 // total time including the warm-up (default 5 s, at most half of it); adds a "perf" object to the JSON line.
 // Output: one JSON line on stdout. Exit code: 0 = no errors, 2 = errors found, 3 = cannot run, 4 = device lost / hang.
 
@@ -49,7 +50,7 @@
 #include <thread>
 #include <vector>
 
-static const char* TOOL_VERSION = "1.10.0";
+static const char* TOOL_VERSION = "1.11.0";
 
 // ------------------------------------------------------------------------------------------------ small helpers
 using Clock = std::chrono::steady_clock;
@@ -1498,29 +1499,33 @@ static void t_vram(double seconds, bool heat) {
 // --test perf: not a stability check – a fixed amount of game-like work per "frame", timed, so two runs (factory vs
 // tuned, power limit A vs B, Fast Timing on/off) compare 1:1. The tuner's GFLOPS probe runs from registers at the
 // boost-clock cap (owner's RX 7800 XT at -130 mV: 2698 MHz, 208 W) – blind to the power limit and the memory timings.
-// Each frame runs on the graphics queue, with FP16 matrix work on the async compute queue under ~70 % of it:
-//  1a. render, ALU pass: the graphics engine (720p raster, 4 texture taps, long ALU loop, FP16 blending, frame copy +
-//      compare) – with the matrix work on the power limit even at -103 mV: follows clock, voltage and power limit
-//  1b. render, memory pass: the same engine, every pixel does 4 dependent reads from the 1 GB node table with a short ALU
-//      chain between them that picks the next address – like a game shader's dependent texture / G-buffer fetches
-//  2.  chase: dependent random 128-byte reads over 1 GB (16x the Infinity Cache) – row activations
-//  3.  stream: coalesced reads of the same 1 GB – bandwidth, memory clock
+// Each frame runs on the graphics queue, with FP16 matrix work on the async compute queue under the memory part:
+//  1. render, memory pass: the graphics engine (720p), every pixel does 4 dependent reads from the 1 GB node table with
+//     a short ALU chain between them that picks the next address – like a game shader's dependent texture / G-buffer
+//     fetches
+//  2. chase: dependent random 128-byte reads over 1 GB (16x the Infinity Cache) – row activations
+//  3. stream: coalesced reads of the same 1 GB – bandwidth, memory clock
+//  4. render, ALU pass: the same engine (4 texture taps, long ALU loop, FP16 blending, frame copy + compare), alone on
+//     the GPU at the end of the frame – the power-limited part: follows clock, voltage and power limit
 // Fast Timing speeds up the memory itself by ~4 % (owner's RX 7800 XT, -103 mV / 2588 MHz: random reads +3.8 %, random
 // read-modify-write +3.9 %, single-chain latency +1.6 %, streaming +0.4 %), so the frame's Fast Timing gain is ~4 % x
-// its memory-bound share – and memory-bound time is time the power limit does not act on. Measured trade-off:
-//   render memory-bound (4 reads, little ALU):  Fast Timing +3.5 %, +15 % power -0.2 %, -10 % power -0.7 %
-//   render ALU-heavy (2 reads per pixel):        Fast Timing +0.8 %, +15 % power +2.5 %, -10 % power -3.4 %
-//   this mix (owner's choice, near Cyberpunk):   Fast Timing +2.0 %, +15 % power +0.8 %, -10 % power -1.6 %
-//   (Steel Nomad: +4.4 % / +1.4 % / -3.5 %, Cyberpunk 2077: +2.6 % / -0.5 % / -2.4 %)
-// The matrix work must stay SHORTER than the graphics queue: when it set the frame time (v1: 240 instead of 200
-// iterations) the power-limit gain doubled. Interleaving reads with long ALU in ONE pass showed no Fast Timing gain at
-// all (the ALU of other waves hides the memory) – hence two passes.
+// its memory-bound share – and memory-bound time is time the power limit does not act on.
+// Why this order (v3, owner's RX 7800 XT at -103 mV / 2583 MHz Fast Timing, board limit ~242 W at 0 %): the power limit
+// only acts when the board AVERAGE reaches it. Each part alone: ALU pass 242 W, power-limited (+10 % = +3.5 %); matrix
+// 236 W at the clock ceiling; memory parts 221 W. v2 ran the ALU pass first, under the matrix: the two only take turns
+// on the CUs (no overlap), the memory parts ran half uncovered, the frame averaged 230 W and the power limit never acted
+// (+5 % = +0.1 %, +10 % = +0.4 %, also with a 5x longer ALU pass: ~220 W). Under the memory parts the matrix overlaps
+// well (the memory waves leave the CUs idle) and lifts them to the limit; the ALU pass then runs alone, at the limit.
+// Measured (v2 -> v3): +5 % power +0.1 -> +1.0 %, +10 % +0.4 -> +1.1 %, -10 % -2.1 -> -2.9 %, Fast Timing +2.3 -> +1.6 %,
+// max clock +200 MHz +0.1 -> -0.3 % (Steel Nomad: +1.2 / +1.5 / -3.5 %, Fast Timing +4.4 %; Cyberpunk 2077: -10 %
+// -2.4 %, Fast Timing +2.6 %). The matrix work must stay about as long as the memory part: longer, it runs into the ALU
+// pass and takes turns with it (170 iterations: -10 % -5.3 %); shorter, the memory part is uncovered again.
 // The work per frame is fixed (only scaled by the CU count, which never changes for a card): no calibration, so the
 // score of one run never depends on the clock state at its start. Bump PERF_VERSION whenever a constant changes.
-static const int PERF_VERSION = 2;
-static const uint32_t PERF_QUADS = 12000, PERF_GFX_ITERS = 96;                  // render ALU pass: particles, ALU loop
+static const int PERF_VERSION = 3;
+static const uint32_t PERF_QUADS = 12000, PERF_GFX_ITERS = 480;                 // render ALU pass: particles, ALU loop
 static const uint32_t PERF_MQUADS = 1000, PERF_MITERS = 6, PERF_GFX_READS = 4;  // render memory pass: particles, ALU per read, reads
-static const uint32_t PERF_MAT_ITERS = 170, PERF_MAT_REPS = 3;                  // async FP16 matrix: iterations x write+verify pairs
+static const uint32_t PERF_MAT_ITERS = 120, PERF_MAT_REPS = 3;                  // async FP16 matrix: iterations x write+verify pairs
 static const uint32_t PERF_CHASE_STEPS = 128, PERF_STREAM_PASSES = 1;           // memory: reads per chain, full-buffer passes
 static uint32_t g_perf_gfx_flags = 0;                                           // Gfx flags of the memory pass (bind_mem)
 
@@ -1555,11 +1560,11 @@ struct PerfMem {
 };
 static PerfMem PM;
 
-struct PerfTs {                                 // GPU timestamps: graphics queue 0 start, 1 render, 2 chase, 3 stream; async 0..1
+struct PerfTs {                                 // GPU timestamps: graphics queue 0 start, 1 memory render, 2 chase, 3 stream, 4 ALU render; async 0..1
     VkQueryPool g = VK_NULL_HANDLE, a = VK_NULL_HANDLE;
     void init() {
         VkQueryPoolCreateInfo qpi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
-        qpi.queryType = VK_QUERY_TYPE_TIMESTAMP; qpi.queryCount = 4;
+        qpi.queryType = VK_QUERY_TYPE_TIMESTAMP; qpi.queryCount = 5;
         if (C.ts_ok && vkCreateQueryPool(C.dev, &qpi, nullptr, &g) != VK_SUCCESS) g = VK_NULL_HANDLE;
         qpi.queryCount = 2;
         if (C.has_async && C.ats_ok && vkCreateQueryPool(C.dev, &qpi, nullptr, &a) != VK_SUCCESS) a = VK_NULL_HANDLE;
@@ -1583,30 +1588,31 @@ static void abegin() {
 static void perf_mat_work() {                   // records into C.cmd (the caller swaps in the async buffer)
     for (uint32_t k = 0; k < PERF_MAT_REPS; ++k) M.record(M.full_groups, PERF_MAT_ITERS);
 }
-// One frame = ONE submit per queue. Graphics queue: render, then the random reads, then the streaming reads. Async compute
-// queue: FP16 matrix work over most of the frame. First version: render (+ matrix) and memory as two submits – the
-// memory part (~5 ms of low power) let the board-power average stay below the limit and the render part boosted
-// through it: -103 mV, +10 % power limit = +0.1 % (render alone, same values: +15 % = +4.4 %). Games keep the board
-// near the limit for the whole frame; the matrix work running under the memory part does the same here.
+// One frame = ONE submit per queue. Graphics queue: the memory parts (render memory pass, random reads, streaming
+// reads), then the render ALU pass. Async compute queue: FP16 matrix work under the memory parts. First version:
+// render (+ matrix) and memory as two submits – the memory part (~5 ms of low power) let the board-power average stay
+// below the limit and the render part boosted through it: -103 mV, +10 % power limit = +0.1 % (render alone, same
+// values: +15 % = +4.4 %). Games keep the board near the limit for the whole frame; the matrix work running under the
+// memory parts does the same here.
 static PerfFrame perf_frame() {
     PerfFrame f;
     bool async = M.ready && C.has_async;
     begin();
-    if (PT.g) vkCmdResetQueryPool(C.cmd, PT.g, 0, 4);
+    if (PT.g) vkCmdResetQueryPool(C.cmd, PT.g, 0, 5);
     PerfTs::ts(PT.g, 0, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
-    X.mem_flags = 0;
-    X.record(PERF_QUADS, PERF_GFX_ITERS);                    // render ALU pass
     X.mem_flags = g_perf_gfx_flags;
     X.record(PERF_MQUADS, PERF_MITERS);                      // render memory pass
     X.mem_flags = 0;
-    if (M.ready && !async) perf_mat_work();                   // no async queue: the matrix work runs after the render
+    if (M.ready && !async) perf_mat_work();                   // no async queue: the matrix work runs after the render memory pass
     PerfTs::ts(PT.g, 1, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
     PM.dispatch(1, PERF_CHASE_STEPS, PM.chase_groups);
     barrier();
     PerfTs::ts(PT.g, 2, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
     PM.dispatch(2, PERF_STREAM_PASSES, PM.stream_groups);
+    barrier();
     PerfTs::ts(PT.g, 3, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
-    barrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_HOST_BIT);
+    X.record(PERF_QUADS, PERF_GFX_ITERS);                    // render ALU pass
+    PerfTs::ts(PT.g, 4, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
     check_vk(vkEndCommandBuffer(C.cmd), "vkEndCommandBuffer");
     if (async) {
         abegin();
@@ -1629,9 +1635,9 @@ static PerfFrame perf_frame() {
     check_vk(vkWaitForFences(C.dev, 1, &C.fence, VK_TRUE, (uint64_t)(g_fence_timeout_s * 1e9)), "perf frame");
     if (async) check_vk(vkWaitForFences(C.dev, 1, &C.afence, VK_TRUE, (uint64_t)(g_fence_timeout_s * 1e9)), "perf async matrix");
     f.wall_ms = (now_s() - t0) * 1e3;
-    uint64_t q[4], qa[2];
-    if (PerfTs::read(PT.g, 4, q)) {
-        f.render_ms = PerfTs::ms(q[0], q[1], C.ts_mask);
+    uint64_t q[5], qa[2];
+    if (PerfTs::read(PT.g, 5, q)) {
+        f.render_ms = PerfTs::ms(q[0], q[1], C.ts_mask) + PerfTs::ms(q[3], q[4], C.ts_mask);   // both render passes
         f.chase_ms = PerfTs::ms(q[1], q[2], C.ts_mask);
         f.stream_ms = PerfTs::ms(q[2], q[3], C.ts_mask);
     }
