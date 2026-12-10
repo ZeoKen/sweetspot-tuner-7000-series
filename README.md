@@ -79,13 +79,13 @@ Tested **RX 7800 XT** (Balanced goal, Standard stability, default memory timing)
 ---
 
 ## Quick start (Windows)
-1. Download the release ZIP from **Releases** and extract the whole folder (keep `_internal`, `rdna3_stress.exe` and `rdna3_adlx_bridge.exe` next to the tuner). Compare the checksums with `SHA256SUMS.txt` in the release; every release links a VirusTotal scan.
+1. Download `RX7000_SweetSpot_Tuner_v<version>.zip` from the [latest release](https://github.com/ZeoKen/sweetspot-tuner-7000-series/releases/latest) and extract the whole folder. Keep `_internal`, `rdna3_stress.exe`, `rdna3_adlx_bridge.exe` and `rdna3_aiprobe.exe` next to the tuner. To check the download, compare its SHA-256 (PowerShell: `Get-FileHash <file>.zip`) with `SHA256SUMS.txt` from the same release; the file also lists the four exes inside the ZIP. The exes are not code-signed.
 2. Run `RX7000_SweetSpot_Tuner.exe` **as administrator**.
-3. Choose **Goal** and **Stability**, click **Start tuning**. Stable takes about 20 minutes, Standard about 12, Aggressive about 9. The progress bar is time-planned and runs smoothly to 100 %.
+3. Choose **Goal** and **Stability**, click **Start tuning**. With the default options (memory overclock on, power limit picked automatically) **Safest** takes about 36 minutes, **Standard** about 25 and **Maximum** about 18; a Standard run on an RX 7800 XT took 24 minutes. Without the memory overclock a run is 5–8 minutes shorter; with a manual power limit about 6 minutes shorter. The progress bar is time-planned and runs smoothly to 100 %.
 
 ## Building from source
 * **Windows:** `Build_Windows.bat` (Visual Studio Build Tools for the C++ helpers, ADLX SDK in `.\ADLX`, Python + PyInstaller for the app). Without MSVC the prebuilt helpers are kept. The app is built as a folder (`RX7000_SweetSpot_Tuner.exe` + `_internal`), never UPX-packed, with version information – self-extracting one-file exes are a common false-positive trigger for antivirus heuristics. Optional code signing: a local `sign_config.bat` (not in git) that sets `SIGN_CMD`.
-* **Antivirus warning?** Some scanners (e.g. Malwarebytes "Malware.AI") flag new, unsigned tools that need admin rights and change GPU settings. The source is public, the release has SHA-256 checksums and a VirusTotal link, and you can run the app straight from source: `python app_ui.py` as administrator (or `Start_Tuner.bat` in the source folder).
+* **Antivirus warning?** Some scanners (e.g. Malwarebytes "Malware.AI") flag new, unsigned tools that need admin rights and change GPU settings. The source is public, every release has SHA-256 checksums, and you can run the app straight from source: `python app_ui.py` as administrator (or `Start_Tuner.bat` in the source folder).
 * **Shaders** (only when you change `shaders/*.comp`): `python shaders/compile_shaders.py` (needs `glslangValidator`) regenerates `rdna3_stress_spirv.h`.
 * **Offline engine test** (no GPU needed): `python tests/run_sim.py balanced 1` simulates an RX 7800 XT and runs the full search (`SIM_GOAL=performance|balanced` selects the goal). Unit tests: `python -m unittest discover -s tests -p "test_*.py"`.
 
