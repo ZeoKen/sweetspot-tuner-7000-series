@@ -72,11 +72,11 @@ GOAL_PROFILES = {
     "gamer": {
         "label": "Performance",
         "pl_mode": "up",
-        "pl_max_pct": 15,
+        "pl_max_pct": 20,
         "pl_floor_pct": 0,
         "pl_max_loss": 0.0,
         # v3.5.12 goal optimizer (smart_engine.search_power): metric + measured grid power limit x max-clock offset
-        "objective": "perf", "pl_grid": [0, 5, 10, 15], "clock_grid": [0, 100, 200],
+        "objective": "perf", "pl_grid": [0, 5, 10, 15, 20], "clock_grid": [0, 100, 200],
     },
     "balanced": {
         "label": "Balanced",
@@ -84,15 +84,15 @@ GOAL_PROFILES = {
         "pl_max_pct": 0,
         "pl_floor_pct": -10,
         "pl_max_loss": 0.03,
-        "objective": "edp", "pl_grid": [0, -5, -10, -15], "clock_grid": [0, -100],
+        "objective": "edp", "pl_grid": [0, -5, -10], "clock_grid": [0, -100],
     },
     "efficiency": {
         "label": "Efficiency",
         "pl_mode": "down",
         "pl_max_pct": 0,
-        "pl_floor_pct": -20,
+        "pl_floor_pct": -10,
         "pl_max_loss": 0.10,
-        "objective": "eff", "pl_grid": [0, -10, -20, -30], "clock_grid": [0, -200, -400],
+        "objective": "eff", "pl_grid": [0, -10], "clock_grid": [0, -200, -400],
     },
 }
 
@@ -235,19 +235,20 @@ def is_rdna3(gpu_name, limits):
     (positive) voltage range (a driver reporting an offset range, volt_min <= 0, is not an RX 7000)."""
     return bool(RDNA3_NAME_RE.search(str(gpu_name or ""))) and int((limits or {}).get("volt_min") or 0) > 0
 
-# RX 7000 power-limit range when the driver cannot be asked (RX 7800 XT: -10 % ... +15 %, TechPowerUp review)
-RDNA3_PL_RANGE = (-10, 15)
+# RX 7000 power-limit range (smart_engine.RDNA3_PL_RANGE); also the answer when the driver cannot be asked
+RDNA3_PL_RANGE = smart_engine.RDNA3_PL_RANGE
 
 
 def power_limit_range(gpu_id=None):
-    """(min %, max %) the driver accepts for the power limit (bridge --get-limits); RDNA3_PL_RANGE if unknown."""
+    """(min %, max %) the tuner may use: the driver's power-limit range (bridge --get-limits) inside the RX 7000 range;
+    RDNA3_PL_RANGE if the driver cannot be asked."""
     args = [BRIDGE_EXE] + (["--gpu", str(gpu_id)] if gpu_id is not None else []) + ["--get-limits"]
     try:
         r = json.loads(subprocess.run(args, capture_output=True, text=True, timeout=10,
                                       creationflags=CREATE_NO_WINDOW).stdout.strip() or "{}")
         lo, hi = int(r["power_min"]), int(r["power_max"])
         if lo < hi:
-            return lo, hi
+            return smart_engine.rdna3_pl_range(lo, hi)
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
         pass
     return RDNA3_PL_RANGE
@@ -2007,6 +2008,9 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
             return False
         self.power_limit = int(pct)
         return True
+
+    def smart_power_range(self):
+        return power_limit_range(self.gpu_id)
 
     def smart_measure(self, seconds):
         # v3.5.11 (owner 2026-11-24 12:27: hung for 12+ min at "Step 3/4: power limit" with -75 mV / 2858 MHz, card idle

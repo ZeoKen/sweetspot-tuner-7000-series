@@ -27,8 +27,9 @@ class P:
         return {"power_w": round(263 * (clk / 2430) ** 2.6, 1), "gpu_mhz": int(clk), "hotspot_c": 70}
     def smart_driver_reset_since(self, t): return False
     def smart_clock_cap_info(self): return {"supported": True, "mode": "absolute", "min": 500, "max": 5000, "default": 2565}
+    def smart_power_range(self): return (-10, int(os.environ.get("SIM_PL_MAX", "15")))   # RX 7600: 12, RX 7600 XT: 20
     def smart_set_power(self, pct):
-        if not (-10 <= pct <= 15): return False
+        if not (-10 <= pct <= int(os.environ.get("SIM_PL_MAX", "15"))): return False
         st["pl"] = pct; save(); return True
     def smart_crash_info(self, ts):
         return os.environ.get("SIM_CRASH_WHY", "Kernel-Power 41 without a blue screen = sudden power-off / hard reset")
@@ -56,14 +57,14 @@ class P:
     def smart_fan_boost(self, on): return True
     def smart_progress(self, rem, stage): print(f"   [progress] stage={stage} remaining={rem:.0f}s")
 random.seed(int(sys.argv[2]) if len(sys.argv) > 2 else 1)
-e = se.SmartEngine(P(), d, sys.argv[1], vram_oc=True, base_vram=2425, vram_max_offset=250, uv_floor=-130, gpu_name=os.environ.get("SIM_GPU", "AMD Radeon RX 7800 XT"), power_mode="auto", goal_cfg=({"label":"Performance","pl_mode":"up","pl_max_pct":15,"pl_floor_pct":0,"pl_max_loss":0.0,"objective":"perf",
-                      "pl_grid":[0,5,10,15],"clock_grid":[0,100,200]}
+e = se.SmartEngine(P(), d, sys.argv[1], vram_oc=True, base_vram=2425, vram_max_offset=250, uv_floor=-130, gpu_name=os.environ.get("SIM_GPU", "AMD Radeon RX 7800 XT"), power_mode="auto", goal_cfg=({"label":"Performance","pl_mode":"up","pl_max_pct":20,"pl_floor_pct":0,"pl_max_loss":0.0,"objective":"perf",
+                      "pl_grid":[0,5,10,15,20],"clock_grid":[0,100,200]}
                      if os.environ.get("SIM_GOAL") == "performance" else
                      {"label":"Balanced","pl_mode":"down","pl_max_pct":0,"pl_floor_pct":-10,"pl_max_loss":0.03,"objective":"edp",
-                      "pl_grid":[0,-5,-10,-15],"clock_grid":[0,-100]}
+                      "pl_grid":[0,-5,-10],"clock_grid":[0,-100]}
                      if os.environ.get("SIM_GOAL") == "balanced" else
-                     {"label":"Efficiency","pl_mode":"down","pl_max_pct":0,"pl_floor_pct":-20,"pl_max_loss":0.10,"objective":"eff",
-                      "pl_grid":[0,-10,-20,-30],"clock_grid":[0,-200,-400]}))
+                     {"label":"Efficiency","pl_mode":"down","pl_max_pct":0,"pl_floor_pct":-10,"pl_max_loss":0.10,"objective":"eff",
+                      "pl_grid":[0,-10],"clock_grid":[0,-200,-400]}))
 e.tool = w
 for k in e.cfg: 
     if k.endswith("_s") and k != "ai_s": e.cfg[k] = 1

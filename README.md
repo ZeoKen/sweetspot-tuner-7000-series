@@ -51,9 +51,11 @@ Every phase is tested **hot** – before *and during* the tests: before the volt
 
 | Goal | Picks the point with … | Power limit tried | Max clock tried | Speed |
 |---|---|---|---|---|
-| **Max FPS** (Performance) | maximum speed | 0, +5, +10, +15 % (as far as the driver allows) | 0, +100, +200 MHz (only without the preset's clock cap / "boost limit = stock") | faster, more power |
-| **Balanced** | best speed² per watt | 0, −5, −10, −15 % | 0, −100 MHz | max 3 % slower |
-| **Quiet & cool** (Efficiency) | best speed per watt | 0, −10, −20, −30 % | 0, −200, −400 MHz | max 10 % slower, much less power/heat/noise |
+| **Max FPS** (Performance) | maximum speed | 0, +5, +10, +15, +20 % (only as far as the card allows: +15 % on most, +12 % on an RX 7600, +20 % on RX 7600 XT boards) | 0, +100, +200 MHz (only without the preset's clock cap / "boost limit = stock") | faster, more power |
+| **Balanced** | best speed² per watt | 0, −5, −10 % | 0, −100 MHz | max 3 % slower |
+| **Quiet & cool** (Efficiency) | best speed per watt | 0, −10 % | 0, −200, −400 MHz | max 10 % slower, much less power/heat/noise |
+
+The power limit always stays inside the RX 7000 range (−10 … +20 %; most cards allow −10 … +15 %, the RX 7600 XT up to +20 %) and inside the range the driver reports for your card.
 
 Tested **RX 7800 XT** (Balanced goal, Standard stability, default memory timing): **−78 mV, 2588 MHz, −10 % power limit**. At the same compute (5948 → 5976 GFLOPS) the card draws **233 → 205 W**, and memory bandwidth rises **554 → 585 GB/s** (same temperature, back to back). Real numbers depend on the card and the game.
 
@@ -71,7 +73,7 @@ Tested **RX 7800 XT** (Balanced goal, Standard stability, default memory timing)
 * **Random restarts don't ruin the result:** a PC restart at a mild offset (−44 mV or less) is not stored as a voltage limit. The log shows what Windows recorded (power-off without blue screen, blue-screen code, WHEA, driver reset).
 * **Too hot is not unstable:** reaching the 94 °C hotspot limit cools the card down and repeats the round with full fans; still too hot → "TOO HOT TO VERIFY" instead of "NOT STABLE". Hot steps in the voltage search are repeated once instead of counted as wrong results.
 * **Multi-GPU selector:** enabled integrated GPUs are ignored when a discrete Radeon card is present; with 2+ discrete AMD GPUs a GPU switcher (header chip + *More options*) selects the card for ADLX, Vulkan, HIP, PyTorch, the logon script and `card_profile.json`.
-* **Manual power limit** follows the range the driver reports (RX 7800 XT: −10 … +15 %).
+* **Manual power limit** follows the range the driver reports, inside the RX 7000 range −10 … +20 % (RX 7800 XT: −10 … +15 %).
 * **Precise AI test for everybody:** the "Set up the precise AI test" button downloads the whole hipBLASLt kernel folder for your GPU plus the HIP runtime from AMD's official ROCm wheels (about 66 MB, from `stable.repo.amd.com`) into `ai_pack\`; `rdna3_aiprobe` runs PyTorch's 768×768 FP16 matmul kernel and an INT8 (→ INT32) matrix natively on RDNA 3 and compares every result bit for bit. No Python / PyTorch / ROCm install; a ROCm PyTorch on the PC is still preferred. Tuned values are outside AMD's factory settings – AMD's warranty does not cover damage caused by that.
 * **10 languages:** English, German, Spanish, French, Portuguese, Ukrainian, Chinese (Simplified), Japanese, Hindi, Arabic – globe button in the header; default = Windows display language. The technical log stays English. Dark and light mode toggle in the header.
 * **Mouse-over help:** every button, option and value explains itself on hover.

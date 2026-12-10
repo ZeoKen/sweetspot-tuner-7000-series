@@ -154,10 +154,28 @@ class TestRdna3Units(unittest.TestCase):
             self.assertEqual(autotuner.power_limit_range(3072), (-10, 15))
             R.stdout = '{"status": "ok", "volt_min": 700}'                     # old bridge without power keys
             self.assertEqual(autotuner.power_limit_range(3072), autotuner.RDNA3_PL_RANGE)
-            R.stdout = '{"status": "ok", "power_min": -20, "power_max": 20}'   # another card / driver
-            self.assertEqual(autotuner.power_limit_range(), (-20, 20))
+            R.stdout = '{"status": "ok", "power_min": -20, "power_max": 25}'   # wider than any RX 7000: RX 7000 range only
+            self.assertEqual(autotuner.power_limit_range(), (-10, 20))
+            R.stdout = '{"status": "ok", "power_min": -10, "power_max": 12}'   # RX 7600
+            self.assertEqual(autotuner.power_limit_range(), (-10, 12))
         finally:
             autotuner.subprocess.run = orig
+
+    def test_goal_grid_stays_in_card_power_range(self):
+        class P(_DummyPlatform):
+            def smart_power_range(self): return (-10, 12)                      # RX 7600 driver range
+        with tempfile.TemporaryDirectory() as td:
+            up = autotuner.GOAL_PROFILES["gamer"]
+            e = smart_engine.SmartEngine(P(), td, "balanced", base_vram=2425, gpu_name="SIM", goal_cfg=up)
+            self.assertEqual(e.goal_plan()["pl_grid"], [0, 5, 10, 12])
+            e = smart_engine.SmartEngine(P(), td, "balanced", base_vram=2425, gpu_name="SIM",
+                                         goal_cfg={"label": "x", "pl_mode": "down", "pl_grid": [0, -10, -20, -30]})
+            self.assertEqual(e.goal_plan()["pl_grid"], [0, -10])
+        class P20(_DummyPlatform):
+            def smart_power_range(self): return (-10, 20)                      # RX 7600 XT
+        with tempfile.TemporaryDirectory() as td:
+            e = smart_engine.SmartEngine(P20(), td, "balanced", base_vram=2425, gpu_name="SIM", goal_cfg=autotuner.GOAL_PROFILES["gamer"])
+            self.assertEqual(e.goal_plan()["pl_grid"], [0, 5, 10, 15, 20])
 
     def test_crash_info_classifies_cpu_whea(self):
         class R:

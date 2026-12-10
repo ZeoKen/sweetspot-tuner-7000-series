@@ -40,6 +40,20 @@ REQUIRED_PLATFORM_METHODS = (
     "smart_cooldown",       # smart_cooldown(target_c, max_wait_s) – idle until the hotspot is below target_c
     "smart_progress",       # smart_progress(remaining_s, stage) – remaining time of the whole engine run (for a smooth bar)
 )
+# Optional: smart_power_range() -> (min %, max %) of the power limit the driver reports for this card.
+
+# Power-limit range of the RX 7000 series, from reviews: -10 % is the lowest minimum found on any model; +15 % is the
+# maximum on most (RX 7800 XT, 7700 XT, 7900 GRE / XT / XTX), RX 7600 +12 %, RX 7600 XT boards +20 %. The tuner only uses
+# power limits inside this range AND the card's driver range.
+RDNA3_PL_RANGE = (-10, 20)
+
+
+def rdna3_pl_range(lo, hi):
+    """The part of a driver power-limit range (min %, max %) inside RDNA3_PL_RANGE; (0, 0) = leave the power limit alone
+    when the two do not overlap around the factory value 0 %."""
+    lo, hi = max(RDNA3_PL_RANGE[0], int(lo)), min(RDNA3_PL_RANGE[1], int(hi))
+    return (lo, hi) if lo <= 0 <= hi else (0, 0)
+
 
 # Preset tuning of the engine. Keys match SAFETY_PROFILES ("rock_solid" is shown as "Stable").
 PRESETS = {
@@ -1692,6 +1706,14 @@ class SmartEngine:
         up = g.get("pl_mode") == "up"
         g.setdefault("objective", "perf" if up else ("eff" if float(g.get("pl_max_loss", 0.01)) >= 0.02 else "edp"))
         g.setdefault("pl_grid", [0, 5, 10] if up else [0, -5, -10, int(g.get("pl_floor_pct", -10))])
+        f = getattr(self.p, "smart_power_range", None)
+        lo, hi = rdna3_pl_range(*(f() if f else RDNA3_PL_RANGE))
+        grid = []
+        for p in g["pl_grid"]:                                   # e.g. +15 % -> +12 % on a card whose driver stops there
+            p = max(lo, min(hi, int(p)))
+            if p not in grid:
+                grid.append(p)
+        g["pl_grid"] = grid
         g.setdefault("clock_grid", [0])
         g.setdefault("pl_max_loss", 0.0 if up else 0.03)
         return g

@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Power limit
+- The tuner only uses power limits inside the RX 7000 range (−10 … +20 %: most cards allow −10 … +15 %, the RX 7600 +12 %, RX 7600 XT boards +20 %) and inside the range the driver reports for the card. The goal grid is clamped to it: on a card whose driver stops at +12 % (RX 7600) Max FPS now tries +12 % instead of skipping +15 %. Balanced no longer lists −15 % and Quiet & cool no longer lists −20 % / −30 %; no RX 7000 allows less than −10 %, so the driver refused them and the points measured are unchanged.
+- Max FPS also tries +20 % on cards that allow it (RX 7600 XT boards). Cards that stop at +15 % measure the same points as before.
+- The manual power-limit buttons use the same range.
+
 ## 4.1.0
 
 ### Performance test (alongside the GFLOPS probe)
