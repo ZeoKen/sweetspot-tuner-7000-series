@@ -449,7 +449,8 @@ TIPS = {
     "preset_aggressive": _("Maximum: closest to the limit, small reserve, short tests. For benchmarks – rare crashes in long "
                          "games or AI renders are possible."),
     "start": _("Starts the automatic search: measures your card, lowers the voltage step by step, tests the memory, "
-             "picks the power limit and runs a final safety test. About 15–30 minutes – don't use the PC meanwhile. "
+             "picks the power limit and runs a final safety test. About 20–40 minutes, depending on the stability "
+             "preset – don't use the PC meanwhile. "
              "The screen may flicker or go black for a second – that is normal and part of the test."),
     "undo": _("Back to factory: resets voltage, memory clock, power limit and max clock in the driver and removes the "
             "Windows-start task. Your fan curve stays."),
